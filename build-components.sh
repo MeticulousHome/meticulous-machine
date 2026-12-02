@@ -3,6 +3,75 @@ set -eo pipefail
 
 source config.sh
 
+function warn() {
+    echo "WARNING: $*" >&2
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "::warning::$*"
+    fi
+}
+
+# The web app, the plotter, the crash reporter and the firmware have no
+# packaging of their own: package-app-deb.sh makes the .deb that make-rootfs.sh
+# installs. A checkout that cannot be given a version, as the ones the legacy
+# images pin, gets none, and make-rootfs.sh copies its files as it always did.
+
+# Print the version of the .deb for an app checkout, nothing when it cannot be
+# given one. Called before the build: what the build rewrites in the checkout
+# (package-lock.json, Cargo.lock) must not make the version dirty.
+# $1 - component, as package-app-deb.sh names it
+# $2 - checkout
+function app_deb_version() {
+    local status=0
+    bash package-app-deb.sh version --component "$1" --src "$2" || status=$?
+    if [ ${status} -ne 0 ] && [ ${status} -ne 3 ]; then
+        return ${status}
+    fi
+}
+
+# True when a failed package-app-deb.sh run only means "no package": the
+# checkout or build has no version (3), or, away from CI, this host has nothing
+# to run dpkg-deb with (4). CI must not lose a package to a broken runner.
+# $1 - exit status of package-app-deb.sh
+function ships_unpackaged() {
+    [ "$1" -eq 3 ] || { [ "$1" -eq 4 ] && [ -z "${GITHUB_ACTIONS:-}" ]; }
+}
+
+# Fill an app's build folder, which is all the image build gets: with the .deb,
+# or else with a copy of the build output under unpackaged/. Emptied first,
+# because make-rootfs.sh prefers a .deb and would take one from an older build.
+# What it leaves there is cached by CI: bump APP_BUILD_LAYOUT in config.sh when
+# that changes.
+# $1 - component, as package-app-deb.sh names it
+# $2 - checkout
+# $3 - build output
+# $4 - build folder
+# $5 - version from app_deb_version
+function package_app() {
+    local component=$1 src_dir=$2 build_output=$3 build_dir=$4 version=$5
+
+    rm -rf "${build_dir:?}"
+    mkdir -p "${build_dir}"
+    if [ ! -e "${build_output}" ]; then
+        warn "${component}: no build output at ${build_output}, nothing to package"
+        return
+    fi
+    if [ -n "${version}" ]; then
+        local status=0
+        bash package-app-deb.sh build --component "${component}" --src "${src_dir}" \
+            --input "${build_output}" --out "${build_dir}" --version "${version}" || status=$?
+        if [ ${status} -eq 0 ]; then
+            return
+        elif ! ships_unpackaged ${status}; then
+            exit ${status}
+        fi
+        warn "${component}: no .deb could be built on this host, it ships without one"
+    else
+        warn "${component}: ${src_dir} cannot be given a package version, it ships without a .deb"
+    fi
+    mkdir -p "${build_dir}/unpackaged"
+    cp -r "${build_output}" "${build_dir}/unpackaged/"
+}
+
 function build_debian() {
     echo "Building debian"
 
@@ -29,10 +98,13 @@ function build_dial() {
 
 function build_web() {
     echo "Building WebApp"
+    local version
+    version=$(app_deb_version web "${WEB_APP_SRC_DIR}")
     pushd $WEB_APP_SRC_DIR >/dev/null
     npm install
     npm run build
     popd >/dev/null
+    package_app web "${WEB_APP_SRC_DIR}" "${WEB_APP_SRC_DIR}/out" "${WEB_APP_BUILD_DIR}" "${version}"
 }
 
 function build_uboot() {
@@ -184,6 +256,17 @@ function build_firmware() {
         cp -v ${FIRMWARE_SRC_DIR}/.pio/build/fika_latest-s3/partitions.bin ${FIRMWARE_OUT_DIR}/esp32-s3/
         cp -v ${FIRMWARE_SRC_DIR}/.pio/build/fika_latest-s3/firmware.bin ${FIRMWARE_OUT_DIR}/esp32-s3/
 
+        # The package takes the version stamped into firmware.bin. Without a
+        # usable one (a dirty tree, no tag to describe from) there is no
+        # package and make-rootfs.sh copies the files.
+        rm -f "${FIRMWARE_OUT_DIR}"/meticulous-firmware_*.deb
+        local status=0
+        bash package-app-deb.sh build --component firmware --src "${FIRMWARE_SRC_DIR}" \
+            --input "${FIRMWARE_OUT_DIR}" --out "${FIRMWARE_OUT_DIR}" || status=$?
+        if [ ${status} -ne 0 ]; then
+            ships_unpackaged ${status} || exit ${status}
+            warn "firmware: no .deb for this firmware.bin (package-app-deb.sh says why), it ships without one"
+        fi
     else
         echo "Firmware is not checked out. Skipping"
     fi
@@ -192,10 +275,13 @@ function build_firmware() {
 function build_plotter() {
     if [ -d $PLOTTER_UI_SRC_DIR ]; then
         echo "Building Plotter"
+        local version
+        version=$(app_deb_version plotter "${PLOTTER_UI_SRC_DIR}")
         pushd $PLOTTER_UI_SRC_DIR >/dev/null
         npm install
         npm run build
         popd >/dev/null
+        package_app plotter "${PLOTTER_UI_SRC_DIR}" "${PLOTTER_UI_SRC_DIR}/build" "${PLOTTER_UI_BUILD_DIR}" "${version}"
     else
         echo "Plotter is not checked out. Skipping"
     fi
@@ -287,12 +373,17 @@ function build_watcher() {
 function build_crash_reporter() {
     if [ -d $CRASH_REPORTER_SRC_DIR ]; then
         echo "Building Crash Report"
+        local version
+        version=$(app_deb_version crash-reporter "${CRASH_REPORTER_SRC_DIR}")
         #build the Docker image
         docker build -t build-reporter "$CRASH_REPORTER_SRC_DIR"
         # run the container to build the binary
         # we must know the absolute path for the crash-reporter component directory to mount the volume
         echo "cwd: $(pwd)"
         sudo docker run --rm -v $(pwd)/$CRASH_REPORTER_SRC_DIR:/systemd-crash-reporter build-reporter
+        package_app crash-reporter "${CRASH_REPORTER_SRC_DIR}" \
+            "${CRASH_REPORTER_SRC_DIR}/target/aarch64-unknown-linux-gnu/release/crash-reporter" \
+            "${CRASH_REPORTER_BUILD_DIR}" "${version}"
     else
         echo "Crash Reporter is not checked out. Skipping"
     fi
