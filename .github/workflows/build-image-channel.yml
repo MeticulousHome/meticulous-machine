@@ -240,7 +240,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: crash-reporter
-          path: components/crash-reporter/target
+          path: components/crash-reporter-build/
 
       - name: Download psplash artifact
         uses: actions/download-artifact@v4
@@ -264,7 +264,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: web
-          path: components/meticulous-web-ui/out/
+          path: components/meticulous-web-ui-build/
 
       - name: Download firmware artifact
         uses: actions/download-artifact@v4
@@ -276,7 +276,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: plotter
-          path: components/meticulous-plotter-ui/build/
+          path: components/meticulous-plotter-ui-build/
 
       - name: Download backend artifact
         uses: actions/download-artifact@v4
@@ -316,6 +316,16 @@ jobs:
         run: |
           sudo ./make-rootfs.sh --all
           sudo cat rootfs/opt/summary.txt | sed 's/ ##$//g' >> "$GITHUB_STEP_SUMMARY"
+          # Again, with the variable sudo drops: here the warnings become annotations.
+          sudo env GITHUB_ACTIONS=true python3 generate-app-lock.py check --lock app-lock.json --rootfs rootfs
+
+      # Which .deb of each app went into the rootfs; make-rootfs.sh wrote it.
+      - name: Upload app lockfile artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-lock.json
+          path: app-lock.json
+          if-no-files-found: error
 
       - name: Delete original debian rootfs
         run: rm -r ./components/debian-base/rootfs-base.tar.gz

@@ -12,6 +12,11 @@
 # mirrors the update_<component> functions in update-sources.sh; where they
 # live, and which branch/rev they track, comes only from config.sh.
 #
+# The web app, the plotter, the crash reporter and the firmware are packaged by
+# package-app-deb.sh from this repository, so their keys also carry that
+# script, and APP_BUILD_LAYOUT for what build-components.sh does around it: a
+# build cached before either changed holds no package, or an outdated one.
+#
 # The debian base tarball additionally keys on the trixie archive version:
 # base-files is pinned to trixie for libc and rewrites os-release, so a
 # tarball cached across a Debian point release would get its os-release
@@ -62,6 +67,10 @@ case "${component}" in
     bootloader)
         # The boot image also embeds files kept in this repository.
         parts+=("$(git rev-parse "HEAD:${IMX_BOOT_TOOLS_SRC_DIR}")" "$(git rev-parse HEAD:rauc-config/u-boot.cmd)")
+        ;;
+    web | firmware | plotter | crash-reporter)
+        # Their .deb is made by a script kept in this repository.
+        parts+=("$(git rev-parse HEAD:package-app-deb.sh)" "layout${APP_BUILD_LAYOUT}")
         ;;
     debian)
         trixie_version="$(curl -fsSL --max-time 30 https://deb.debian.org/debian/dists/trixie/InRelease | awk '/^Version:/ && !v {v=$2} END{print v}' || true)"

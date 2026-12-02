@@ -37,7 +37,76 @@ function copy_services() {
     done
 }
 
+# The newest .deb of a package in a build folder, nothing when there is none.
+# $1 - build folder
+# $2 - package name
+# $3 - architecture
+function find_app_deb() {
+    ls -Art "$1"/"$2"_*_"$3".deb 2>/dev/null | tail -n 1 || true
+}
+
+# True when the build output in an app's checkout is newer than what its build
+# folder holds: the app was rebuilt by hand after build-components.sh ran.
+# $1 - build output in the checkout
+# $2 - .deb, or plain copy, in the build folder
+function build_output_is_newer() {
+    [ -e "$1" ] && [ -n "$(find "$1" -newer "$2" -print -quit)" ]
+}
+
+# The .deb to install for an app: none when the checkout holds a newer build,
+# which is then copied, as a build by hand always was.
+# $1 - .deb from find_app_deb, may be empty
+# $2 - build output in the checkout
+function current_app_deb() {
+    if [ -n "$1" ] && build_output_is_newer "$2" "$1"; then
+        echo "Warning: $2 is newer than $1, installing it without a package. build-components.sh packages it." >&2
+        return
+    fi
+    echo "$1"
+}
+
+# Install an app from its .deb and note the file for the lockfile.
+# The folder is bound at /mnt: not at the package's own path, which dpkg has to
+# write to, and not at a new path, which would stay behind in the image as an
+# empty folder.
+# $1 - path of the .deb
+# $2 - where the package installs, relative to the rootfs
+function install_app_deb() {
+    local deb=$1 install_path=$2
+    local deb_dir package
+    deb_dir=$(cd "$(dirname "${deb}")" && pwd)
+    package=$(basename "${deb}")
+    package=${package%%_*}
+    # A rootfs that got the app as plain files (--components on an older one)
+    # would keep the files the package does not carry, and their modes.
+    if [ -e "${ROOTFS_DIR}/${install_path}" ] &&
+        [ "$(dpkg-query --admindir="${ROOTFS_DIR}/var/lib/dpkg" --show --showformat='${db:Status-Status}' "${package}" 2>/dev/null || true)" != "installed" ]; then
+        echo "Removing ${ROOTFS_DIR}/${install_path}, which ${package} does not own yet"
+        rm -rf "${ROOTFS_DIR:?}/${install_path:?}"
+    fi
+    # --allow-downgrades: the commit decides how two versions sort, and
+    # --components installs over what an existing rootfs already has.
+    systemd-nspawn -D "${ROOTFS_DIR}" --bind-ro "${deb_dir}:/mnt" bash -c "apt -y install --reinstall --allow-downgrades /mnt/$(basename "${deb}")"
+    APP_LOCK_ARGS+=(--deb "${deb}")
+}
+
+# What an app without a .deb is copied from: the copy build-components.sh left
+# in the build folder, or the build output itself, for a build from before that
+# or a newer one made by hand.
+# $1 - copy in the build folder
+# $2 - build output
+function unpackaged_app() {
+    if [ -e "$1" ] && ! build_output_is_newer "$2" "$1"; then
+        echo "$1"
+    else
+        echo "$2"
+    fi
+}
+
 function b_copy_components() {
+    # What generate-app-lock.py is told about the apps as they are installed.
+    APP_LOCK_ARGS=()
+    local app_deb app_files
 
     echo "Copying components into existing rootfs"
 
@@ -61,13 +130,22 @@ function b_copy_components() {
 
     # Install Crash Reporter
     echo "Installing Crash reporter"
-    cp -r ${CRASH_REPORTER_SRC_DIR}/target/aarch64-unknown-linux-gnu/release/crash-reporter ${ROOTFS_DIR}/opt/meticulous-crash-reporter
-    chmod u+x ${ROOTFS_DIR}/opt/meticulous-crash-reporter
+    app_deb=$(current_app_deb "$(find_app_deb "${CRASH_REPORTER_BUILD_DIR}" meticulous-crash-reporter arm64)" "${CRASH_REPORTER_SRC_DIR}/target/aarch64-unknown-linux-gnu/release/crash-reporter")
+    if [ -n "${app_deb}" ]; then
+        install_app_deb "${app_deb}" opt/meticulous-crash-reporter
+    else
+        echo "Warning: no meticulous-crash-reporter .deb in ${CRASH_REPORTER_BUILD_DIR}, copying the binary"
+        app_files=$(unpackaged_app "${CRASH_REPORTER_BUILD_DIR}/unpackaged/crash-reporter" "${CRASH_REPORTER_SRC_DIR}/target/aarch64-unknown-linux-gnu/release/crash-reporter")
+        cp -r "${app_files}" "${ROOTFS_DIR}/opt/meticulous-crash-reporter"
+        chmod u+x ${ROOTFS_DIR}/opt/meticulous-crash-reporter
+        APP_LOCK_ARGS+=(--unpackaged meticulous-crash-reporter)
+    fi
 
     # Install meticulous components
     # Install Dial app
     # Its Qt 6.4 runtime comes from bookworm through the package's Depends.
     systemd-nspawn -D ${ROOTFS_DIR} --bind-ro "${DIAL_SRC_DIR}/qt/build/machine/:/opt/meticulous-dial" bash -c "apt -y install --reinstall --no-install-recommends /opt/meticulous-dial/meticulous-dial.deb"
+    APP_LOCK_ARGS+=(--deb "${DIAL_SRC_DIR}/qt/build/machine/meticulous-dial.deb")
 
     # Install Backend
     echo "Installing Backend"
@@ -77,6 +155,7 @@ function b_copy_components() {
         exit 1
     fi
     systemd-nspawn -D ${ROOTFS_DIR} --bind-ro "${BACKEND_BUILD_DIR}:/opt/meticulous-backend-build" bash -c "apt -y install --reinstall /opt/meticulous-backend-build/$(basename ${LATEST_BACKEND})"
+    APP_LOCK_ARGS+=(--deb "${LATEST_BACKEND}")
 
     if [ -d ${DASH_SRC_DIR}/build ]; then
         # Install Dash
@@ -86,12 +165,27 @@ function b_copy_components() {
 
     # Install WebApp
     echo "Installing WebApp"
-    cp -r ${WEB_APP_SRC_DIR}/out ${ROOTFS_DIR}/opt/meticulous-web-app
+    app_deb=$(current_app_deb "$(find_app_deb "${WEB_APP_BUILD_DIR}" meticulous-web-ui all)" "${WEB_APP_SRC_DIR}/out")
+    if [ -n "${app_deb}" ]; then
+        install_app_deb "${app_deb}" opt/meticulous-web-app
+    else
+        echo "Warning: no meticulous-web-ui .deb in ${WEB_APP_BUILD_DIR}, copying the build output"
+        app_files=$(unpackaged_app "${WEB_APP_BUILD_DIR}/unpackaged/out" "${WEB_APP_SRC_DIR}/out")
+        cp -r "${app_files}" "${ROOTFS_DIR}/opt/meticulous-web-app"
+        APP_LOCK_ARGS+=(--unpackaged meticulous-web-ui)
+    fi
 
     # Install Plotter UI
-    if [ -d ${PLOTTER_UI_SRC_DIR}/build ]; then
+    app_deb=$(current_app_deb "$(find_app_deb "${PLOTTER_UI_BUILD_DIR}" meticulous-plotter-ui all)" "${PLOTTER_UI_SRC_DIR}/build")
+    app_files=$(unpackaged_app "${PLOTTER_UI_BUILD_DIR}/unpackaged/build" "${PLOTTER_UI_SRC_DIR}/build")
+    if [ -n "${app_deb}" ]; then
         echo "Installing Plotter UI"
-        cp -r ${PLOTTER_UI_SRC_DIR}/build ${ROOTFS_DIR}/opt/meticulous-plotter-ui
+        install_app_deb "${app_deb}" opt/meticulous-plotter-ui
+    elif [ -d "${app_files}" ]; then
+        echo "Installing Plotter UI"
+        echo "Warning: no meticulous-plotter-ui .deb in ${PLOTTER_UI_BUILD_DIR}, copying the build output"
+        cp -r "${app_files}" "${ROOTFS_DIR}/opt/meticulous-plotter-ui"
+        APP_LOCK_ARGS+=(--unpackaged meticulous-plotter-ui)
     fi
 
     # Install Watcher
@@ -102,12 +196,21 @@ function b_copy_components() {
         exit 1
     fi
     systemd-nspawn -D ${ROOTFS_DIR} --bind-ro "${WATCHER_BUILD_DIR}:/opt/meticulous-watcher-build" bash -c "apt -y install --reinstall /opt/meticulous-watcher-build/$(basename ${LATEST_WATCHER})"
+    APP_LOCK_ARGS+=(--deb "${LATEST_WATCHER}")
 
     # Install firmware if it exists on disk
-    if [ -d $FIRMWARE_OUT_DIR ]; then
+    # Its .deb sits next to the files it was made from, which only
+    # build-components.sh puts there: there is no newer build to look for.
+    app_deb=$(find_app_deb "${FIRMWARE_OUT_DIR}" meticulous-firmware all)
+    if [ -n "${app_deb}" ]; then
         echo "Installing ESP32 Firmware"
+        install_app_deb "${app_deb}" opt/meticulous-firmware
+    elif [ -d $FIRMWARE_OUT_DIR ]; then
+        echo "Installing ESP32 Firmware"
+        echo "Warning: no meticulous-firmware .deb in ${FIRMWARE_OUT_DIR}, copying the firmware files"
         mkdir -p ${ROOTFS_DIR}/opt/meticulous-firmware
         cp -r $FIRMWARE_OUT_DIR/* ${ROOTFS_DIR}/opt/meticulous-firmware
+        APP_LOCK_ARGS+=(--unpackaged meticulous-firmware)
     fi
 
     chown root:root ${ROOTFS_DIR}/opt/meticulous*
@@ -150,6 +253,17 @@ function b_copy_components() {
     else
         echo "Warning: summary.txt not found. Skipping copy."
     fi
+
+    # Written here because only this function knows which .deb each app was
+    # installed from. The copy next to the tarball is for whoever built the
+    # image (CI uploads it); the check against dpkg only warns.
+    echo "Writing the app lockfile"
+    python3 generate-app-lock.py write --output app-lock.json \
+        --image-version "$(cat ./image-build-version 2>/dev/null || true)" \
+        --channel "$(cat ./image-build-channel 2>/dev/null || true)" \
+        "${APP_LOCK_ARGS[@]}"
+    install -m 0644 app-lock.json "${ROOTFS_DIR}/opt/app-lock.json"
+    python3 generate-app-lock.py check --lock "${ROOTFS_DIR}/opt/app-lock.json" --rootfs "${ROOTFS_DIR}"
 
     export LATEST_KERNEL=$(ls -Art ${LINUX_BUILD_DIR}/linux-image*.deb | tail -n 1) || true
     if [ -z ${LATEST_KERNEL} ]; then
