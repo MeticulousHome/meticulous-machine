@@ -55,6 +55,14 @@ on:
         description: "Branch to use for this repository's config and scripts"
         type: string
         default: ''
+      office-general:
+        description: "The pick job's answer for the general office slots: true, false, or empty to use the OFFICE_RUNNERS switch"
+        type: string
+        default: ''
+      office-jammy:
+        description: "The pick job's answer for the Ubuntu 22.04 office slot: true, false, or empty to use the OFFICE_RUNNERS switch"
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -65,8 +73,10 @@ run-name: "Build ${{ inputs['build-option'] || github.event.inputs.build-option 
 
 jobs:
   build-component:
-    # OFFICE_RUNNERS=on: x64 Ubuntu 24.04 and 22.04 are the office runners
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && ((inputs['runner'] || 'ubuntu-24.04') == 'ubuntu-24.04' && '["self-hosted","Linux","x64","office"]' || inputs['runner'] == 'ubuntu-22.04' && '["self-hosted","Linux","x64","ubuntu-22.04"]') || format('"{0}"', inputs['runner'] || 'ubuntu-24.04')) }}
+    # x64 Ubuntu 24.04 and 22.04 go to the office slots when the caller's pick
+    # job says so (office-general, office-jammy), or, when nothing was passed
+    # (run by hand), when OFFICE_RUNNERS is on
+    runs-on: ${{ fromJSON((inputs['runner'] || 'ubuntu-24.04') == 'ubuntu-24.04' && (inputs['office-general'] == 'true' || inputs['office-general'] == '' && vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","x64","office"]' || inputs['runner'] == 'ubuntu-22.04' && (inputs['office-jammy'] == 'true' || inputs['office-jammy'] == '' && vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","x64","ubuntu-22.04"]' || format('"{0}"', inputs['runner'] || 'ubuntu-24.04')) }}
     name: Build ${{ inputs['build-option'] }}
     env:
       needs-deps: ${{ inputs['build-option'] != 'dial' && inputs['build-option'] != 'web' &&  inputs['build-option'] != 'plotter' && inputs['build-option'] != 'crash-reporter' && inputs['build-option'] != 'backend' && inputs['build-option'] != 'watcher'}}

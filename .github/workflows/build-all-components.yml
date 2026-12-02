@@ -30,6 +30,14 @@ on:
         description: "Branch to use for this repository's config and scripts"
         type: string
         default: ''
+      office-general:
+        description: "The pick job's answer for the general office slots: true, false, or empty to use the OFFICE_RUNNERS switch"
+        type: string
+        default: ''
+      office-jammy:
+        description: "The pick job's answer for the Ubuntu 22.04 office slot: true, false, or empty to use the OFFICE_RUNNERS switch"
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -52,6 +60,8 @@ jobs:
       image: ${{ inputs['image'] }}
       machine-ref: ${{ inputs['machine-ref'] }}
       no-cache: ${{ inputs['no-cache'] || false }}
+      office-general: ${{ inputs['office-general'] }}
+      office-jammy: ${{ inputs['office-jammy'] }}
     secrets: inherit
     strategy:
       matrix:

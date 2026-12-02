@@ -27,6 +27,11 @@ permissions:
 run-name: "Build ${{ github.ref_name }} image"
 
 jobs:
+  pick:
+    uses: MeticulousHome/office-runners-pick/.github/workflows/pick-runner.yml@main
+    secrets:
+      OFFICE_RUNNERS_READER_KEY: ${{ secrets.OFFICE_RUNNERS_READER_KEY }}
+
   # GitHub only fires the schedule on the default branch. This workflow file is
   # promoted to beta and stable unchanged, so if one of those ever becomes the
   # default branch the schedule would build and upload that channel every
@@ -35,7 +40,8 @@ jobs:
   trigger-nightly:
     name: Hand scheduled run over to nightly
     if: ${{ github.event_name == 'schedule' && github.ref_name != 'nightly' }}
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:

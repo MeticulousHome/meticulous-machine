@@ -37,9 +37,15 @@ permissions:
   id-token: write
 
 jobs:
+  pick:
+    uses: MeticulousHome/office-runners-pick/.github/workflows/pick-runner.yml@main
+    secrets:
+      OFFICE_RUNNERS_READER_KEY: ${{ secrets.OFFICE_RUNNERS_READER_KEY }}
+
   preflight:
     name: Validate image config
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -70,8 +76,8 @@ jobs:
 
   fingerprint:
     name: Fingerprint image inputs
-    needs: preflight
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    needs: [pick, preflight]
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
     outputs:
       key: ${{ steps.fingerprint.outputs.key }}
       skip: ${{ steps.decide.outputs.skip }}
@@ -124,6 +130,7 @@ jobs:
   build-components:
     name: Build all image components
     needs:
+      - pick
       - preflight
       - fingerprint
     if: ${{ needs.fingerprint.outputs.skip != 'true' }}
@@ -133,14 +140,18 @@ jobs:
       image: ${{ inputs.image }}
       machine-ref: ${{ inputs.machine-ref }}
       no-cache: ${{ inputs.no-cache }}
+      # build-component is one level too deep to call pick itself.
+      office-general: ${{ needs.pick.outputs.general }}
+      office-jammy: ${{ needs.pick.outputs.jammy }}
 
   generate-version-info:
     name: Generate version info and changelog
     needs:
+      - pick
       - preflight
       - fingerprint
     if: ${{ needs.fingerprint.outputs.skip != 'true' }}
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
     outputs:
       build_version_number: ${{ steps.generate-build-number.outputs.build_version_number }}
     steps:
@@ -184,8 +195,9 @@ jobs:
 
   build-root:
     name: Build RootFS
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office-image"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(needs.pick.outputs.image == 'true' && '["self-hosted","Linux","x64","office-image"]' || '"ubuntu-24.04"') }}
     needs:
+      - pick
       - build-components
       - generate-version-info
     env:
@@ -457,8 +469,8 @@ jobs:
 
   build-deployment-image:
     name: Build Deployment Image
-    needs: build-root
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office-image"]' || '"ubuntu-24.04"') }}
+    needs: [pick, build-root]
+    runs-on: ${{ fromJSON(needs.pick.outputs.image == 'true' && '["self-hosted","Linux","x64","office-image"]' || '"ubuntu-24.04"') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -505,6 +517,7 @@ jobs:
   record-fingerprint:
     name: Record image fingerprint
     needs:
+      - pick
       - fingerprint
       - build-deployment-image
       - deploy-emmc-bundle
@@ -512,7 +525,7 @@ jobs:
     # artifact exists. A build without upload, or with a failed upload, leaves
     # no fingerprint behind so the next scheduled run builds and uploads it.
     if: ${{ !cancelled() && inputs.upload_emmc_to_hawkbit && needs.deploy-emmc-bundle.result == 'success' && needs.build-deployment-image.result == 'success' }}
-    runs-on: ${{ fromJSON(vars.OFFICE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
     steps:
       - name: Write fingerprint marker
         run: echo "${{ needs.fingerprint.outputs.key }}" > .image-fingerprint
