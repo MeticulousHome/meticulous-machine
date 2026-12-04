@@ -102,6 +102,10 @@ function write_content() {
     # The squashfs keeps the mode, and RAUC executes the handler from the mount.
     install -m 0755 "$HANDLER" "$folder/handler.sh"
     write_manifest "$variant" >"$folder/manifest.raucm"
+    # rauc refuses a verity bundle whose squashfs is not larger than one 4096
+    # byte block, and a handler alone compresses below that. Random bytes do
+    # not compress.
+    head -c 16384 /dev/urandom >"$folder/padding.bin"
 }
 
 if [[ -n $content_only ]]; then

@@ -90,7 +90,7 @@ class HandlerBundleContentTests(unittest.TestCase):
             handler = content / variant / "handler.sh"
             self.assertEqual(handler.read_bytes(), HANDLER.read_bytes())
             self.assertEqual(stat.S_IMODE(handler.stat().st_mode), 0o755)
-            self.assertEqual(sorted(path.name for path in (content / variant).iterdir()), ["handler.sh", "manifest.raucm"])
+            self.assertEqual(sorted(path.name for path in (content / variant).iterdir()), ["handler.sh", "manifest.raucm", "padding.bin"])
 
     def test_version_that_would_split_the_handler_arguments_is_refused(self):
         for version in ("1.0 extra", "1.0;reboot", "$(id)", "a/b"):
