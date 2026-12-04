@@ -109,8 +109,17 @@ function bench_preflight() {
         [ ! -e /tmp/updating ] || echo "an update is running (/tmp/updating exists)"
         busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation | grep -q idle ||
             echo "RAUC is not idle"
-        # Until this ran, the boot counter of this boot is still one short.
-        systemctl is-active -q meticulous-rauc.service || echo "meticulous-rauc.service is not active yet"
+        # Until meticulous-rauc.service ran, the boot counter of this boot is
+        # still one short. Its state says nothing afterwards: the first restart
+        # of the backend or watcher stops it for good (Requires=), which is how
+        # a machine looks after its first 03:00. So ask for its result instead.
+        case "$(systemctl show -p Result --value meticulous-rauc.service)/$(systemctl show -p ExecMainStatus --value meticulous-rauc.service)/$(systemctl show -p ExecMainExitTimestampMonotonic --value meticulous-rauc.service)" in
+        success/0/0) echo "meticulous-rauc.service has not run in this boot yet" ;;
+        success/0/*) ;;
+        *) echo "meticulous-rauc.service did not mark this boot good" ;;
+        esac
+        systemctl show -p ActiveState --value meticulous-rauc.service | grep -qE "^(active|inactive)$" ||
+            echo "meticulous-rauc.service is still starting or failed"
     ')" || die "preflight could not run"
     [ -z "$problems" ] || die "the machine is not ready: $problems"
 }
