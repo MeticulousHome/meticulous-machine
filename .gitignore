@@ -13,3 +13,6 @@ bundle.rauc
 venv
 __pycache__/
 *.py[cod]
+
+# Output of the bench/ scripts
+bench-results/

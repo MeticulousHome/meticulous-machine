@@ -1,0 +1,116 @@
+# shellcheck shell=bash
+# Shared by the bench scripts, which run on a developer Mac (bash 3.2) and talk
+# to one bench machine as root over ssh. Sourced, not executed.
+
+# The seven app packages (generate-app-lock.py: APPS).
+# shellcheck disable=SC2034  # used by the scripts that source this
+readonly BENCH_APPS="meticulous-backend meticulous-dial meticulous-watcher meticulous-web-ui meticulous-plotter-ui meticulous-crash-reporter meticulous-firmware"
+
+# Where bench/handler-test/handler.sh leaves its marker.
+# shellcheck disable=SC2034
+readonly BENCH_MARKER_DIR="/meticulous-user/handler-test"
+# shellcheck disable=SC2034
+readonly BENCH_MARKER="$BENCH_MARKER_DIR/last-run.txt"
+
+# The items of a snapshot (snapshot-state.sh) that check-handler-bundle.sh
+# requires to be the same before and after, and what each one proves.
+# shellcheck disable=SC2034
+readonly BENCH_COMPARED_ITEMS="\
+rauc-status.json:slot status unchanged (rauc status)
+central-raucs.txt:slot status file unchanged (central.raucs)
+boot-counters.txt:BOOT_ORDER and BOOT_x_LEFT unchanged
+fw-printenv.txt:whole U-Boot environment unchanged
+boot-env-files.txt:U-Boot environment files not rewritten
+cmdline.txt:booted slot unchanged
+boot-id.txt:no reboot happened
+slot-filesystems.txt:slot filesystems not written or mounted
+blkid.txt:slot labels and UUIDs unchanged
+mounts.txt:no mount left behind
+image-identity.txt:image version and channel unchanged
+unit-states.txt:no unit changed state
+failed-units.txt:no new failed unit
+scheduled-shutdown.txt:no reboot scheduled
+update-flags.txt:no update flag left behind
+app-packages.txt:app packages unchanged
+app-files.txt:app files unchanged"
+
+# One connection for the whole run, so a password is typed once at most. Not
+# BatchMode: the root password shown on the Dial is a normal way in.
+BENCH_SSH_OPTIONS=(
+    -o ConnectTimeout=5
+    -o ServerAliveInterval=15
+    -o ControlMaster=auto
+    -o ControlPersist=600
+    -o "ControlPath=/tmp/bench-ssh-%C"
+)
+
+function die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+# bench_target <ip or root@ip>: sets MACHINE for mssh and mscp.
+function bench_target() {
+    MACHINE="${1#root@}"
+    case "$MACHINE" in
+    "" | -* | *[!A-Za-z0-9.:_-]*) die "not a machine address: $1" ;;
+    esac
+}
+
+function mssh() {
+    # shellcheck disable=SC2029  # the command is meant to be expanded here
+    ssh "${BENCH_SSH_OPTIONS[@]}" "root@$MACHINE" "$@"
+}
+
+# mscp <local file>... <remote path>
+function mscp() {
+    local arguments=("$@")
+    local last=$((${#arguments[@]} - 1))
+    local destination="${arguments[$last]}"
+    unset "arguments[$last]"
+    scp -q "${BENCH_SSH_OPTIONS[@]}" "${arguments[@]}" "root@$MACHINE:$destination"
+}
+
+# Proves we reached a Meticulous machine and says which one, before anything
+# is changed on it.
+function bench_identify() {
+    local identity
+    # shellcheck disable=SC2016  # expanded on the machine
+    identity="$(mssh 'echo "$(hostname) image=$(cat /opt/image-build-version 2>/dev/null) channel=$(cat /etc/hawkbit/channel 2>/dev/null)"')" ||
+        die "cannot ssh to root@$MACHINE"
+    case "$identity" in
+    meticulous*) echo "Machine: $identity" ;;
+    *) die "root@$MACHINE does not look like a Meticulous machine: $identity" ;;
+    esac
+}
+
+# bench_find_deb <dir> <package>: the path of the package's .deb below <dir>,
+# nothing if there is none. Our debs are named <package>_<version>_<arch>.deb,
+# except the Dial's, which is meticulous-dial.deb.
+# Fails when there is more than one. It is called in $(...), where an exit would
+# only end the subshell, so the caller has to test the status:
+#   deb="$(bench_find_deb "$dir" "$app")" || exit 1
+function bench_find_deb() {
+    local found
+    found="$(find "$1" -type f \( -name "$2_*.deb" -o -name "$2.deb" \) | LC_ALL=C sort)"
+    if [ "$(printf '%s\n' "$found" | grep -c .)" -gt 1 ]; then
+        echo "ERROR: more than one $2 package below $1:
+$found" >&2
+        return 1
+    fi
+    printf '%s' "$found"
+}
+
+# Stops unless the machine is in a state a check may start in: no update
+# running and the boot counter of this boot already put back.
+function bench_preflight() {
+    local problems
+    problems="$(mssh '
+        [ ! -e /tmp/updating ] || echo "an update is running (/tmp/updating exists)"
+        busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation | grep -q idle ||
+            echo "RAUC is not idle"
+        # Until this ran, the boot counter of this boot is still one short.
+        systemctl is-active -q meticulous-rauc.service || echo "meticulous-rauc.service is not active yet"
+    ')" || die "preflight could not run"
+    [ -z "$problems" ] || die "the machine is not ready: $problems"
+}
