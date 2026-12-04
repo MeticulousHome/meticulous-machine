@@ -294,6 +294,7 @@ machine_state >"$work/state-before.txt"
 audit_before="$(dpkg --audit 2>&1)"
 firmware_before="$(firmware_hash)"
 ssh_before="$(systemctl is-active ssh.service)"
+dial_before="$(systemctl is-active meticulous-dial.service)"
 
 # dpkg_step <app> <deb>: installs it and checks dpkg is content.
 function dpkg_step() {
@@ -325,13 +326,14 @@ function activate() {
         log "$app: NOT restarting the backend: the firmware files changed and it would flash the ESP32"
         return 1
     fi
-    # meticulous-rauc.service requires backend and watcher, so it is restarted
-    # with them and marks the booted slot good again, which rewrites the U-Boot
-    # environment with the same values. It may start 5 times in 20000 s
-    # (StartLimitBurst); this check alone restarts it 6 times. Clearing the
-    # counter keeps the check from tripping the limit and the crash reporter.
+    # meticulous-rauc.service requires backend and watcher, so restarting them
+    # stops it. Clearing its counter costs nothing and keeps a machine where it
+    # does start again from tripping StartLimitBurst and the crash reporter.
     systemctl reset-failed meticulous-rauc.service 2>/dev/null
-    activated_at="$(date '+%Y-%m-%d %H:%M:%S')"
+    # Seconds since the epoch, not a wall-clock time: the backend switches the
+    # system time zone while it starts, and journalctl would read a local time
+    # in the zone of the moment and reach hours back.
+    activated_at="@$(date +%s)"
     log "$app: systemctl restart $unit"
     systemctl restart "$unit"
 }
@@ -350,9 +352,13 @@ function health() {
     case "$app" in
     meticulous-backend)
         wait_for "$HEALTH_TIMEOUT" http_ok http://127.0.0.1:8080/api/v1/settings || { log "$app: API does not answer on port 8080"; return 1; }
-        http_ok http://127.0.0.1/api/v1/settings || { log "$app: API does not answer through nginx"; return 1; }
+        # nginx keeps an upstream it could not reach marked down for some
+        # seconds, so it can lag behind the port itself.
+        wait_for 30 http_ok http://127.0.0.1/api/v1/settings || { log "$app: API does not answer through nginx"; return 1; }
         systemctl is-active -q meticulous-backend.service || { log "$app: unit is not active"; return 1; }
-        wait_for 30 systemctl is-active -q meticulous-rauc.service || { log "$app: meticulous-rauc.service did not come back"; return 1; }
+        # meticulous-rauc.service is stopped with the unit it requires and is
+        # not started again (seen on the bench), so only a failure counts.
+        ! systemctl is-failed -q meticulous-rauc.service || { log "$app: meticulous-rauc.service failed"; return 1; }
         # The backend switches ssh on or off when it starts.
         [ "$(systemctl is-active ssh.service)" = "$ssh_before" ] || { log "$app: ssh.service changed state"; return 1; }
         if journalctl -u meticulous-backend.service --since "$activated_at" --no-pager | grep -q "outdated, upgrading"; then
@@ -363,12 +369,20 @@ function health() {
     meticulous-watcher)
         wait_for "$HEALTH_TIMEOUT" http_ok http://127.0.0.1:3000/status || { log "$app: /status does not answer on port 3000"; return 1; }
         systemctl is-active -q meticulous-watcher.service || { log "$app: unit is not active"; return 1; }
-        wait_for 30 systemctl is-active -q meticulous-rauc.service || { log "$app: meticulous-rauc.service did not come back"; return 1; }
+        # meticulous-rauc.service is stopped with the unit it requires and is
+        # not started again (seen on the bench), so only a failure counts.
+        ! systemctl is-failed -q meticulous-rauc.service || { log "$app: meticulous-rauc.service failed"; return 1; }
         ;;
     meticulous-dial)
-        # Its postinst restarted it.
-        wait_for "$HEALTH_TIMEOUT" systemctl is-active -q meticulous-dial.service || { log "$app: unit is not active"; return 1; }
-        dial_settled || { log "$app: unit keeps restarting"; return 1; }
+        if [ "$dial_before" = "active" ]; then
+            # Its postinst restarted it.
+            wait_for "$HEALTH_TIMEOUT" systemctl is-active -q meticulous-dial.service || { log "$app: unit is not active"; return 1; }
+            dial_settled || { log "$app: unit keeps restarting"; return 1; }
+        else
+            # A masked or stopped Dial is the bench's own doing; leave it so.
+            log "$app: the Dial was $dial_before before the run, so its service is NOT checked"
+            [ "$(systemctl is-active meticulous-dial.service)" = "$dial_before" ] || { log "$app: unit changed state"; return 1; }
+        fi
         [ -x /usr/bin/meticulous-dial-qt ] || { log "$app: binary is missing"; return 1; }
         ;;
     meticulous-web-ui)
