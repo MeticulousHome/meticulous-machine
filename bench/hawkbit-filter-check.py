@@ -604,9 +604,12 @@ class Check:
         self.step("Step 3: report channel and boot mode, no installed_version yet")
         self.ddi.report_attributes(update_channel=channel, boot_mode=BOOT_MODE)
         found = mgmt.matching_targets(platform_query(channel))
+        # Seen on the production server: "!=" does not match a missing attribute,
+        # so the "off the platform" side needs its own term for such machines
+        # (attribute.installed_version =is= null matches them).
         self.observe(
-            "a machine that reports no installed_version counts as NOT on the platform (gets the full image)",
-            f"platform filter query matches {found}", found == [SIM_TARGET],
+            "a machine that reports no installed_version is NOT matched by the != term of the platform filter",
+            f"platform filter query matches {found}", found == [],
         )
 
         self.step(f"Step 4: report installed_version={OLD_PLATFORM}")
@@ -696,16 +699,19 @@ class Check:
             self.show(actions), kept is not None and not kept["cancelling"] and queued is not None,
         )
         links = self.ddi.links()
+        # Seen on the production server: the flag keeps the full image open, but
+        # the newest assignment is the one offered. The installer's platform
+        # check is what stops an app release on the wrong platform.
         self.observe(
-            "the machine is still offered the full image and no cancellation",
-            links, links.get("deploymentBase") == full_image["id"] and "cancelAction" not in links,
+            "the machine is offered the newest assignment, the app release, and no cancellation",
+            links, queued is not None and links.get("deploymentBase") == queued["id"] and "cancelAction" not in links,
         )
 
-        self.step("Step 10: the machine installs the full image, then the app release")
+        self.step("Step 10: the full image, still open, can be finished; the app release stays offered")
         self.finish("deploymentBase", full_image["id"])
         links = self.ddi.links()
         self.observe(
-            "after the full image the queued app release is offered",
+            "after the full image the app release is still offered",
             f"{links}; {self.target_state()}", queued is not None and links.get("deploymentBase") == queued["id"],
         )
         if queued is not None:
@@ -760,7 +766,9 @@ class Check:
             self.observe(
                 "without the flag the pending full image IS cancelled by the app release",
                 f"{self.show(actions)}; links {links}",
-                closed_by_server or (cancelled is not None and cancelled["cancelling"] and links.get("cancelAction") == unprotected["id"]),
+                # Seen on the production server: the action goes to cancelling and
+                # the app release is offered; the device gets no cancel link.
+                closed_by_server or (cancelled is not None and cancelled["cancelling"]),
             )
             if cancelled is not None and cancelled["cancelling"]:
                 self.finish("cancelAction", unprotected["id"])

@@ -578,6 +578,9 @@ class FakeHawkbit:
                 actual = entry["attributes"].get(field.split(".", 1)[1])
             else:
                 actual = controller_id if field == "controllerId" else entry.get("name")
+            if actual is None and field.startswith("attribute."):
+                # As hawkBit: neither == nor != matches a missing attribute.
+                return False
             equal = str(actual).startswith(value[:-1]) if value.endswith("*") else actual == value
             if equal != (operator == "=="):
                 return False
@@ -632,8 +635,11 @@ class FakeHawkbit:
             links = {} if target["polled"] else {"configData": {"href": f"https://x/{controller_id}/configData"}}
             target["polled"] = True
             open_actions = [action for action in target["actions"] if action["active"]]
+            # As hawkBit: the newest assignment is the one offered; an action
+            # being cancelled only shows when nothing newer is open.
+            updates = [action for action in open_actions if action["type"] != "cancel"]
             if open_actions:
-                first = open_actions[0]
+                first = updates[-1] if updates else open_actions[0]
                 kind = "cancelAction" if first["type"] == "cancel" else "deploymentBase"
                 links[kind] = {"href": f"https://x/{controller_id}/{kind}/{first['id']}?c=1"}
             return {"config": {"polling": {"sleep": "00:05:00"}}, "_links": links}

@@ -180,11 +180,22 @@ If a delete fails at the end, the script names what is left and exits non-zero; 
 `CHECK 2: PASS (filter auto-assignment and manual assignment only; ...)` and "nothing
 named bench-appbundle-* is left on the server". The steps that carry the answers:
 
-- Step 9: the full image action stays open and is not being cancelled, the app release
-  is queued behind it, and the machine is still offered the full image.
+- Step 3: a machine that reports no `installed_version` is not matched by the `!=` term
+  of the platform filter. This is how hawkBit treats a missing attribute, so the
+  "not on the platform" side needs its own term for such machines:
+  `attribute.installed_version =is= null` matches them.
+- Step 9: the full image action stays open and is not being cancelled, but the machine
+  is offered the newer app release, not the full image. hawkBit offers the newest
+  assignment first, so the installer's platform check is what stops an app release on
+  the wrong platform; the flag only keeps the full image from being cancelled.
 - Step 11: after the target reports the new platform, it leaves the platform filter,
   enters the app filter, and hawkBit assigns the app release on its own.
 - Step 13: without the flag, the same app release does cancel the pending full image.
+  The action goes to cancelling and the app release is offered; the machine gets no
+  cancel link while a newer assignment is open.
+
+The expectations of steps 3, 9 and 13 are what the production server (hawkBit 1.0.3)
+did on 2026-12-04, not what the design first assumed.
 
 - Step 14: the upload script's cancel removes the flagged full image. The flag is only
   read when a new assignment overrides older actions, not on an explicit cancel. So a
@@ -213,10 +224,10 @@ A PASS says nothing about these, and the verdict line repeats it:
 
 | Failing step | Meaning for the design |
 |---|---|
-| 3 | A machine that reports no `installed_version` is not caught by the "not on the platform" filter. Old images would get neither release and need a third filter. |
+| 3 | The `!=` term matched a machine without `installed_version`. The server treats missing attributes differently from 1.0.3; the extra `=is= null` term may then be redundant. |
 | 8 | Auto-assignment did not assign the full image. Check `rollout.approval.enabled` and the confirmation flow in step 0. |
-| 9 | The required migration step does not protect a pending full image on this server. App releases must then not be assigned while a full image is open, which the upload script would have to enforce. |
-| 10 | The queued app release is lost or served out of order after the full image. |
+| 9 | First line: the required migration step does not keep a pending full image open on this server. App releases must then not be assigned while a full image is open, which the upload script would have to enforce. Second line: the server offers the older full image first, which is what the design first assumed. |
+| 10 | The app release is lost once the full image is finished. |
 | 11 | A machine that changes platform is not picked up by the app filter. The two-filter design needs a rollout or a reconciler change. |
 | 13 | The control did not cancel either. Step 9 then proves nothing; look at `repository.actions.autoclose.enabled`. |
 | 14 | The explicit cancel left the flagged full image open. The upload script's channel-wide cancel would then not remove it; check the server's hawkBit version before relying on that. |
