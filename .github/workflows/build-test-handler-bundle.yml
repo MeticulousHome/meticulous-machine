@@ -1,0 +1,133 @@
+name: Build handler test bundles
+
+# Builds the two signed bundles of the app bundle bench checks (bench/README.md)
+# and keeps them as a workflow artifact. Nothing here talks to hawkBit.
+#
+# A workflow file can only be dispatched once it is on the default branch, so a
+# push to bench/handler-bundle builds as well.
+on:
+  workflow_dispatch:
+    inputs:
+      rauc-run-id:
+        description: "Image build run (nightly, beta or stable) to take the rauc package from. Empty: the newest that still has one"
+        required: false
+        type: string
+  push:
+    branches:
+      - bench/handler-bundle
+
+permissions:
+  contents: read
+  # To read the rauc artifact of an image build.
+  actions: read
+
+jobs:
+  build-bundles:
+    name: Build handler test bundles
+    # Like the "Build RAUC bundle" job of build-image-channel.yml.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The image workflow signs with the rauc package its own run built. This
+      # workflow builds no components, so it takes that package from an image
+      # build instead of the older rauc of the runner's distribution.
+      #
+      # The package is installed as root and is then handed the signing key, and
+      # any run of this public repository can upload an artifact named "rauc".
+      # So only the artifact of a successful image build of a release branch of
+      # this repository itself is taken, also when a run id is given by hand.
+      - name: Download rauc artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAUC_RUN_ID: ${{ inputs.rauc-run-id }}
+        run: |
+          trusted='
+            (.head_repository.id == .repository.id)
+            and (.head_branch == "nightly" or .head_branch == "beta" or .head_branch == "stable")
+            and .path == ".github/workflows/build-nightly-image.yml"
+            and (.event == "schedule" or .event == "workflow_dispatch")
+            and .conclusion == "success"'
+
+          function is_trusted() {
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" --jq "$trusted")" = "true" ]
+          }
+
+          run_id=""
+          if [ -n "$RAUC_RUN_ID" ]; then
+            case "$RAUC_RUN_ID" in
+              *[!0-9]*) echo "::error::rauc-run-id is not a run id"; exit 1 ;;
+            esac
+            if ! is_trusted "$RAUC_RUN_ID"; then
+              echo "::error::run $RAUC_RUN_ID is not a successful image build of nightly, beta or stable in this repository"
+              exit 1
+            fi
+            run_id="$RAUC_RUN_ID"
+          else
+            # Newest first. The list itself is only a pre-filter; each candidate
+            # is confirmed against its run.
+            candidates=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=rauc&per_page=100" --jq '
+              .artifacts[]
+              | select(.expired == false)
+              | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
+              | select(.workflow_run.head_branch == "nightly" or .workflow_run.head_branch == "beta" or .workflow_run.head_branch == "stable")
+              | .workflow_run.id')
+            for candidate in $candidates; do
+              if is_trusted "$candidate"; then
+                run_id="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$run_id" ]; then
+            echo "::error::no successful image build of nightly, beta or stable has a rauc artifact left; run one, or pass rauc-run-id"
+            exit 1
+          fi
+          echo "Taking rauc from run $run_id"
+          gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n rauc -D components/rauc/build
+
+      - name: Install Ubuntu dependencies
+        run: |
+          # rauc bundle calls mksquashfs, which the rauc package does not depend on.
+          sudo apt update && sudo apt install -y squashfs-tools
+          find components/rauc/build/
+          sudo apt install --reinstall ./components/rauc/build/rauc_*_amd64.deb
+          rauc --version
+          # The machines run RAUC 1.12 and the manifest is written for it.
+          rauc --version | grep -q '1\.12' || { echo "::error::this is not RAUC 1.12"; exit 1; }
+
+      - name: Run handler bundle tests
+        run: |
+          bash -n make-test-handler-bundle.sh
+          python3 -m unittest -v tests/test_bench_checks.py
+
+      # As late as possible: nothing above runs with the signing key on disk.
+      - name: Clone private repository
+        uses: actions/checkout@v4
+        with:
+          repository: MeticulousHome/rauc-secrets
+          token: ${{ secrets.GH_ORG_WORKFLOW }}
+          path: components/rauc-secrets
+          persist-credentials: false
+
+      - name: Build handler test bundles
+        run: |
+          version="$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}-g${GITHUB_SHA::8}"
+          ./make-test-handler-bundle.sh --version "$version" --cert components/rauc-secrets/keys/beta.rsa4096.cert.pem --key components/rauc-secrets/keys/beta.rsa4096.key.pem
+
+      - name: Show the bundles
+        run: |
+          for bundle in rauc_meticulous_handlertest_*.raucb; do
+            rauc info --keyring rauc-config/beta.rsa4096.cert.pem "$bundle"
+            sha256sum "$bundle"
+          done
+
+      - name: Upload handler test bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: handler-test-bundles
+          path: rauc_meticulous_handlertest_*.raucb
+          if-no-files-found: error

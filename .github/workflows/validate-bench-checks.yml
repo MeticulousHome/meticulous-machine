@@ -1,0 +1,44 @@
+name: Validate app bundle bench checks
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/validate-bench-checks.yml"
+      - ".github/workflows/build-test-handler-bundle.yml"
+      - "make-test-handler-bundle.sh"
+      - "bench/**"
+      - "tests/test_bench_checks.py"
+  push:
+    branches:
+      - beta
+      - nightly
+    paths:
+      - ".github/workflows/validate-bench-checks.yml"
+      - ".github/workflows/build-test-handler-bundle.yml"
+      - "make-test-handler-bundle.sh"
+      - "bench/**"
+      - "tests/test_bench_checks.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pick:
+    uses: MeticulousHome/office-runners-pick/.github/workflows/pick-runner.yml@main
+    secrets:
+      OFFICE_RUNNERS_READER_KEY: ${{ secrets.OFFICE_RUNNERS_READER_KEY }}
+
+  validate:
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    steps:
+      - name: Checkout meticulous-machine
+        uses: actions/checkout@v4
+
+      # No machine and no hawkBit server: the hawkBit check runs against a
+      # stand-in inside the tests.
+      - name: Run bench check tests
+        run: |
+          bash -n make-test-handler-bundle.sh
+          python3 -m unittest -v tests/test_bench_checks.py
