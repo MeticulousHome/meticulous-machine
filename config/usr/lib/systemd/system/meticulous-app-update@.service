@@ -1,0 +1,26 @@
+# The instance name is the trigger: timer (03:00), dial (approved on the Dial),
+# boot (continues what the boot unit began) or manual.
+#
+# This file is not in system-services/ on purpose: everything there is linked
+# into multi-user.target.wants, and a template cannot be started without an
+# instance.
+[Unit]
+Description=Meticulous app update: apply step (%i)
+After=meticulous-app-update-boot.service
+# The tool counts its own attempts and ends a transaction by itself. The start
+# limit only stops a tool that crashes before it can do that; the failsafe unit
+# then makes sure the apps run.
+StartLimitIntervalSec=14h
+StartLimitBurst=6
+OnFailure=meticulous-app-update-failsafe.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/bin/meticulous-app-update run --trigger=%i
+# However the tool ended, the apps must be left unmasked and started.
+ExecStopPost=-/usr/local/bin/meticulous-app-update-failsafe run
+Restart=on-failure
+RestartSec=20
+# A backstop only: every wait inside the tool has its own, shorter bound.
+TimeoutStartSec=135min
+User=root
