@@ -13,25 +13,23 @@
 #     rauc-config/, misc/, scripts/ and the workflows themselves all live here
 #     and none of them is covered by a component cache;
 #   - every repository declared in config.sh (overlaid by
-#     images/<image>.versions.sh) that update-sources.sh checked out: its URL,
-#     branch and the commit actually checked out. Nothing is listed here; the
+#     images/<image>.versions.sh) that goes into the image: its URL, branch and
+#     the commit update-sources.sh would check out. Nothing is listed here; the
 #     set comes from config.sh so that it stays the only place to maintain.
-#     A declared repository that is not checked out (e.g. the mobile app,
-#     which --all does not fetch) is reported and left out;
-#   - the Debian archive state. make-rootfs.sh runs `apt update` and
-#     `apt dist-upgrade` inside the rootfs against the suites that debian-fika
-#     enables in its sources.list, so a new security or point-release upload
-#     changes the image even when every component cache hits. We hash the
-#     InRelease file of each suite, which the archive republishes on every
-#     change.
+#     Only the repositories that `update-sources.sh --all --firmware --plotter`
+#     does not fetch (NOT_IN_IMAGE below) are left out.
 #
-# If the archive state cannot be read, the fingerprint is made unique so that
-# the caller never skips a build on incomplete information.
+# Commits are resolved on the remote with `git ls-remote`, so no sources need
+# to be checked out. Fetching linux-fika alone takes minutes even shallow.
 #
-# Sources must already be checked out (./update-sources.sh --all --image <image>
-# --firmware --plotter).
+# If a commit cannot be resolved, the fingerprint is made unique so that the
+# caller never skips a build on incomplete information.
 #
 set -euo pipefail
+
+# Declared in config.sh but not fetched by `update-sources.sh --all`, so not
+# part of the image.
+NOT_IN_IMAGE=" DASH MOBILE "
 
 image="${1:-}"
 if [[ -z "${image}" ]]; then
@@ -44,22 +42,19 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source scripts/image-config.sh
 load_image_config "${image}"
 
-# Mirrors the sources.list that debian-fika/create_rootfs.sh writes into the
-# base rootfs: <distro>, <distro>-updates, <distro>-backports and
-# <distro>-security, plus trixie pinned low for libc.
-distro="$(sed -n 's/^DISTRO=\([a-z]*\).*/\1/p' "${DEBIAN_SRC_DIR}/create_rootfs.sh" | head -n1)"
-distro="${distro:-bookworm}"
-
 {
     echo "image=${image}"
     echo "machine=$(git rev-parse HEAD)"
 
     for name in $(image_repo_names); do
-        src_dir="$(repo_var "${name}" SRC_DIR)"
-        if [[ ! -e "${src_dir}/.git" ]]; then
-            echo "repo=${name} is declared in config.sh but not checked out at ${src_dir}; not part of this image." >&2
+        if [[ "${NOT_IN_IMAGE}" == *" ${name} "* ]]; then
+            echo "repo=${name} is declared in config.sh but not part of this image." >&2
             continue
         fi
-        echo "repo=${name} url=$(repo_var "${name}" GIT) branch=$(repo_var "${name}" BRANCH) rev=$(repo_head "${name}")"
+        if ! rev="$(repo_remote_rev "${name}")"; then
+            echo "::warning::Could not resolve ${name} ($(repo_var "${name}" GIT) $(repo_var "${name}" REV) on $(repo_var "${name}" BRANCH)); the image fingerprint will not match any previous build." >&2
+            rev="unresolved-${GITHUB_RUN_ID:-$$}-$(date +%s)"
+        fi
+        echo "repo=${name} url=$(repo_var "${name}" GIT) branch=$(repo_var "${name}" BRANCH) rev=${rev}"
     done
 } | tee /dev/stderr | sha256sum | awk '{print $1}'
