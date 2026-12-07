@@ -91,9 +91,8 @@ jobs:
         run: |
           git config --global url."https://${{ secrets.GH_ORG_WORKFLOW }}@github.com/".insteadOf "git@github.com:"
 
-      - name: Checkout all component sources
-        run: ./update-sources.sh --all --image "${{ inputs.image }}" --firmware --plotter
-
+      # The fingerprint resolves component commits with `git ls-remote`, so no
+      # component sources are fetched here.
       - name: Compute image fingerprint
         id: fingerprint
         run: |
