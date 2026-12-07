@@ -71,6 +71,9 @@ while [[ $# -gt 0 ]]; do
         die "Invalid argument: $option"
         ;;
     esac
+    # An empty path would be read as the caller's folder, which --content-only
+    # replaces. Only the revision may be empty: it then counts as not given.
+    [[ -n $1 || $option == --db-revision ]] || die "$option needs a value"
     case $option in
     --release) release="$1" ;;
     --base-lock) base_lock=$(absolute "$1") ;;
@@ -207,7 +210,12 @@ function write_content() {
 }
 
 if [[ -n $content_only ]]; then
-    write_content "$content_only"
+    # Written aside first: a release that is refused while its content is put
+    # together neither leaves half a folder nor costs the earlier output.
+    write_content "$build_dir/content"
+    rm -rf "$content_only"
+    mkdir -p "$content_only"
+    cp -Rp "$build_dir/content/." "$content_only/"
     exit 0
 fi
 

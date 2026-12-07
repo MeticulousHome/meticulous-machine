@@ -359,6 +359,10 @@ class BundleContentTests(BundleTestCase):
             content = self.make_content("--db-revision", "0123456789ab")
             lock = json.loads((content / "app-lock.json").read_text())
             self.assertEqual(lock["apps"]["meticulous-backend"]["db_revision"], "0123456789ab")
+        with self.subTest("empty: the one the platform states"):
+            content = self.make_content("--db-revision", "")
+            lock = json.loads((content / "app-lock.json").read_text())
+            self.assertEqual(lock["apps"]["meticulous-backend"]["db_revision"], BASE_DB_REVISION)
 
     def test_relative_paths_are_the_callers_not_the_scripts(self):
         self.new_deb("meticulous-plotter-ui", "1.2.0")
@@ -375,6 +379,17 @@ class BundleContentTests(BundleTestCase):
         self.make_content("--deb", self.new_deb("meticulous-dial", "2.0.0"))
         content = self.make_content("--deb", self.new_deb("meticulous-dial", "2.1.0"))
         self.assertEqual([path.name for path in (content / "debs").iterdir()], ["meticulous-dial_2.1.0_arm64.deb"])
+
+    def test_release_refused_at_its_payload_keeps_the_earlier_output(self):
+        content = self.make_content("--deb", self.new_deb("meticulous-dial", "2.0.0"))
+        before = {name: (content / name).read_bytes() for name in self.files(content)}
+        # The lock takes this version, a file name cannot.
+        unnameable = fake_deb(self.folder / "new" / "dial.deb", "meticulous-dial", "2/0")
+        done = self.make(
+            "--release", RELEASE, "--base-lock", self.base_lock, "--deb", unnameable, "--content-only", content
+        )
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual({name: (content / name).read_bytes() for name in self.files(content)}, before)
 
     def test_folder_that_holds_something_else_is_not_replaced(self):
         self.content.mkdir()
@@ -421,6 +436,17 @@ class BundleRefusalTests(BundleTestCase):
             with self.subTest(case):
                 self.refused(*arguments)
 
+    def test_empty_value_is_not_the_folder_the_script_is_called_from(self):
+        work = self.folder / "work"
+        work.mkdir()
+        done = self.make("--release", RELEASE, "--base-lock", self.base_lock, "--content-only", "", cwd=work)
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(list(work.iterdir()), [])
+        for option in ("--release", "--base-lock", "--deb", "--cert", "--key", "--out"):
+            with self.subTest(option=option):
+                rest = [] if option == "--base-lock" else ["--base-lock", self.base_lock]
+                self.assertIn(f"{option} needs a value", self.refused("--release", RELEASE, *rest, option, ""))
+
     def test_payload_the_lock_cannot_take_is_refused(self):
         other = fake_deb(self.folder / "new" / "rauc_1.12_all.deb", "rauc", "1.12")
         not_a_package = self.folder / "new" / "meticulous-dial_9_arm64.deb"
@@ -435,6 +461,9 @@ class BundleRefusalTests(BundleTestCase):
                 "--deb", self.new_deb("meticulous-dial", "2.0.0"), "--deb", self.new_deb("meticulous-dial", "2.1.0"),
             ],
             "the same file twice": ["--deb", self.base_debs["meticulous-dial"], "--deb", self.base_debs["meticulous-dial"]],
+            "version that cannot be in a file name": [
+                "--deb", fake_deb(self.folder / "new" / "dial.deb", "meticulous-dial", "2/0"),
+            ],
             "backend without a database revision": ["--deb", without_revision],
             "revision that is not 12 hex digits": ["--db-revision", "c4d2e9f1a7b"],
             "revision in capitals": ["--db-revision", "C4D2E9F1A7B3"],
