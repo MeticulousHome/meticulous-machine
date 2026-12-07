@@ -1,0 +1,22 @@
+channel: "nightly"
+timestamp: "2026-12-07T17-57-36"
+build-version: "2026M1600-nightly"
+versions:
+  meticulous-machine: "e9a937e0a422a075f04f00b89fb552e400022c5d"
+  linux: "5315a4575a056e9aed91e45e482e697cc1c06a71"
+  uboot: "e0e3843b7d6745d03007baf8b956b71f5b6c1265"
+  atf: "bed39c167c883b335d5fc1046ce16e10a611b4c4"
+  imx-mkimage: "71b8c18af93a5eb972d80fbec290006066cff24f"
+  debian: "db279cf0c71d35b1a9930699bca0446414390549"
+  backend: "80ce2284e1c8cfe791e8c6db62048fdb612d88a1"
+  dial: "7235067a2b80d279cc43a911cd2b85a0266e48de"
+  web-app: "3d5a31002748b60be3fc168ad6f07cc7fed8ba90"
+  watcher: "198691006a52489cf308fdc37d047c2f610b2295"
+  firmware: "7220545c2772c697d13fddf6a63eebc4fffe4fd7"
+  rauc: "5bfe41573dcb764a7162b17c6fc392ee01804672"
+  hawkbit: "a9e2de58dfe4f52f193a8dc64db66c5e7b802618"
+  psplash: "5b0085b559f1aac09c0a88f85f203ab332bbe1c9"
+  plotter-ui: "c6330325c7a6cf498360289f2d60813653962a5f"
+  crash-reporter: "ebf10c09c463575279f63d8f227e4b29f369f4d0"
+changes:
+  {}  # no component changes detected
