@@ -498,6 +498,19 @@ class AppLockTest(unittest.TestCase):
                 self.assertIn("Meticulous-Db-Revision", done.stderr)
                 self.assertFalse(self.lock_file.exists())
 
+    def test_revision_field_without_a_value_is_refused(self):
+        # What a build that lost the revision leaves: the field, with nothing
+        # in it. Not a backend from before the field, which has no such line.
+        for line in ("Meticulous-Db-Revision:\n", "Meticulous-Db-Revision: \n"):
+            with self.subTest(line=line):
+                backend = plain_deb(
+                    self.tmp / "meticulous-backend_1.0.0_arm64.deb", "meticulous-backend", "1.0.0", "arm64", line
+                )
+                done = self.write("--deb", str(backend))
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("Meticulous-Db-Revision", done.stderr)
+                self.assertFalse(self.lock_file.exists())
+
     def test_revision_is_read_whatever_the_case_of_its_field_name(self):
         module = load(GENERATE_APP_LOCK, "generate_app_lock_field_case_test")
         backend = plain_deb(
@@ -764,6 +777,12 @@ class AppReleaseTest(unittest.TestCase):
             with self.subTest(revision=revision):
                 self.assertIn("--db-revision", self.refused("--db-revision", revision))
         self.refused("--deb", str(self.new_backend(revision="not-a-revision")))
+        # A field without a value is a wrong value, not a package without the field.
+        empty = plain_deb(
+            self.tmp / "meticulous-backend_1.0.2_arm64.deb", "meticulous-backend", "1.0.2", "arm64",
+            "Meticulous-Db-Revision:\n",
+        )
+        self.assertIn("Meticulous-Db-Revision", self.refused("--deb", str(empty)))
 
     def test_platform_of_before_app_releases_is_refused(self):
         self.base_file.write_text(json.dumps(dict(self.base, schema=1)))

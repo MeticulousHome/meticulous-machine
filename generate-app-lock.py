@@ -70,15 +70,27 @@ DB_REVISION = re.compile(r"[0-9a-f]{12}")
 RELEASE_VERSION = re.compile(r"[A-Za-z0-9._+-]+")
 
 
-def control_with_dpkg(deb: Path) -> dict[str, str]:
+def control_fields(control: str) -> dict[str, str]:
+    """The fields the lockfile needs, from the text of a control file. A field
+    the file does not have is not in the answer; one it has without a value is,
+    as an empty string."""
+    # dpkg does not mind the case of a field's name.
+    wanted = {field.lower(): field for field in (*CONTROL_FIELDS, DB_REVISION_FIELD)}
     fields = {}
-    # dpkg-deb prints nothing, and exits 0, for a field the package does not have.
-    for field in (*CONTROL_FIELDS, DB_REVISION_FIELD):
-        done = subprocess.run(
-            ["dpkg-deb", "-f", str(deb), field], capture_output=True, text=True, check=True
-        )
-        fields[field] = done.stdout.strip()
+    for line in control.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and key.lower() in wanted and not line[0].isspace():
+            fields[wanted[key.lower()]] = value.strip()
     return fields
+
+
+def control_with_dpkg(deb: Path) -> dict[str, str]:
+    # The whole control file, not one field at a time: asked for a field,
+    # dpkg-deb prints nothing both for a package that does not have it and for
+    # one that has it empty, and only the first is a backend from before it
+    # stated its database revision.
+    done = subprocess.run(["dpkg-deb", "-f", str(deb)], capture_output=True, text=True, check=True)
+    return control_fields(done.stdout)
 
 
 def control_without_dpkg(deb: Path) -> dict[str, str]:
@@ -105,14 +117,7 @@ def control_without_dpkg(deb: Path) -> dict[str, str]:
             control = control_tar.extractfile(names["control"]).read().decode()
     except tarfile.TarError as error:
         raise ValueError(f"unreadable control archive: {error}") from error
-    # dpkg does not mind the case of a field's name.
-    wanted = {field.lower(): field for field in (*CONTROL_FIELDS, DB_REVISION_FIELD)}
-    fields = {}
-    for line in control.splitlines():
-        key, separator, value = line.partition(":")
-        if separator and key.lower() in wanted and not line[0].isspace():
-            fields[wanted[key.lower()]] = value.strip()
-    return fields
+    return control_fields(control)
 
 
 def sha256_of(file: Path) -> str:
@@ -140,9 +145,12 @@ def deb_entry(deb: Path) -> dict:
         "filename": deb.name,
     }
     if entry["package"] == BACKEND:
-        revision = fields.get(DB_REVISION_FIELD) or None
-        # A revision that is not one would be compared to the database's on
-        # the machine and never match: better no package than that one.
+        # None only for a package without the field. One that has it empty
+        # lost the revision in its build, and passing for a backend from
+        # before the field would quietly make an image that takes no app
+        # update. Any other value would be compared to the database's on the
+        # machine and never match: better no package than that one.
+        revision = fields.get(DB_REVISION_FIELD)
         if revision is not None and not DB_REVISION.fullmatch(revision):
             raise ValueError(f"its {DB_REVISION_FIELD} `{revision}` is not 12 hexadecimal digits")
         entry["db_revision"] = revision
