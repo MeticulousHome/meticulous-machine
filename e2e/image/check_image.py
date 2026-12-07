@@ -14,6 +14,7 @@ Usage: sudo e2e/image/check_image.py --rootfs DIR --image CHANNEL
 
 import argparse
 import ast
+import hashlib
 import json
 import re
 import shlex
@@ -30,6 +31,9 @@ HERE = Path(__file__).resolve().parent
 SERVICES = ("meticulous-backend", "meticulous-watcher", "nginx")
 UNIT_DIRS = ("etc/systemd/system", "usr/lib/systemd/system", "lib/systemd/system")
 SMOKE_REPORT_UNIT = "meticulous-smoke-report.service"
+BASE_DEBS = "opt/meticulous-base-debs"
+APP_UPDATE_TOOL = "/usr/local/bin/meticulous-app-update"
+APP_UPDATE_STATE = "var/lib/meticulous-app-update"
 
 
 def leader() -> str:
@@ -257,6 +261,128 @@ def compare_app_lock(args):
     return True, seen
 
 
+def sha256_of(file: Path) -> str:
+    digest = hashlib.sha256()
+    with file.open("rb") as content:
+        for chunk in iter(lambda: content.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def base_debs_state(rootfs: Path):
+    """Whether the image keeps the packages it was built with, which is what
+    lets it take app updates, and what was seen: (True, ...) all of them, as
+    its lockfile lists them; (None, why) none, as an image with an app that
+    has no package; (False, what is wrong) some, or not the ones listed."""
+    folder = rootfs / BASE_DEBS
+    if not folder.is_dir():
+        return None, f"no /{BASE_DEBS}: this image takes no app updates"
+    kept = {file.name for file in folder.glob("*.deb")}
+    kept_lock_file = folder / "app-lock.json"
+    try:
+        kept_lock = json.loads(kept_lock_file.read_text())
+        apps = kept_lock["apps"]
+        packaged = {package: entry for package, entry in apps.items() if entry.get("packaged")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        # With no package kept nothing depends on it; with some, it is what says which.
+        return (False if kept else None), f"/{BASE_DEBS}/app-lock.json could not be read: {error!r}"
+    revision = apps.get("meticulous-backend", {}).get("db_revision")
+    has_revision = isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{12}", revision) is not None
+
+    if not kept:
+        plain = sorted(set(apps) - set(packaged))
+        if plain:
+            why = f"without a package: {', '.join(plain)}"
+        elif not has_revision:
+            why = "the backend's package does not state its database revision"
+        else:
+            why = "the build kept none of them"
+        return None, f"no package kept, this image takes no app updates ({why})"
+
+    problems = []
+    image_lock_file = rootfs / "opt/app-lock.json"
+    if not image_lock_file.is_file() or image_lock_file.read_bytes() != kept_lock_file.read_bytes():
+        problems.append(f"/opt/app-lock.json is not /{BASE_DEBS}/app-lock.json")
+    listed = set()
+    for package, entry in apps.items():
+        if package not in packaged:
+            problems.append(f"{package} has no package")
+            continue
+        name = f"{package}_{entry.get('version')}_{entry.get('architecture')}.deb"
+        listed.add(name)
+        if name not in kept:
+            problems.append(f"{name} is missing")
+        elif (folder / name).stat().st_size != entry.get("size"):
+            problems.append(f"{name} is {(folder / name).stat().st_size} bytes, the lockfile says {entry.get('size')}")
+        elif sha256_of(folder / name) != entry.get("sha256"):
+            problems.append(f"{name} does not have the sha256 the lockfile says")
+    if kept - listed:
+        problems.append(f"not in the lockfile: {', '.join(sorted(kept - listed))}")
+    if not has_revision:
+        problems.append(f"the backend's database revision is `{revision}`, not 12 hexadecimal digits")
+    if problems:
+        return False, "; ".join(problems)
+    return True, f"{len(listed)} packages in /{BASE_DEBS}, each with the size and sha256 of its lockfile; database revision `{revision}`"
+
+
+def check_base_debs(args):
+    return base_debs_state(args.rootfs)
+
+
+def check_no_app_update_state(args):
+    # The tool makes this folder, and the token in it, the first time it runs
+    # on a machine: a rootfs without one is how it knows the rootfs is new and
+    # what it remembers of that slot is about another. An image that brought
+    # its own would never look new.
+    state = args.rootfs / APP_UPDATE_STATE
+    if state.exists() or state.is_symlink():
+        return False, f"/{APP_UPDATE_STATE} is in the image"
+    return True, f"no /{APP_UPDATE_STATE}: a machine makes its own"
+
+
+def expected_capable(rootfs: Path):
+    """What the tool must say of this image; None when the image is wrong
+    about its own packages and there is nothing right to compare with."""
+    kept, _ = base_debs_state(rootfs)
+    if kept is not True:
+        return None if kept is False else False
+    lock = json.loads((rootfs / BASE_DEBS / "app-lock.json").read_text())
+    version_file = rootfs / "opt/image-build-version"
+    version = version_file.read_text().strip() if version_file.is_file() else ""
+    # An app release is made for one platform version: an image that does not
+    # know its own takes none.
+    return bool(version) and lock.get("image", {}).get("version") == version
+
+
+def check_app_update_tool(args):
+    if not (args.rootfs / APP_UPDATE_TOOL.lstrip("/")).is_file():
+        return None, f"no {APP_UPDATE_TOOL}"
+    state = args.rootfs / APP_UPDATE_STATE
+    had_state = state.exists()
+    done = inside("/usr/bin/python3", "-I", APP_UPDATE_TOOL, "status", "--json")
+    if done.returncode != 0:
+        return False, f"`status --json` exited {done.returncode}: {(done.stderr.strip() or done.stdout.strip())[-300:]}"
+    try:
+        status = json.loads(done.stdout)
+    except ValueError:
+        return False, f"`status --json` did not print JSON: {done.stdout.strip()[-300:]}"
+    capable = status.get("capable") if isinstance(status, dict) else None
+    if not isinstance(capable, bool):
+        return False, f"`status --json` has no `capable`: {done.stdout.strip()[-300:]}"
+    if state.exists() and not had_state:
+        return False, f"`status` wrote /{APP_UPDATE_STATE}, and it must write nothing"
+
+    expected = expected_capable(args.rootfs)
+    seen = f"`status --json` exited 0, capable `{str(capable).lower()}`"
+    if expected is None:
+        return True, f"{seen} (not compared: the packages the image keeps are wrong)"
+    # The tool takes its slot from the kernel command line, which is this
+    # computer's here: without one it may say it is not capable whatever the image has.
+    if status.get("slot") is None and capable is False and expected:
+        return True, f"{seen} without a slot (the image keeps its packages; not compared, there is no rauc.slot here)"
+    return capable == expected, f"{seen}, the image {'keeps' if expected else 'does not keep'} what an app update needs"
+
+
 def check_update_channel(args):
     # ota.py: a machine that boots an image it has not run before (a new one,
     # or one just updated) follows that image's channel.
@@ -347,6 +473,12 @@ print(json.dumps(failed))
 """
 
 
+def unit_script(command: list[str]) -> str:
+    """The script a unit's Python command runs: what follows the interpreter
+    and its options, as in `python3 -I /usr/local/bin/script`."""
+    return next((argument for argument in command[1:] if not argument.startswith("-")), "")
+
+
 def check_python_imports(args):
     # /opt/meticulous-venv/bin/python3 was the Python backend's virtualenv; on
     # images with the Rust backend it is the image's own python3, and the smoke
@@ -357,7 +489,7 @@ def check_python_imports(args):
     # optional import, which this would count as missing.
     problems, fine = [], []
     for unit, command in python_units(args.rootfs).items():
-        interpreter, script = command[0], command[1] if len(command) > 1 else ""
+        interpreter, script = command[0], unit_script(command)
         if not script.startswith("/usr/local/bin/"):
             continue
         modules = imported_modules(args.rootfs / script.lstrip("/"))
@@ -456,6 +588,9 @@ CHECKS = [
     ("Every component as images/<channel>.versions.sh, or config.sh for nightly, pins it", check_versions),
     ("It carries the firmware it was built with", check_firmware),
     ("Every app is the package its lockfile lists", check_app_lock),
+    ("The image keeps the packages its lockfile lists", check_base_debs),
+    ("The image has no app update state of its own", check_no_app_update_state),
+    ("The app update tool runs", check_app_update_tool),
     ("A new machine follows its image's update channel", check_update_channel),
     ("Its RAUC accepts this build's update bundle", check_rauc_bundle),
     ("The Dial is installed", check_dial),
