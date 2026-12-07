@@ -203,7 +203,9 @@ def check_result(checks, backend_status):
 def write_result_file(path, result):
     """Write the verdict so a reader sees the old file or the new one, never a
     part of it. False when it could not be written."""
-    temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # Not with_name(): it raises for a path that names no file, such as an
+    # empty argument, and that is a failed write like any other.
+    temp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(temp_path, "w", encoding="utf-8") as temp_file:

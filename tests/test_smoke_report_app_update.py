@@ -342,6 +342,28 @@ class ResultFileTests(SmokeReportTestCase):
         self.assertEqual(code, 1)
         self.assertEqual(os.listdir(self.result_file.parent), [])
 
+    def test_a_path_that_names_no_file_is_a_failed_write(self):
+        # An empty argument is the folder the run started in. It must not end
+        # the run before its publish.
+        started_in = self.temp / "started-in"
+        started_in.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(started_in)
+
+        for mode, expected_code in ((["--no-publish"], 1), ([], 0)):
+            with self.subTest(mode=mode):
+                self.published.clear()
+
+                code, stdout, stderr = self.run_report(
+                    "--boot", *mode, "--timeout", 0, "--result-file", ""
+                )
+
+                self.assertEqual(code, expected_code)
+                self.assertIn("Failed to write", stderr)
+                self.assertTrue(json.loads(stdout.splitlines()[-1]))
+                self.assertEqual(len(self.published), 0 if mode else 1)
+                self.assertEqual(os.listdir(started_in), [])
+
     def test_a_publishing_boot_run_writes_it_too(self):
         code, _, _ = self.run_report(
             "--boot", "--timeout", 0, "--result-file", self.result_file
