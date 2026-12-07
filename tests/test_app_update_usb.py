@@ -45,7 +45,11 @@ RAUC_REFUSED = (
     "Installing `/mnt/possible_updater/update.raucb` failed\n"
 )
 
-LOG_ONLY = '#!/bin/sh\necho "{name} $*" >> "$STUB_STATE/calls"\n'
+# Every stand-in but "rauc install" also writes down a call made while the
+# origin marker exists: anything RAUC installs for someone else at such a moment
+# would be taken for the stick's bundle.
+SEES_THE_MARKER = '[ ! -e "$STUB_RUN_DIR/usb-origin" ] || echo "{name} $*" >> "$STUB_STATE/marker-seen"\n'
+LOG_ONLY = '#!/bin/sh\necho "{name} $*" >> "$STUB_STATE/calls"\n' + SEES_THE_MARKER
 
 STAND_INS = {
     # Answers "rauc info" and "rauc install" with what the test left in the
@@ -77,7 +81,9 @@ esac
     # the last one is repeated. "error" makes the question itself fail.
     "busctl": """#!/bin/sh
 echo "busctl $*" >> "$STUB_STATE/calls"
-case "$*" in
+"""
+    + SEES_THE_MARKER.format(name="busctl")
+    + """case "$*" in
     *get-property*)
         polls=$(($(cat "$STUB_STATE/polls" 2>/dev/null || echo 0) + 1))
         echo "$polls" > "$STUB_STATE/polls"
@@ -150,6 +156,11 @@ class Scratch(unittest.TestCase):
         log = self.state / "calls"
         lines = log.read_text().splitlines() if log.exists() else []
         return [line for line in lines if not prefixes or line.startswith(prefixes)]
+
+    def marker_seen_by(self) -> list[str]:
+        """The calls, other than "rauc install", that were made while the origin marker existed."""
+        log = self.state / "marker-seen"
+        return log.read_text().splitlines() if log.exists() else []
 
     def rauc_info(self, answer, exit_code: int = 0):
         text = answer if isinstance(answer, str) else json.dumps(answer)
@@ -488,6 +499,8 @@ class InstallScriptTests(Scratch):
         self.assertTrue(self.started <= int(seen.split()[1]) <= self.finished, seen)
         self.assert_in_order(self.install_call, seen)
         self.assertFalse(self.origin.exists(), "the origin marker outlived the install")
+        # The updater is restarted right after the install: the marker must be gone by then.
+        self.assertEqual(self.marker_seen_by(), [])
 
     def test_a_refused_app_bundle_shows_the_reason_of_the_app_update_tool(self):
         self.rauc_info(APP_INFO)
@@ -506,6 +519,7 @@ class InstallScriptTests(Scratch):
         self.assertEqual(self.calls(RESTART_UPDATER), [RESTART_UPDATER])
         self.assertFalse(self.flag.exists())
         self.assertFalse(self.origin.exists(), "the origin marker outlived the install")
+        self.assertEqual(self.marker_seen_by(), [])
 
     def test_an_app_bundle_rauc_rejects_itself_shows_rauc_s_last_error(self):
         # The record is from an earlier bundle: the app update tool never ran for this one.
@@ -573,6 +587,7 @@ class InstallScriptTests(Scratch):
         self.assert_in_order(STOP_UPDATER, UPDATE_FAILED, RESET_UPDATER, RESTART_UPDATER)
         self.assertFalse(self.flag.exists())
         self.assertFalse(self.origin.exists(), "a bundle of the updater would be taken for the stick's")
+        self.assertEqual(self.marker_seen_by(), [], "the marker was there while RAUC installed another bundle")
 
     def test_an_image_is_not_installed_over_a_busy_rauc_either(self):
         self.rauc_info(IMAGE_INFO)
@@ -592,6 +607,9 @@ class InstallScriptTests(Scratch):
         self.assertEqual(len(polls), 3)
         self.assert_in_order(STOP_UPDATER, polls[0], "sleep 2", polls[0], "sleep 2", polls[0], self.install_call)
         self.assertEqual(self.failures(), [])
+        # The bundle RAUC was busy with is not the stick's.
+        self.assertEqual(self.marker_seen_by(), [])
+        self.assertRegex(self.calls("usb-origin")[0], r"^usb-origin \d+$")
 
     # --- the rest of the script is untouched ---------------------------
 
