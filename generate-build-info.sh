@@ -117,7 +117,7 @@ for i in "${!COMPONENT_NAMES[@]}"; do
             git log -1 --pretty=format:"%h - %s (%cr) <%an>"
             echo
             echo "Modified files:"
-            git diff --name-only HEAD~1 2>/dev/null || echo "(shallow clone, no parent)"
+            git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "(shallow clone, no parent)"
         } > repository-info.txt
 
         # Copy into the report directory

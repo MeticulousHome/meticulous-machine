@@ -175,9 +175,11 @@ jobs:
         run: |
           git config --global url."https://${{ secrets.GH_ORG_WORKFLOW }}@github.com/".insteadOf "git@github.com:"
 
-      - name: Checkout all component sources
+      # generate-build-info.sh only reads git history, so fetch commits and
+      # trees without file contents.
+      - name: Fetch component history
         run: |
-          ./update-sources.sh --all --image ${{ inputs.image }} --firmware --plotter
+          ./update-sources.sh --all --image ${{ inputs.image }} --firmware --plotter --metadata-only
 
       - name: Generate build info and changelog
         run: |
