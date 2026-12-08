@@ -460,10 +460,12 @@ How the script gets a machine into these situations:
   `hang@<state>:<step>` or `exit@<state>:<step>`, makes it sleep or exit at that step.
   Scenarios 11, 14, 15 and 18 use it. In 14 it holds the installer at `verifying:smoke`
   so that every power cut lands in the verification.
-- **Power loss** is `reboot -ff`: no sync, no unit is stopped. Before every restart the
-  script waits until `meticulous-rauc.service` has marked the running boot good, and
-  does not restart the machine if it has not: U-Boot lowers the boot counter on every
-  start, and three starts in a row without that unit boot the other slot. If the
+- **Power loss** is `reboot -ff`: no unit is stopped and nothing is unmounted. `reboot`
+  still syncs the file systems first, so it is milder than a pulled plug: a write of the
+  last seconds is never lost. Before every restart the script waits until
+  `meticulous-rauc.service` has marked the running boot good, and does not restart the
+  machine if it has not: U-Boot lowers the boot counter on every start, and three
+  starts in a row without that unit boot the other slot. If the
   machine comes back in its other slot anyway, or not at all, the run stops there:
   no further scenario, no return to base, no clean-up in a slot that got none of the
   setup. The last lines say what to run once the machine is back in its slot.
@@ -485,9 +487,12 @@ How the script gets a machine into these situations:
 What it changes besides the releases: `rauc-hawkbit-updater` is stopped during a hawkBit
 delivery and started again; `disallow_firmware_flashing` is set in scenario 10 and put
 back once the image's firmware files are installed again; the work folder
-`/meticulous-user/bench-app-bundle` is removed at the end. When the run reaches its end
-the machine is returned to its base release (`--no-restore` leaves it). When it is
-interrupted, the last lines say which release is installed and how to go back.
+`/meticulous-user/bench-app-bundle` is removed at the end. If a run ends with other
+firmware files installed, the setting stays, the last lines say so, and the work folder
+is kept so that the next run puts it back once the machine is on base. When the run
+reaches its end the machine is returned to its base release (`--no-restore` leaves it).
+When it is interrupted, the last lines say which release is installed and how to go
+back.
 
 The snapshot of every scenario (`<out>/<scenario>/before` and `after`) also holds the
 installer's `journal.json` and `status.json`, the listing of `cache/` and `tx/`, the

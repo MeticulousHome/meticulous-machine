@@ -1205,6 +1205,18 @@ function cmd_flashing() {
     echo "    disallow_firmware_flashing is $wanted"
 }
 
+# The firmware files on the machine are the image's own: nothing is being
+# applied, dpkg and the firmware file match the lockfile, and the lockfile pins
+# the firmware the image pins.
+function firmware_is_base() {
+    local pinned
+    ! select_tx active || return 1
+    tool status --json >"$TMP/status.json" 2>/dev/null || return 1
+    [ "$(js get "$TMP/status.json" release_match)" = "true" ] || return 1
+    pinned="$(js get "$BASE_LOCK" apps.meticulous-firmware.sha256)"
+    [ -n "$pinned" ] && [ "$(js get "$COMMITTED_LOCK" apps.meticulous-firmware.sha256)" = "$pinned" ]
+}
+
 # record-lock <transaction id>: keeps the staged lockfile for expect-committed-lock.
 function cmd_record_lock() {
     cp "$(slot_tree)/tx/$1/app-lock.json" "$WORK/lock-$1.json"
@@ -1235,8 +1247,14 @@ function cmd_leave() {
     cmd_clear_faults
     cmd_unmask_dial ||
         echo "WARNING: THE DIAL IS STILL MASKED. Run: systemctl unmask meticulous-dial.service; systemctl restart meticulous-dial.service"
-    cmd_flashing restore ||
-        echo "WARNING: disallow_firmware_flashing was not put back to '$(cat "$WORK/flashing-was" 2>/dev/null)'"
+    if [ -s "$WORK/flashing-was" ] && ! firmware_is_base; then
+        # With other firmware files in place the next backend start would
+        # flash them. The note of what it was stays for the next run.
+        echo "WARNING: disallow_firmware_flashing STAYS $(flashing_disallowed), it was '$(cat "$WORK/flashing-was")': the firmware files are not the image's. Run: meticulous-app-update restore --base; systemctl start meticulous-app-update@manual.service; then set it back, or run the check again"
+    else
+        cmd_flashing restore ||
+            echo "WARNING: disallow_firmware_flashing was not put back to '$(cat "$WORK/flashing-was" 2>/dev/null)'"
+    fi
     rm -rf "$WORK/bundles"
     return 0
 }

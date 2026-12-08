@@ -2308,6 +2308,48 @@ class AppBundleRunTests(MachineStandIn):
         releases = [entry[:2] for entry in self.history()]
         self.assertEqual(releases[-3:], [("bench-r1", "applied"), ("bench-r2", "superseded"), ("2026M1602-bench", "applied")])
 
+    def test_a_release_left_staged_by_an_earlier_scenario_is_applied_by_the_setup(self):
+        # As scenario 1 or "evening" leaves the machine: on base, r1 staged.
+        run(self.stub / "bin" / "fake-machine", "install", self.bundles / "rauc_meticulous_app_bench-r1.raucb", env=self.environment)
+        waiting = json.loads((self.slot / "journal.json").read_text())["staged"]["id"]
+
+        code, output = self.play("16")
+
+        # The handler answers "already staged" to the setup's own delivery.
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("FAIL", "\n".join(self.verdicts()))
+        journal = json.loads((self.slot / "journal.json").read_text())
+        self.assertEqual([(done["id"], done["state"]) for done in journal["history"]][0], (waiting, "applied"))
+
+    def test_flashing_stays_off_while_the_firmware_files_are_not_the_image_s(self):
+        firmware = {"meticulous-firmware": {"version": "0.2.25", "architecture": "all", "sha256": "f" * 64, "size": 4}}
+        self.lock("committed", "bench-firmware", "app", **firmware)
+        self.status(release="bench-firmware")
+        self.backend.settings["disallow_firmware_flashing"] = False
+        work = self.root / "meticulous-user" / "bench-app-bundle"
+        work.mkdir()
+        shutil.copy(APP_WORKER, work / "worker.sh")
+        self.assertEqual(run("bash", work / "worker.sh", "flashing", "set", "true", env=self.environment).returncode, 0)
+
+        # The run ends without getting the machine back to its base release.
+        (self.stub / "restore-exit").write_text("27")
+        (self.stub / "bin" / "fake-machine").unlink()
+        code, output = self.play("morning")
+
+        self.assertEqual(code, 1, output)
+        # With these files in place the next backend start would flash them.
+        self.assertIs(self.backend.settings["disallow_firmware_flashing"], True)
+        self.assertIn("WARNING: disallow_firmware_flashing STAYS true", output)
+        # What it was is kept for the run that can put it back.
+        self.assertEqual((work / "flashing-was").read_text().strip(), "false")
+
+        self.lock("committed", "2026M1602-bench", "platform")
+        self.status(release="2026M1602-bench")
+        done = run("bash", work / "worker.sh", "leave", env=self.environment)
+        self.assertNotIn("WARNING", done.stdout)
+        self.assertIs(self.backend.settings["disallow_firmware_flashing"], False)
+        self.assertFalse((work / "flashing-was").exists())
+
     def test_a_changed_boot_counter_fails_the_run(self):
         code, output = self.play("6", SNAPSHOT_LEFT_AFTER="2")
 

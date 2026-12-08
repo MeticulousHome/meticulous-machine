@@ -369,7 +369,9 @@ function ensure_release() {
     [ "$(worker release-state)" != "$(release_of "$1")" ] || return 0
     echo "    setup: installing the $1 release"
     stage "$1" ssh || return 1
-    if [ "$stage_reason" = "ok" ]; then
+    # "already_staged" is the release an earlier scenario left waiting for its
+    # trigger; it is applied here like one that was just delivered.
+    if [ "$stage_reason" != "already_installed" ]; then
         run_staged manual "$staged_tx" || return 1
     fi
     [ "$(worker release-state)" = "$(release_of "$1")" ] ||
@@ -397,7 +399,9 @@ function wait_boot() {
 }
 
 # reboot_machine <clean|power>: the one place that restarts the machine.
-# "power" is reboot -ff, which stops it as a pulled plug does, without a sync.
+# "power" is reboot -ff: no unit is stopped and nothing is unmounted, as when
+# the plug is pulled. reboot still syncs the file systems first, which is what
+# lets a fault file written a moment earlier survive it.
 function reboot_machine() {
     local before slot_before slot_after
     [ -n "$allow_reboot" ] || die "not restarting the machine without --allow-reboot"
@@ -1077,8 +1081,10 @@ function cleanup() {
     echo "The machine is left on: ${left:-an unknown release}"
     [ "${left:-base}" = "base" ] ||
         echo "To put the image's own release back: meticulous-app-update restore --base; systemctl start meticulous-app-update@manual.service"
-    # The first half of scenario 13 waits there for its second half.
-    mssh "[ -e '$WORK/scenario13' ] || rm -rf '$WORK'" || echo "WARNING: could not remove $WORK on the machine"
+    # The first half of scenario 13 waits there for its second half, and a
+    # setting that could not be put back for the run that can.
+    mssh "[ -e '$WORK/scenario13' ] || [ -e '$WORK/flashing-was' ] || rm -rf '$WORK'" ||
+        echo "WARNING: could not remove $WORK on the machine"
 }
 
 bench_identify
