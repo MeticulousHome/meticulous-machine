@@ -2752,7 +2752,13 @@ class Engine:
             return self.verify()
         if state == "committing":
             return self.commit()
-        return self.resume_rollback()  # a state this version does not know included
+        if state != "rolling_back" and not tx.get("error"):
+            # Written by a copy of this tool that knows more states than this one.
+            tx["error"] = make_error(
+                "unknown_state", "The update was left in a state this system cannot continue from, so it was taken back.",
+                detail=attribute_text(f"{state}:{step}"),
+            )
+        return self.resume_rollback()
 
     # -- prepare -------------------------------------------------------------
 
