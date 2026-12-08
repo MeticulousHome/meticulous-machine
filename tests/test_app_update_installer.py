@@ -593,9 +593,10 @@ class Machine:
             return Process(self, None, self.delegate)
         if isinstance(self.delegate, int):
             return Process(self, self.delegate)
-        # The copy in the release's folder is this very file: run it here.
+        # The copy in the release's folder is this very file: run it here,
+        # as the file it was started from.
         try:
-            with contextlib.redirect_stdout(io.StringIO()) as out:
+            with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(tool, "__file__", argv[2]):
                 code = tool.main(argv[3:])
         except Died as died:
             code, self.dying = died.code, None
@@ -3182,6 +3183,100 @@ class DelegationTests(RecoveryTest):
         self.assertEqual(machine.journal()["staged"]["id"], tx_id)
         self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
 
+    def test_a_release_that_arrives_as_the_copy_starts_is_not_ended_for_it(self):
+        machine = self.machine
+        first = self.stage("R1", {BACKEND: "1.1.0"})
+        mount = machine.bundle("R2", {BACKEND: "1.2.0"})
+        start = machine.spawn
+
+        def spawn(argv, pass_fds=()):
+            # Another bundle is staged before python3 has opened the file it
+            # was given: the file is gone with the release it belonged to.
+            self.assertEqual(machine.stage(mount, "hawkbit"), 0, machine.last_output())
+            self.assertFalse(Path(argv[2]).exists())
+            machine.delegate = 2
+            return start(argv, pass_fds)
+
+        with mock.patch.object(tool, "spawn", spawn):
+            self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertEqual([(tx["id"], tx["state"]) for tx in journal["history"]], [(first, "superseded")])
+        self.assertEqual(journal["staged"]["to"]["release"], "R2")
+        self.assertEqual(journal["staged"]["attempts"]["delegate"], 0)
+        self.assertNotIn("refused", machine.events)
+        # The next run has the new release's own installer do its work.
+        machine.delegate = "run"
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+        self.assertEqual(len(machine.spawned), 2)
+
+    def test_a_copy_does_no_work_on_a_release_that_took_the_place_of_its_own(self):
+        machine = self.machine
+        first = self.stage("R1", {BACKEND: "1.1.0"})
+        mount = machine.bundle("R2", {BACKEND: "1.2.0"})
+        start = machine.spawn
+
+        def spawn(argv, pass_fds=()):
+            # python3 has opened the file it was given when another bundle is
+            # staged, and the copy reads the journal only after that.
+            self.assertEqual(machine.stage(mount, "hawkbit"), 0, machine.last_output())
+            return start(argv, pass_fds)
+
+        with mock.patch.object(tool, "spawn", spawn):
+            self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertEqual([(tx["id"], tx["state"]) for tx in journal["history"]], [(first, "superseded")])
+        self.assertEqual(journal["staged"]["to"]["release"], "R2")
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        # The next run has the new release's own copy install it.
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+        self.assertEqual([Path(argv[2]).parent.name for argv in machine.spawned], [first, machine.last()["id"]])
+
+    def test_a_copy_that_fails_after_it_ended_its_transaction_has_nothing_taken_back(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {BACKEND: "1.1.0"})
+        start = machine.spawn
+
+        def spawn(argv, pass_fds=()):
+            process = start(argv, pass_fds)
+            # As a copy from another release may leave it: ended, and not filed.
+            journal = machine.journal()
+            journal["active"] = journal["history"].pop()
+            (machine.tree / "journal.json").write_text(json.dumps(journal))
+            process.code = 1
+            return process
+
+        with mock.patch.object(tool, "spawn", spawn):
+            self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual((machine.last()["id"], machine.journal()["bad"]), (tx_id, {}))
+        self.assertEqual(len(machine.commands("dpkg", "--force-confold")), 1)
+        self.assertEqual(machine.versions()[BACKEND], "1.1.0")
+
+    def test_a_copy_that_fails_after_its_release_is_through_ends_no_other_release(self):
+        machine = self.machine
+        first = self.stage("R1", {BACKEND: "1.1.0"})
+        mount = machine.bundle("R2", {BACKEND: "1.2.0"})
+        start = machine.spawn
+
+        def spawn(argv, pass_fds=()):
+            process = start(argv, pass_fds)
+            self.assertEqual(process.code, 0)
+            self.assertEqual(machine.last()["state"], "applied")
+            # The next release is staged, and only then does the copy end, badly.
+            self.assertEqual(machine.stage(mount, "hawkbit"), 0, machine.last_output())
+            process.code = 1
+            return process
+
+        with mock.patch.object(tool, "spawn", spawn):
+            self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertEqual([(tx["id"], tx["state"]) for tx in journal["history"]], [(first, "applied")])
+        self.assertEqual(journal["staged"]["to"]["release"], "R2")
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+
 
 class BootTests(RecoveryTest):
     """The boot unit holds up the start of the apps: it has little time and
@@ -4643,6 +4738,33 @@ time.sleep(600)
         self.assertIn("stays staged: usb_update", (machine.root / "processes.log").read_text())
         self.assertEqual((machine.journal()["staged"]["id"], machine.journal()["staged"]["attempts"]["delegate"]), (tx_id, 0))
         self.assertEqual(machine.status()["blocked"]["reason"], "usb_update")
+
+    def test_a_real_copy_leaves_a_release_that_is_not_its_own_alone(self):
+        machine = self.machine
+        first = self.stage("R1", {BACKEND: "1.1.0"})
+        mount = machine.bundle("R2", {BACKEND: "1.2.0"})
+        installer = machine.tree / "tx" / first / "installer"
+        with self.real_processes() as started:
+            start = tool.spawn
+
+            def spawn(argv, pass_fds=()):
+                # Another bundle is staged when python3 has the file open
+                # already: here the file is put back for it to open.
+                copy = installer.read_bytes()
+                self.assertEqual(machine.stage(mount, "hawkbit"), 0, machine.last_output())
+                installer.parent.mkdir()
+                installer.write_bytes(copy)
+                return start(argv, pass_fds)
+
+            with mock.patch.object(tool, "spawn", spawn):
+                self.assertEqual(machine.run("manual"), 0, machine.last_output())
+        self.assertEqual([process.poll() for process in started], [0])
+        self.assertIn(f"({first}): left to its own", (machine.root / "processes.log").read_text())
+        journal = machine.journal()
+        self.assertEqual((journal["staged"]["to"]["release"], journal["history"][-1]["id"]), ("R2", first))
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertEqual(machine.run("manual"), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
 
     def test_the_copy_is_started_in_a_session_of_its_own_under_the_launchers_lock(self):
         machine = self.machine

@@ -3530,15 +3530,16 @@ def watch(ctx, process, cap, stale):
 
 def delegate(ctx, command):
     """Have the copy of this tool that came with the release do the work on its
-    transaction. "ok" when it did; otherwise why this copy has to."""
+    transaction. "ok" when it did, otherwise why this copy has to; and the id
+    of the transaction that was meant."""
     if os.environ.get("METICULOUS_APP_UPDATE_NO_DELEGATE") == "1":
-        return "disabled"
+        return "disabled", None
     journal = ctx.journal
     with journal.locked():
         record = journal.read()
         tx = record["active"] or record["staged"]
         if tx is None:
-            return "ok"
+            return "ok", None
         tx_id = tx["id"]
         installer = ctx.tx_dir(tx_id) / "installer"
         wanted = (tx.get("installer") or {}).get("sha256")
@@ -3547,10 +3548,10 @@ def delegate(ctx, command):
         except OSError:
             intact = False
         if not intact:
-            return "damaged"
+            return "damaged", tx_id
         attempts = tx.setdefault("attempts", {})
         if number(attempts.get("delegate")) >= LIMITS["delegate"]:
-            return "exhausted"
+            return "exhausted", tx_id
         # Counted before the start: an installer that takes the whole system
         # down with it is not started a third time.
         attempts["delegate"] = number(attempts.get("delegate")) + 1
@@ -3569,7 +3570,7 @@ def delegate(ctx, command):
         process = spawn(argv, pass_fds=[ctx.apply_fd])
     except OSError as error:
         say(f"the release's installer cannot be started: {error}")
-        return "damaged"
+        return "damaged", tx_id
     outcome = watch(ctx, process, cap, DELEGATE_STALE[mode])
     if outcome == "ok":
         with journal.locked():
@@ -3580,7 +3581,22 @@ def delegate(ctx, command):
                     tx["attempts"]["delegate"] = 0
                     journal.write(record)
                     ctx.write_status(record)
-    return outcome
+    return outcome, tx_id
+
+
+def file_ended(ctx):
+    """The slot's record, once a transaction that ended and was only not filed
+    is in the history: a copy of this tool from another release may leave
+    one so."""
+    journal = ctx.journal
+    with journal.locked():
+        record = journal.read()
+        if record["active"] is not None and record["active"].get("state") in TERMINAL:
+            record["history"].append(record["active"])
+            record["active"] = None
+            journal.write(record)
+            ctx.write_status(record)
+    return record
 
 
 def launch(ctx, command):
@@ -3588,15 +3604,7 @@ def launch(ctx, command):
     attempt, then let the release's installer work, and end the transaction
     with this copy's own code when that one cannot."""
     journal = ctx.journal
-    with journal.locked():
-        record = journal.read()
-        if record["active"] is not None and record["active"].get("state") in TERMINAL:
-            # Ended, and only not filed: a copy of this tool from another
-            # release may leave it so.
-            record["history"].append(record["active"])
-            record["active"] = None
-            journal.write(record)
-            ctx.write_status(record)
+    record = file_ended(ctx)
     if record["active"] is None and record["staged"] is None:
         return
     if record["active"] is not None:
@@ -3608,17 +3616,23 @@ def launch(ctx, command):
             engine.adopt(record["active"])
             engine.give_up(counter)
             return
-    outcome = delegate(ctx, command)
+    outcome, handed = delegate(ctx, command)
     if outcome == "ok":
         return
-    with journal.locked():
-        record = journal.read()
+    # An installer that failed after it had ended its transaction left
+    # nothing to take back.
+    record = file_ended(ctx)
     engine = Engine(ctx)
     if outcome == "disabled":
         engine.work(record)
         return
     tx = record["active"] or record["staged"]
     if tx is None:
+        return
+    if tx["id"] != handed:
+        # A release that was staged meanwhile: its own installer has not had
+        # its turn, so what the other one did is no reason to end it.
+        say(f"{handed}: its installer cannot be used ({outcome}); {tx['id']} took its place and waits for the next run")
         return
     say(f"{tx['id']}: the release's own installer cannot be used ({outcome}): this one ends the transaction")
     engine.adopt(tx)
@@ -3696,6 +3710,13 @@ def run_delegated(paths, kind, trigger, options):
     ctx.apply_fd = options.lock_fd
     with ctx.journal.locked():
         record = ctx.journal.read()
+    tx = record["active"] or record["staged"]
+    home = Path(__file__).parent
+    if tx is not None and home.parent == ctx.folder / "tx" and home.name != tx["id"]:
+        # Another release was staged while this copy was being started. The
+        # work on it is for the copy that came with it, at the next run.
+        say(f"{tx['id']} is not the transaction this installer came with ({home.name}): left to its own")
+        return 0
     Engine(ctx).work(record)
     return 0
 
