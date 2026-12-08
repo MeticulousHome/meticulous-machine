@@ -2153,24 +2153,27 @@ class Stage:
             pass  # only the main thread can be given a deadline
         try:
             try:
-                reason, message = self.run()
-            finally:
-                self.disarm()
-                if previous is not None:
-                    signal.signal(signal.SIGALRM, previous)
-        except Refusal as refusal:
-            reason, message = refusal.reason, refusal.message
-        except Usage as error:
-            reason, message = "usage", str(error)
-        except LockTimeout:
-            reason, message = "timeout", "Another update is being recorded on the machine; try again in a minute."
-        except StageTimeout:
-            reason, message = "timeout", "Checking the update took too long; try again."
-        except Exception as error:
-            for line in traceback.format_exc().splitlines():
-                say(line)
-            reason, message = "internal", f"The update could not be checked: {error!r}"
-        self.drop_scratch()
+                try:
+                    reason, message = self.run()
+                finally:
+                    self.disarm()
+                    if previous is not None:
+                        signal.signal(signal.SIGALRM, previous)
+            except Refusal as refusal:
+                reason, message = refusal.reason, refusal.message
+            except Usage as error:
+                reason, message = "usage", str(error)
+            except LockTimeout:
+                reason, message = "timeout", "Another update is being recorded on the machine; try again in a minute."
+            except StageTimeout:
+                reason, message = "timeout", "Checking the update took too long; try again."
+            except Exception as error:
+                for line in traceback.format_exc().splitlines():
+                    say(line)
+                reason, message = "internal", f"The update could not be checked: {error!r}"
+            self.drop_scratch()
+        finally:
+            self.unlock_scratch()
         return self.finish(reason, message)
 
     def on_alarm(self, _signum, _frame):
@@ -2187,6 +2190,9 @@ class Stage:
             with contextlib.suppress(OSError):
                 fs_rmtree(self.scratch)
             self.scratch = None
+        self.unlock_scratch()
+
+    def unlock_scratch(self):
         if self.scratch_fd is not None:
             os.close(self.scratch_fd)
             self.scratch_fd = None

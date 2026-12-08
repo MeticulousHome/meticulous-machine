@@ -85,6 +85,10 @@ class Hung(BaseException):
     """The process sleeps for ever."""
 
 
+class Killed(BaseException):
+    """The whole unit was killed, the launcher and what it started."""
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -168,14 +172,15 @@ class Machine:
         self.dpkg_breaks_firmware = False
         self.units, self.booting, self.queued = {}, False, set()
         self.mask_works, self.persistent_masks = True, set()
-        self.restart_fails = set()
+        self.start_fails = lambda unit: False   # the start job of a unit fails
+        self.broken = set()                     # (package, version) that starts and never works
         self.rauc_operation = "idle"
         self.backend_log = ""
         self.esp_version, self.esp_dead = BASE_VERSIONS[FIRMWARE], False
         self.flash_seconds, self.flash_until, self.flash_works = 20.0, None, True
         self.flashing_disabled = False
         self.backend_ready_at, self.backend_init_seconds = 0.0, 4.0
-        self.dial_started_at, self.dial_fixed = 0.0, False
+        self.dial_started_at, self.dial_fixed, self.dial_marks_due = 0.0, False, True
         self.notifications = []
         self.smoke_overrides = {}
         self.http_overrides = {}
@@ -210,15 +215,17 @@ class Machine:
             "disk_free": self.disk_free, "write_new": self.write_new,
         }
         self.real_write_new = tool.write_new
-        for name, replacement in replacements.items():
-            patcher = mock.patch.object(tool, name, replacement)
+        self.patchers = [mock.patch.object(tool, name, replacement) for name, replacement in replacements.items()]
+        self.patchers.append(mock.patch.dict(os.environ, {"METICULOUS_APP_UPDATE_ROOT": str(self.root)}))
+        for patcher in self.patchers:
             patcher.start()
-            self.test.addCleanup(patcher.stop)
-        environment = mock.patch.dict(os.environ, {"METICULOUS_APP_UPDATE_ROOT": str(self.root)})
-        environment.start()
-        self.test.addCleanup(environment.stop)
+        self.test.addCleanup(self.close)
         for name in ("RAUC_BUNDLE_MOUNT_POINT", "RAUC_CURRENT_BOOTNAME", "METICULOUS_APP_UPDATE_NO_DELEGATE"):
             os.environ.pop(name, None)
+
+    def close(self):
+        while self.patchers:
+            self.patchers.pop().stop()
 
     def new_boot_id(self):
         text = hashlib.md5(f"boot {self.boot_number}".encode()).hexdigest()
@@ -234,10 +241,14 @@ class Machine:
             if self.flash_works:
                 self.esp_version = tool.firmware_bin_version(self.paths.firmware_bin)
         dial = self.units[DIAL_UNIT]
-        if dial["active"] and self.mono >= self.dial_started_at + 3:
-            self.paths.dial_ready.touch()
-            if self.dial_fixed or not self.notifications_at_dial_start:
-                self.paths.dial_home_ready.touch()
+        if self.dial_marks_due and dial["active"] and self.mono >= self.dial_started_at + 3:
+            # A Dial writes its markers once, a moment after it started.
+            self.dial_marks_due = False
+            if (DIAL, self.dpkg[DIAL][1]) not in self.broken:
+                self.paths.dial_ready.parent.mkdir(parents=True, exist_ok=True)
+                self.paths.dial_ready.touch()
+                if self.dial_fixed or not self.notifications_at_dial_start:
+                    self.paths.dial_home_ready.touch()
 
     notifications_at_dial_start = False
 
@@ -260,7 +271,7 @@ class Machine:
             self.dying = PowerCut(f"{what} at {place}")
         elif self.die_step is not None and place == self.die_step:
             self.die_step = None
-            self.dying = Died(137)
+            self.dying = Killed(f"{what} at {place}")
         if self.dying:
             raise self.dying
 
@@ -393,10 +404,13 @@ class Machine:
     def start_unit(self, unit, restart=False):
         """Start an app unit the way systemd would. False when it cannot."""
         state = self.units[unit]
-        if self.masked(unit) or unit in self.restart_fails:
+        if self.masked(unit):
             return False
         if state["active"] and not restart:
             return True
+        if self.start_fails(unit):
+            state["active"] = False
+            return False
         state.update(active=True, pid=state["pid"] + 1000, started=self.mono, entered=self.mono + 0.5)
         if unit == BACKEND_UNIT:
             self.backend_ready_at = self.mono + self.backend_init_seconds
@@ -406,7 +420,7 @@ class Machine:
                 self.flash_until = self.mono + self.flash_seconds
                 self.backend_log += f"Firmware {self.esp_version} is outdated, upgrading\n"
         if unit == DIAL_UNIT:
-            self.dial_started_at = self.mono
+            self.dial_started_at, self.dial_marks_due = self.mono, True
             self.notifications_at_dial_start = bool(self.notifications)
         return True
 
@@ -501,7 +515,7 @@ class Machine:
             return None
         flashing = self.flash_until is not None
         return {
-            "backend_initialized": self.mono >= self.backend_ready_at,
+            "backend_initialized": self.mono >= self.backend_ready_at and (BACKEND, self.dpkg[BACKEND][1]) not in self.broken,
             "esp32_responding": not flashing and not self.esp_dead,
             "firmware_version": self.esp_version,
         }
@@ -566,7 +580,7 @@ class Machine:
             with mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), \
                     contextlib.redirect_stderr(io.StringIO()):
                 return tool.main(list(argv))
-        except Died as died:
+        except (Died, Killed) as died:
             self.dying = None
             return died
         except (PowerCut, Hung) as stopped:
@@ -647,9 +661,11 @@ class Machine:
         self.paths.firmware_bin.write_bytes(firmware_image(BASE_VERSIONS[FIRMWARE]))
         return self
 
-    def bundle(self, release, changes=None, revision=BASE_REVISION, payload=None, name=None, **fields):
+    def bundle(self, release, changes=None, revision=BASE_REVISION, payload=None, edit=None, **fields):
         """The mounted bundle of an app release: the base with some packages
-        at other versions. `payload` limits which of them the bundle brings."""
+        at other versions. `payload` limits which of them the bundle brings,
+        `edit` changes the lockfile before it is written, and a keyword such
+        as backend={"Depends": "..."} adds control fields to a package."""
         changes = changes or {}
         debs = dict(self.base_debs)
         for package, version in changes.items():
@@ -658,13 +674,38 @@ class Machine:
                 version, build = version
             debs[package] = make_deb(package, version, build, **fields.get(package.split("-", 1)[1].replace("-", "_"), {}))
         lock = make_lock(release, "app", debs, revision)
-        mount = self.root / "bundles" / (name or release)
+        if edit:
+            edit(lock)
+        self.bundles += 1
+        mount = self.root / "bundles" / f"{self.bundles}-{release}"
         (mount / "debs").mkdir(parents=True)
         (mount / "app-lock.json").write_text(json.dumps(lock))
         shutil.copy(TOOL, mount / "installer")
         for package in changes if payload is None else payload:
             (mount / "debs" / deb_name(package, lock["apps"][package]["version"])).write_bytes(debs[package])
         return mount
+
+    bundles = 0
+
+    def history_db(self, revision):
+        """A shot database at the given revision."""
+        self.paths.history_db.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            self.paths.history_db.unlink()
+        connection = sqlite3.connect(self.paths.history_db)
+        connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        if revision is not None:
+            connection.execute("INSERT INTO alembic_version VALUES (?)", (revision,))
+        connection.commit()
+        connection.close()
+
+    def use_slot(self):
+        """Have the installer make this slot's folder its own, as its first
+        use on a machine does."""
+        ctx = tool.Context(self.paths, self.slot, "stage")
+        with ctx.journal.locked():
+            tool.slot_identity(ctx)
+            ctx.journal.read()
 
     def stage(self, mount, origin="manual", *extra):
         marks = {"usb": self.paths.usb_origin, "hawkbit": self.paths.hawkbit_bundle}
@@ -709,9 +750,43 @@ class InstallerTest(unittest.TestCase):
     slot = "A"
 
     def setUp(self):
+        self.machine = None
+        self.new_machine()
+
+    def new_machine(self):
+        """A freshly installed machine in place of the one the test had."""
+        if self.machine is not None:
+            self.machine.close()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.machine = Machine(self, Path(folder.name) / "root", self.slot).install_image()
+        return self.machine
+
+    def stage(self, release="R1", changes=None, origin="manual", **options):
+        """Stage a release; the id of its transaction."""
+        machine = self.machine
+        mount = machine.bundle(release, {BACKEND: "1.1.0", DIAL: "1.1.0"} if changes is None else changes, **options)
+        self.assertEqual(machine.stage(mount, origin), 0, machine.last_output())
+        machine.calls.clear()
+        machine.events.clear()
+        return machine.journal()["staged"]["id"]
+
+    def install(self, release="R1", changes=None, trigger="manual", **options):
+        """Stage a release and have a run install it."""
+        tx_id = self.stage(release, changes, **options)
+        self.assertEqual(self.machine.run(trigger), 0, self.machine.last_output())
+        self.assertSettled("applied", release)
+        self.machine.calls.clear()
+        self.machine.events.clear()
+        return tx_id
+
+    def position(self, *prefix, calls=None):
+        """Where in the commands run the first one that starts so is."""
+        calls = self.machine.calls if calls is None else calls
+        for index, call in enumerate(calls):
+            if call[:len(prefix)] == list(prefix):
+                return index
+        self.fail(f"{' '.join(prefix)} was never run")
 
     def assertSettled(self, state=None, release=None):
         """What every end of an install leaves: no transaction at work, the
@@ -819,17 +894,1564 @@ class StageTests(InstallerTest):
             self.assertTrue(line.startswith("app-update: "), line)
 
 
+    # -- refusals: what RAUC passes on as "Child process exited with code N" --
+
+    def assertRefused(self, result, code, reason, staged=None, versions=None):
+        machine = self.machine
+        self.assertEqual(result, code, machine.last_output())
+        self.assertIn(f"app-update: REFUSED {reason}: ", machine.last_output())
+        outcome = json.loads(machine.paths.last_stage.read_text())
+        self.assertEqual((outcome["exit_code"], outcome["reason"]), (code, reason))
+        self.assertTrue(outcome["message"])
+        self.assertEqual(machine.events[-1:], ["stage_refused"])
+        # A refusal changes nothing else.
+        self.assertEqual(machine.versions(), dict(BASE_VERSIONS, **(versions or {})))
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        journal_file = machine.tree / "journal.json"
+        journal = json.loads(journal_file.read_text()) if journal_file.exists() else {"staged": None, "active": None}
+        self.assertEqual((journal["staged"] or {}).get("id"), staged)
+        self.assertIsNone(journal["active"])
+        self.assertEqual([entry.name for entry in (machine.tree / "tx").glob("*")], [staged] if staged else [])
+        self.assertEqual(list((machine.tree / "incoming").glob("*")), [])
+
+    def refuse(self, code, reason, changes=None, origin="manual", versions=None, **options):
+        mount = self.machine.bundle("R1", {BACKEND: "1.1.0"} if changes is None else changes, **options)
+        self.assertRefused(self.machine.stage(mount, origin), code, reason, versions=versions)
+
+    def test_exit_2_without_the_environment_of_a_rauc_handler(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        for env in ({}, {"RAUC_BUNDLE_MOUNT_POINT": str(mount)}, {"RAUC_CURRENT_BOOTNAME": "A"},
+                    {"RAUC_BUNDLE_MOUNT_POINT": str(mount / "nowhere"), "RAUC_CURRENT_BOOTNAME": "A"}):
+            self.assertEqual(machine.main("stage", env=env), 2)
+            self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "usage")
+            self.assertEqual(machine.events[-1], "stage_refused")
+        self.assertEqual(machine.main("stage", "--no-such-option"), 2)
+        self.assertEqual(machine.main("fly"), 2)
+        self.assertEqual(machine.main(), 2)
+        self.assertFalse(machine.paths.tree.exists())
+
+    def test_exit_1_for_an_error_nobody_foresaw(self):
+        mount = self.machine.bundle("R1", {BACKEND: "1.1.0"})
+        with mock.patch.object(tool, "assess", side_effect=RuntimeError("boom")):
+            self.assertRefused(self.machine.stage(mount), 1, "internal")
+
+    def test_exit_20_on_a_machine_that_cannot_take_app_releases(self):
+        def no_deb(machine):
+            (machine.paths.base_dir / deb_name(DIAL, "1.0.0")).unlink()
+
+        def short_deb(machine):
+            (machine.paths.base_dir / deb_name(DIAL, "1.0.0")).write_bytes(b"short")
+
+        def schema_1(machine):
+            lock = dict(machine.base_lock, schema=1)
+            machine.paths.base_lock.write_text(json.dumps(lock))
+
+        def no_lock(machine):
+            machine.paths.base_lock.unlink()
+
+        def no_revision(machine):
+            machine.base_lock["apps"][BACKEND]["db_revision"] = None
+            machine.paths.base_lock.write_text(json.dumps(machine.base_lock))
+
+        def unpackaged(machine):
+            machine.base_lock["apps"][WEB_UI]["packaged"] = False
+            machine.paths.base_lock.write_text(json.dumps(machine.base_lock))
+
+        def other_platform(machine):
+            machine.paths.image_version.write_text("2026M1701-nightly\n")
+
+        def old_launcher(machine):
+            machine.launcher_api = [0]
+
+        def no_launcher(machine):
+            machine.launcher_api = "nonsense"
+
+        def no_dpkg_deb(machine):
+            machine.cmd_dpkg_deb = None
+
+        for spoil in (no_deb, short_deb, schema_1, no_lock, no_revision, unpackaged, other_platform, old_launcher,
+                      no_launcher, no_dpkg_deb):
+            with self.subTest(spoil.__name__):
+                spoil(self.new_machine())
+                self.refuse(20, "not_capable")
+
+    def test_exit_21_for_a_release_of_another_platform(self):
+        self.refuse(21, "platform_mismatch", edit=lambda lock: lock["image"].update(version="2026M1701-nightly"))
+        self.assertIn("2026M1701-nightly", json.loads(self.machine.paths.last_stage.read_text())["message"])
+        # White space around either version is not a difference.
+        self.new_machine().paths.image_version.write_text(f"  {PLATFORM}\n\n")
+        mount = self.machine.bundle("R1", {BACKEND: "1.1.0"}, edit=lambda lock: lock["image"].update(version=PLATFORM + "\n"))
+        self.assertEqual(self.machine.stage(mount), 0, self.machine.last_output())
+
+    def test_exit_22_for_a_lockfile_that_cannot_be_used(self):
+        def drop(key):
+            return lambda lock: lock["apps"].pop(key)
+
+        def entry(package, **values):
+            return lambda lock: lock["apps"][package].update(values)
+
+        edits = {
+            "not an app release": lambda lock: lock["release"].update(kind="platform"),
+            "no release": lambda lock: lock.pop("release"),
+            "a release name with a space": lambda lock: lock["release"].update(version="R 1"),
+            "no platform": lambda lock: lock.pop("image"),
+            "an app missing": drop(PLOTTER_UI),
+            "an app too many": lambda lock: lock["apps"].update({"meticulous-extra": dict(lock["apps"][DIAL])}),
+            "an unpackaged app": entry(WEB_UI, packaged=False),
+            "an app that is not installed": entry(WEB_UI, installed=False),
+            "no version": entry(DIAL, version=""),
+            "a foreign architecture": entry(DIAL, architecture="amd64"),
+            "a short sha256": entry(DIAL, sha256="abc"),
+            "no size": entry(DIAL, size=0),
+            "a database revision that is none": entry(BACKEND, db_revision="latest"),
+            "schema 1": lambda lock: lock.update(schema=1),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                self.new_machine()
+                self.refuse(22, "lock_invalid", edit=edit)
+
+    def test_exit_22_for_a_bundle_that_is_not_what_its_lockfile_says(self):
+        def no_lock(mount):
+            (mount / "app-lock.json").unlink()
+
+        def not_json(mount):
+            (mount / "app-lock.json").write_text("{")
+
+        def not_an_object(mount):
+            (mount / "app-lock.json").write_text("[]")
+
+        def other_content(mount):
+            file = mount / "debs" / deb_name(BACKEND, "1.1.0")
+            file.write_bytes(file.read_bytes()[:-1] + b"y")
+
+        def other_size(mount):
+            file = mount / "debs" / deb_name(BACKEND, "1.1.0")
+            file.write_bytes(file.read_bytes() + b"y")
+
+        def unlisted(mount):
+            (mount / "debs" / "meticulous-extra_1.0_arm64.deb").write_bytes(make_deb("meticulous-extra", "1.0"))
+
+        def base_name(mount):
+            # A package of the lockfile under another name than its pin gives it.
+            (mount / "debs" / deb_name(BACKEND, "1.1.0")).rename(mount / "debs" / "meticulous-backend.deb")
+
+        def folder(mount):
+            (mount / "debs" / "more").mkdir()
+
+        for spoil in (no_lock, not_json, not_an_object, other_content, other_size, unlisted, base_name, folder):
+            with self.subTest(spoil.__name__):
+                mount = self.new_machine().bundle("R1", {BACKEND: "1.1.0"})
+                spoil(mount)
+                self.assertRefused(self.machine.stage(mount), 22, "lock_invalid")
+
+    def test_exit_22_for_a_package_whose_control_fields_are_not_its_pin(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        # The very file the lockfile pins, by size and sha256, under the
+        # version the lockfile gives it: but the package says it is 1.1.0.
+        lock = json.loads((mount / "app-lock.json").read_text())
+        lock["apps"][BACKEND]["version"] = "1.2.0"
+        (mount / "app-lock.json").write_text(json.dumps(lock))
+        (mount / "debs" / deb_name(BACKEND, "1.1.0")).rename(mount / "debs" / deb_name(BACKEND, "1.2.0"))
+        self.assertRefused(machine.stage(mount), 22, "lock_invalid")
+        self.assertIn("not the package its name says", machine.last_output())
+
+    def test_exit_29_for_a_lockfile_newer_than_the_installer(self):
+        self.refuse(29, "unsupported", edit=lambda lock: lock.update(schema=3))
+
+    def test_exit_23_when_a_pinned_package_has_no_source(self):
+        self.refuse(23, "source_missing", payload=[])
+        self.assertIn(BACKEND, json.loads(self.machine.paths.last_stage.read_text())["message"])
+
+    def test_exit_24_without_room(self):
+        self.machine.free_user = (33 << 20) + 100
+        self.refuse(24, "no_space")
+        self.new_machine().free_root = (64 << 20) + 100
+        self.refuse(24, "no_space")
+        # The package is copied to the data partition and unpacked on the root.
+        machine = self.new_machine()
+        machine.free_user = (33 << 20) + (1 << 20)
+        machine.free_root = (64 << 20) + (1 << 20)
+        self.assertEqual(machine.stage(machine.bundle("R1", {BACKEND: "1.1.0"})), 0, machine.last_output())
+
+    def test_exit_24_and_28_when_the_copy_fails(self):
+        machine = self.machine
+
+        def full(source, target, mode=0o644):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(tool, "fs_copy", full):
+            self.refuse(24, "no_space")
+        real, copies = tool.fs_copy, []
+
+        def torn(source, target, mode=0o644):
+            copies.append(Path(target).name)
+            real(source, target, mode)
+            if Path(target).suffix == ".deb":
+                Path(target).write_bytes(b"torn")
+
+        machine = self.new_machine()
+        with mock.patch.object(tool, "fs_copy", torn):
+            self.refuse(28, "io_error")
+        self.assertEqual(copies.count(deb_name(BACKEND, "1.1.0")), 2, "a copy that does not verify is tried once more")
+
+        def broken(source, target, mode=0o644):
+            raise OSError(errno.EIO, "Input/output error")
+
+        self.new_machine()
+        with mock.patch.object(tool, "fs_copy", broken):
+            self.refuse(28, "io_error")
+
+    def test_exit_25_when_a_dependency_cannot_hold(self):
+        cases = {
+            "a package that is not installed": {"Depends": "libfoo"},
+            "a newer version than is installed": {"Depends": "libc6 (>= 3.0)"},
+            "a pre-dependency": {"Pre-Depends": "libfoo (>= 1)"},
+            "an app at another version than the release pins": {"Depends": "meticulous-dial (>= 2.0)"},
+            "a conflict with an installed package": {"Conflicts": "postfix"},
+            "a break of an installed version": {"Breaks": "libc6 (<< 3.0)"},
+            "a conflict with something an installed package provides": {"Conflicts": "mail-transport-agent"},
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                self.new_machine()
+                self.refuse(25, "depends", backend=fields)
+
+    def test_dependencies_that_hold(self):
+        fields = {
+            "Depends": "libc6 (>= 2.30), meticulous-dial (= 1.1.0) | libfoo, mail-transport-agent, "
+                       "libbar [amd64] <!nocheck>, libc6:arm64 (<< 3)",
+            "Pre-Depends": "libc6",
+            "Conflicts": "libfoo, libc6 (<< 2.0)",
+            "Breaks": "meticulous-dial (<< 1.1.0), meticulous-backend (<< 0.5)",
+        }
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"}, backend=fields)
+        self.assertEqual(machine.stage(mount), 0, machine.last_output())
+
+    def test_the_dependency_grammar(self):
+        self.assertEqual(tool.parse_relations(None), [])
+        self.assertEqual(tool.parse_relations("  "), [])
+        self.assertEqual(
+            tool.parse_relations("a, b:any (>= 1.2~rc1) | c-d+e.f (<<2), g(=1:2.0-3) ,"),
+            [[("a", None, None)], [("b", ">=", "1.2~rc1"), ("c-d+e.f", "<<", "2")], [("g", "=", "1:2.0-3")]],
+        )
+        # What the parser does not understand is left to dpkg.
+        self.assertEqual(tool.parse_relations("a [arm64], b (> 1), ${misc:Depends}"), [[None], [None], [None]])
+
+    def test_exit_26_when_the_backend_would_change_across_a_database_revision(self):
+        self.machine.history_db("0123456789ab")
+        self.refuse(26, "db_revision")
+        # A release without a revision for its backend is as different.
+        self.new_machine().history_db(BASE_REVISION)
+        self.refuse(26, "db_revision", revision=None)
+        # A database nobody can make sense of is a reason too.
+        machine = self.new_machine()
+        machine.paths.history_db.parent.mkdir(parents=True)
+        connection = sqlite3.connect(machine.paths.history_db)
+        connection.execute("CREATE TABLE alembic_version (other TEXT)")
+        connection.commit()
+        connection.close()
+        self.refuse(26, "db_revision")
+
+    def test_the_database_gate_lets_these_through(self):
+        def staged(prepare, changes=None, **options):
+            machine = self.new_machine()
+            prepare(machine)
+            mount = machine.bundle("R1", {BACKEND: "1.1.0"} if changes is None else changes, **options)
+            self.assertEqual(machine.stage(mount), 0, machine.last_output())
+
+        staged(lambda machine: machine.history_db(BASE_REVISION))
+        staged(lambda machine: None)                                            # no database yet
+        staged(lambda machine: machine.history_db(None))                        # no row
+        staged(lambda machine: machine.history_db("0123456789ab"), {DIAL: "1.1.0"})   # the backend stays
+
+        def garbage(machine):
+            machine.paths.history_db.parent.mkdir(parents=True)
+            machine.paths.history_db.write_bytes(b"this is not a database, " * 100)
+
+        def no_table(machine):
+            machine.paths.history_db.parent.mkdir(parents=True)
+            sqlite3.connect(machine.paths.history_db).close()
+
+        staged(garbage)
+        staged(no_table)
+
+    def test_a_locked_database_is_no_reason_to_refuse_a_stage(self):
+        machine = self.machine
+        machine.history_db("0123456789ab")
+        holder = sqlite3.connect(machine.paths.history_db, isolation_level=None)
+        holder.execute("BEGIN EXCLUSIVE")
+        self.addCleanup(holder.close)
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        with mock.patch.object(tool, "DB_TIMEOUT", 0.05):
+            self.assertEqual(machine.stage(mount), 0, machine.last_output())
+            with self.assertRaises(tool.DbBusy):
+                tool.db_revision(machine.paths)
+        holder.execute("ROLLBACK")
+        self.assertEqual(tool.db_revision(machine.paths), "0123456789ab")
+
+    def release_on_another_revision(self):
+        """The machine runs a release whose backend is neither the image's
+        nor kept anywhere, on a database the image's backend cannot use."""
+        machine = self.machine
+        debs = dict(machine.base_debs)
+        debs[BACKEND] = make_deb(BACKEND, "1.0.5")
+        machine.paths.committed_lock.write_text(json.dumps(make_lock("R0", "app", debs, "0123456789ab")))
+        machine.dpkg[BACKEND] = ("ii ", "1.0.5")
+        machine.history_db("0123456789ab")
+
+    def test_exit_27_when_there_would_be_no_way_back(self):
+        self.release_on_another_revision()
+        self.refuse(27, "rollback_impossible", revision="0123456789ab", versions={BACKEND: "1.0.5"})
+
+    def test_a_way_back_is_enough(self):
+        # The release it came from is in the cache: that is the way back.
+        self.release_on_another_revision()
+        machine = self.machine
+        machine.use_slot()
+        (machine.tree / "cache").mkdir(parents=True)
+        (machine.tree / "cache" / deb_name(BACKEND, "1.0.5")).write_bytes(make_deb(BACKEND, "1.0.5"))
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"}, revision="0123456789ab")
+        self.assertEqual(machine.stage(mount, "manual", "--dry-run"), 0, machine.last_output())
+        self.assertIn("back to from (R0)", machine.last_output())
+        # Without a database the image's own backend makes its own.
+        self.new_machine()
+        self.release_on_another_revision()
+        self.machine.paths.history_db.unlink()
+        mount = self.machine.bundle("R1", {BACKEND: "1.1.0"}, revision="0123456789ab")
+        self.assertEqual(self.machine.stage(mount, "manual", "--dry-run"), 0, self.machine.last_output())
+        self.assertIn(f"back to base ({PLATFORM})", self.machine.last_output())
+
+    def test_exit_31_when_the_stage_runs_past_its_deadline(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        seen = []
+
+        def slow(argv):
+            if argv[0] == "dpkg-deb" and "-f" in argv and not seen:
+                seen.append(argv)
+                time.sleep(5)  # for real: the deadline is a real alarm
+
+        machine.on_command = slow
+        started = time.monotonic()
+        with mock.patch.object(tool, "STAGE_DEADLINE", 1):
+            self.assertRefused(machine.stage(mount), 31, "timeout")
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual(signal.alarm(0), 0, "no alarm is left behind")
+
+    def test_a_deadline_during_the_copy_leaves_nothing_behind(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        real = tool.fs_copy
+
+        def late(source, target, mode=0o644):
+            real(source, target, mode)
+            if Path(target).name == deb_name(BACKEND, "1.1.0"):
+                raise tool.StageTimeout()
+
+        with mock.patch.object(tool, "fs_copy", late):
+            self.assertRefused(machine.stage(mount), 31, "timeout")
+
+    def test_exit_31_when_the_journal_stays_locked(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        machine.paths.run_dir.mkdir(parents=True)
+        holder = os.open(machine.paths.journal_lock, os.O_RDWR | os.O_CREAT)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        before = machine.mono
+        self.assertEqual(machine.stage(mount), 31, machine.last_output())
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "timeout")
+        self.assertEqual(machine.events, ["stage_refused"])
+        self.assertGreaterEqual(machine.mono - before, 30)
+        self.assertLess(machine.mono - before, 40)
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        self.assertEqual(machine.stage(mount), 0, machine.last_output())
+
+    # -- where a pinned package comes from -----------------------------------
+
+    def test_the_order_of_sources(self):
+        machine = self.machine
+        paths = machine.paths
+        cache, payload = machine.tree / "cache", machine.root / "payload"
+        cache.mkdir(parents=True)
+        payload.mkdir()
+        data = make_deb(DIAL, "1.1.0")
+        pin = tool.pins_of(make_lock("R1", "app", dict(machine.base_debs, **{DIAL: data})))[DIAL]
+        base_pin = tool.pins_of(machine.base_lock)[DIAL]
+        name = deb_name(DIAL, "1.1.0")
+        observed = {DIAL: {"status": "ii ", "version": "1.1.0"}}
+
+        def resolve(pin, held, observed=observed, package=DIAL, stamped=None):
+            return tool.resolve_source(paths, cache, payload, package, pin, held, observed, stamped)
+
+        self.assertIsNone(resolve(pin, base_pin))
+        (paths.base_dir / name).write_bytes(data)
+        self.assertEqual(resolve(pin, base_pin), ("install", "base", paths.base_dir / name))
+        (cache / name).write_bytes(data)
+        self.assertEqual(resolve(pin, base_pin), ("install", "cache", cache / name))
+        (payload / name).write_bytes(data)
+        self.assertEqual(resolve(pin, base_pin), ("install", "payload", payload / name))
+        # Installed: only when the committed release pins this very file and dpkg has it sound.
+        self.assertEqual(resolve(pin, pin), ("skip", "installed", None))
+        self.assertEqual(resolve(pin, dict(pin, sha256="0" * 64))[1], "payload", "another build of the same version")
+        self.assertEqual(resolve(pin, pin, {DIAL: {"status": "iF ", "version": "1.1.0"}})[1], "payload")
+        self.assertEqual(resolve(pin, pin, {DIAL: {"status": "ii ", "version": "1.0.0"}})[1], "payload")
+        self.assertEqual(resolve(pin, None)[1], "payload", "no committed lock")
+
+        # A file that is not what its name says is passed over, and removed
+        # from the cache unless the committed release pins it.
+        (payload / name).write_bytes(b"other")
+        self.assertEqual(resolve(pin, base_pin)[1], "cache")
+        (cache / name).write_bytes(b"other")
+        self.assertEqual(resolve(pin, pin, {DIAL: {"status": "iF ", "version": "1.1.0"}})[1], "base")
+        self.assertTrue((cache / name).exists(), "pinned by the committed release")
+        self.assertEqual(resolve(pin, base_pin)[1], "base")
+        self.assertFalse((cache / name).exists())
+
+    def test_firmware_is_installed_only_when_its_file_carries_the_pin(self):
+        machine = self.machine
+        pin = tool.pins_of(machine.base_lock)[FIRMWARE]
+        observed = {FIRMWARE: {"status": "ii ", "version": pin["version"]}}
+
+        def resolve(stamped):
+            return tool.resolve_source(machine.paths, machine.tree / "cache", None, FIRMWARE, pin, pin, observed, stamped)
+
+        self.assertEqual(resolve(pin["version"]), ("skip", "installed", None))
+        # The backend's upload endpoint rewrites the files behind dpkg's back.
+        self.assertEqual(resolve("0.2.99")[:2], ("install", "base"))
+        self.assertEqual(resolve(None)[:2], ("install", "base"))
+
+    def test_a_set_the_committed_release_does_not_name_is_installed_again(self):
+        # Installed by hand: dpkg has the version the release pins, but nobody checked that build.
+        machine = self.machine
+        machine.dpkg[DIAL] = ("ii ", "1.1.0")
+        self.assertEqual(machine.stage(machine.bundle("R1", {DIAL: "1.1.0"}), "manual", "--dry-run"), 0)
+        self.assertIn(f"plan: {DIAL} install from payload", machine.last_output())
+        self.assertIn(f"plan: {BACKEND} skip from installed", machine.last_output())
+        self.assertFalse(machine.paths.last_stage.exists(), "a dry run leaves no trace")
+        self.assertEqual(machine.events, [])
+        self.assertIsNone(machine.journal()["staged"])
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+
+    def test_reading_the_firmware_version(self):
+        path = self.machine.root / "firmware.bin"
+        path.write_bytes(firmware_image("0.2.24-491-g7220545c"))
+        self.assertEqual(tool.firmware_bin_version(path), "0.2.24-491-g7220545c")
+        for data in (b"", b"\xe9", b"not an image at all, but long enough to be one", firmware_image("1")[:100],
+                     firmware_image("1").replace(struct.pack("<I", 0xABCD5432), b"\0\0\0\0"),
+                     firmware_image("\xff\xfe")):
+            path.write_bytes(data if isinstance(data, bytes) else data.encode("latin-1"))
+            self.assertIsNone(tool.firmware_bin_version(path))
+        self.assertIsNone(tool.firmware_bin_version(self.machine.root / "missing.bin"))
+
+    # -- nothing to do, and taking the place of what waits -------------------
+
+    def test_the_same_release_again_is_already_staged(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        self.assertEqual(machine.stage(mount, "hawkbit"), 0)
+        before = machine.journal()
+        machine.calls.clear()
+        self.assertEqual(machine.stage(mount, "usb"), 0)
+        after = machine.journal()
+        self.assertEqual((after["seq"], after["staged"]), (before["seq"], before["staged"]))
+        self.assertEqual(after["staged"]["origin"], "hawkbit")
+        outcome = json.loads(machine.paths.last_stage.read_text())
+        self.assertEqual((outcome["exit_code"], outcome["reason"], outcome["origin"]), (0, "already_staged", "usb"))
+        self.assertEqual(machine.events, ["staged", "stage_noop"])
+        self.assertNotIn("REFUSED", machine.last_output())
+
+    def test_a_newer_release_takes_the_place_of_the_one_that_waits(self):
+        machine = self.machine
+        self.assertEqual(machine.stage(machine.bundle("R1", {BACKEND: "1.1.0"})), 0)
+        first = machine.journal()["staged"]
+        self.assertEqual(machine.stage(machine.bundle("R2", {BACKEND: "1.2.0"})), 0)
+        journal = machine.journal()
+        second = journal["staged"]
+        self.assertEqual((second["to"]["release"], journal["seq"]), ("R2", 2))
+        self.assertTrue(second["id"].startswith("2-"))
+        gone = journal["history"][-1]
+        self.assertEqual((gone["id"], gone["state"], gone["error"]["reason"]), (first["id"], "superseded", "newer_bundle"))
+        self.assertEqual([entry.name for entry in (machine.tree / "tx").glob("*")], [second["id"]])
+        self.assertEqual(machine.status()["transaction"]["id"], second["id"])
+
+    def test_delivering_the_installed_release_recalls_the_one_that_waits(self):
+        machine = self.machine
+        self.assertEqual(machine.stage(machine.bundle("R2", {BACKEND: "1.2.0"})), 0)
+        waiting = machine.journal()["staged"]["id"]
+        machine.events.clear()
+        machine.calls.clear()
+        # The release the machine runs, delivered again: here the image's own pins under a release name.
+        installed = machine.bundle("R0")
+        machine.paths.committed_lock.write_text((installed / "app-lock.json").read_text())
+        self.assertEqual(machine.stage(installed, "hawkbit"), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertIsNone(journal["staged"])
+        gone = journal["history"][-1]
+        self.assertEqual((gone["id"], gone["state"], gone["error"]["reason"]), (waiting, "superseded", "recalled"))
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_installed")
+        self.assertEqual(machine.events, ["stage_noop"])
+        self.assertEqual(machine.status()["state"], "superseded")
+        self.assertIn(["systemctl", "start", "--no-block", ATTRIBUTES_UNIT], machine.calls)
+        # Nothing waits any more: the next trigger installs nothing.
+        self.assertEqual(machine.run("timer"), 0)
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+
+    def test_the_installed_release_is_not_installed_when_dpkg_disagrees(self):
+        machine = self.machine
+        installed = machine.bundle("R0")
+        machine.paths.committed_lock.write_text((installed / "app-lock.json").read_text())
+        machine.dpkg[WATCHER] = ("ii ", "0.9.0")
+        self.assertEqual(machine.stage(installed), 0)
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "ok")
+        self.assertEqual(machine.journal()["staged"]["to"]["release"], "R0")
+        # Nor when the firmware file was rewritten behind dpkg's back.
+        machine = self.new_machine()
+        installed = machine.bundle("R0")
+        machine.paths.committed_lock.write_text((installed / "app-lock.json").read_text())
+        machine.paths.firmware_bin.write_bytes(firmware_image("9.9.9"))
+        self.assertEqual(machine.stage(installed), 0)
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "ok")
+
+    def claim(self):
+        """Make the staged transaction the one a run is installing."""
+        machine = self.machine
+        journal = machine.journal()
+        journal["active"], journal["staged"] = journal["staged"], None
+        journal["active"].update(state="applying", step="prepare")
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+        return journal["active"]
+
+    def test_delivering_the_release_being_installed_recalls_the_one_that_waits(self):
+        machine = self.machine
+        first = machine.bundle("R1", {BACKEND: "1.1.0"})
+        self.assertEqual(machine.stage(first), 0)
+        active = self.claim()
+        self.assertEqual(machine.stage(machine.bundle("R2", {BACKEND: "1.2.0"})), 0)
+        waiting = machine.journal()["staged"]["id"]
+        self.assertEqual(machine.stage(first), 0)
+        journal = machine.journal()
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_staged")
+        self.assertEqual(journal["active"]["id"], active["id"])
+        self.assertIsNone(journal["staged"])
+        self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "recalled"))
+        self.assertEqual([entry.name for entry in (machine.tree / "tx").glob("*")], [active["id"]])
+
+    def test_the_installed_release_is_staged_while_another_is_being_installed(self):
+        # "Already installed" may not be true any more once that install is done.
+        machine = self.machine
+        self.assertEqual(machine.stage(machine.bundle("R1", {BACKEND: "1.1.0"})), 0)
+        self.claim()
+        installed = machine.bundle("R0")
+        machine.paths.committed_lock.write_text((installed / "app-lock.json").read_text())
+        self.assertEqual(machine.stage(installed), 0)
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "ok")
+        self.assertEqual(machine.journal()["staged"]["to"]["release"], "R0")
+
+    def test_a_release_that_failed_twice_is_refused_from_hawkbit_only(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        self.assertEqual(machine.stage(mount, "hawkbit"), 0)
+        journal = machine.journal()
+        lock_id = journal["staged"]["lock_id"]
+
+        def failed(count):
+            journal = machine.journal()
+            journal["staged"] = None
+            journal["bad"] = {lock_id: {"count": count, "last": 1, "release": "R1"}}
+            (machine.tree / "journal.json").write_text(json.dumps(journal))
+            shutil.rmtree(machine.tree / "tx")
+
+        failed(1)
+        self.assertEqual(machine.stage(mount, "hawkbit"), 0)
+        failed(2)
+        self.assertRefused(machine.stage(mount, "hawkbit"), 30, "known_bad")
+        # A person with a stick, or at a shell, may try as often as they like.
+        self.assertEqual(machine.stage(mount, "usb"), 0)
+        self.assertEqual(machine.journal()["staged"]["origin"], "usb")
+        failed(2)
+        self.assertEqual(machine.stage(mount, "manual"), 0)
+        # And another release is none of this one's business.
+        failed(2)
+        self.assertEqual(machine.stage(machine.bundle("R2", {BACKEND: "1.2.0"}), "hawkbit"), 0)
+
+    def test_where_a_bundle_came_from(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        for origin in ("usb", "hawkbit", "manual"):
+            self.assertEqual(machine.stage(mount, origin, "--dry-run"), 0)
+        # The stick's mark counts before the file hawkBit's client leaves around.
+        machine.paths.hawkbit_bundle.write_text("x")
+        machine.paths.usb_origin.write_text("1\n")
+        self.assertEqual(machine.main("stage", env={"RAUC_BUNDLE_MOUNT_POINT": str(mount), "RAUC_CURRENT_BOOTNAME": "A"}), 0)
+        self.assertEqual(machine.journal()["staged"]["origin"], "usb")
+
+    def test_what_failed_at_boot_is_kept_for_an_install_before_the_apps_run(self):
+        machine = self.machine
+        machine.paths.boot_smoke.write_text(json.dumps({
+            "boot_smoke_status": "fail", "boot_smoke_failed_checks": "dial_home_ready,esp32_responding,other",
+            "boot_smoke_at": "2026-12-07T10:00:00.123456+00:00",
+        }))
+        self.assertEqual(machine.stage(machine.bundle("R1", {BACKEND: "1.1.0"})), 0)
+        self.assertEqual(
+            machine.journal()["staged"]["stage_baseline"],
+            {"failed_checks": ["dial_home_ready", "esp32_responding"], "at": 1796637600},
+        )
+
+    # -- what is copied, and how ---------------------------------------------
+
+    def test_a_staged_release_carries_every_package_the_image_does_not_keep(self):
+        machine = self.machine
+        self.assertEqual(machine.stage(machine.bundle("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})), 0)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        cached = machine.tree / "cache" / deb_name(BACKEND, "1.1.0")
+        # R2 pins R1's backend without bringing it, the image's own Dial, and a new watcher.
+        mount = machine.bundle("R2", {BACKEND: "1.1.0", WATCHER: "1.2.0"}, payload=[WATCHER])
+        self.assertEqual(machine.stage(mount), 0, machine.last_output())
+        folder = machine.tree / "tx" / machine.journal()["staged"]["id"] / "debs"
+        self.assertEqual(sorted(entry.name for entry in folder.glob("*")),
+                         [deb_name(BACKEND, "1.1.0"), deb_name(WATCHER, "1.2.0")])
+        # From the cache by hardlink: a commit in between cannot take it away, and it costs no room.
+        self.assertEqual((folder / deb_name(BACKEND, "1.1.0")).stat().st_ino, cached.stat().st_ino)
+        self.assertEqual((folder / deb_name(WATCHER, "1.2.0")).stat().st_nlink, 1)
+
+    def test_a_power_cut_at_any_point_of_a_stage_leaves_all_or_nothing(self):
+        cut = on_record = 0
+        while True:
+            cut += 1
+            machine = self.new_machine()
+            mount = machine.bundle("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+            machine.cut_at = cut
+            result = machine.stage(mount, "usb")
+            if not isinstance(result, PowerCut):
+                self.assertEqual(result, 0)
+                break
+            with self.subTest(cut=cut, at=str(result)):
+                journal_file = machine.tree / "journal.json"
+                staged = json.loads(journal_file.read_text())["staged"] if journal_file.exists() else None
+                if staged is not None:
+                    # On record means complete: every file is there and is what the lockfile pins.
+                    folder = machine.tree / "tx" / staged["id"]
+                    self.assertEqual((folder / "installer").read_bytes(), TOOL.read_bytes())
+                    for package in (BACKEND, DIAL):
+                        self.assertTrue(tool.verified(folder / "debs" / deb_name(package, "1.1.0"), staged["to"]["apps"][package]))
+                    on_record += 1
+                self.assertEqual(machine.versions(), BASE_VERSIONS)
+                codes = machine.boot()
+                self.assertEqual(set(codes), {0}, machine.last_output())
+                self.assertEqual(list((machine.tree / "incoming").glob("*")), [])
+                if staged is None:
+                    # Nothing was on record, so nothing is kept, and RAUC never
+                    # reported success: the stick is plugged in again, or
+                    # hawkBit's client runs its open action again.
+                    self.assertEqual(len(codes), 1)
+                    self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+                    self.assertEqual(machine.versions(), BASE_VERSIONS)
+                    self.assertEqual(machine.stage(mount, "usb"), 0, machine.last_output())
+                    self.assertEqual(machine.run(), 0, machine.last_output())
+                # A release on record was installed by the boot that followed.
+                self.assertSettled("applied", "R1")
+        self.assertGreater(cut, 20)
+        self.assertGreater(on_record, 3)
+
+    def test_what_a_dead_handler_left_is_removed_unless_one_still_works_on_it(self):
+        machine = self.machine
+        self.assertEqual(machine.stage(machine.bundle("R1", {BACKEND: "1.1.0"})), 0)
+        incoming = machine.tree / "incoming"
+        (incoming / "dead" / "debs").mkdir(parents=True)
+        (incoming / "dead" / ".lock").write_text("")
+        (incoming / "alive").mkdir()
+        holder = os.open(incoming / "alive" / ".lock", os.O_RDWR | os.O_CREAT)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        (machine.tree / "tx" / "9-000000000000").mkdir()
+        self.assertEqual(machine.run(), 0)
+        self.assertEqual([entry.name for entry in incoming.glob("*")], ["alive"])
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+
+
 class ApplyTests(InstallerTest):
     def test_a_staged_release_is_installed_checked_and_committed(self):
         machine = self.machine
         mount = machine.bundle("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", WATCHER: "1.1.0"})
-        self.assertEqual(machine.stage(mount), 0, machine.last_output())
+        self.assertEqual(machine.stage(mount, "usb"), 0, machine.last_output())
         tx_id = machine.journal()["staged"]["id"]
         machine.calls.clear()
         machine.events.clear()
+        markers = []
+        machine.on_command = lambda argv: markers.append(
+            (machine.paths.dial_ready.exists(), machine.paths.dial_home_ready.exists())
+        ) if argv == ["systemctl", "restart", DIAL_UNIT] else None
+
         self.assertEqual(machine.run("dial"), 0, machine.last_output())
         self.assertSettled("applied", "R1")
+        self.assertEqual(machine.versions(), dict(BASE_VERSIONS, **{BACKEND: "1.1.0", DIAL: "1.1.0", WATCHER: "1.1.0"}))
+        self.assertEqual(machine.paths.committed_lock.read_text(), (mount / "app-lock.json").read_text())
 
+        # The release's own copy did the work, under the launcher's lock.
+        folder = machine.tree / "tx" / tx_id
+        self.assertEqual(len(machine.spawned), 1)
+        spawned = machine.spawned[0]
+        self.assertEqual(spawned[:6], [tool.PYTHON, "-I", str(folder / "installer"), "run", "--delegated", "--trigger=dial"])
+        self.assertRegex(spawned[6], r"^--lock-fd=\d+$")
+        self.assertEqual(spawned[7], "--budget=4500")
 
-if __name__ == "__main__":
-    unittest.main()
+        # dpkg ran once, with the units masked and the backend down, backend first.
+        installs = machine.commands("dpkg", "--force-confold")
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(
+            [Path(file).name for file in installs[0][4:]],
+            [deb_name(BACKEND, "1.1.0"), deb_name(DIAL, "1.1.0"), deb_name(WATCHER, "1.1.0")],
+        )
+        for file in installs[0][4:]:
+            self.assertEqual(Path(file).parent, folder / "debs")
+        order = [
+            self.position("systemctl", "mask", "--runtime", *APP_UNITS),
+            self.position("systemctl", "show", "-p", "LoadState", "--value", WATCHER_UNIT),
+            self.position("systemctl", "stop", BACKEND_UNIT),
+            self.position("dpkg", "--force-confold"),
+            self.position("systemctl", "unmask", "--runtime", *APP_UNITS),
+            self.position("systemctl", "daemon-reload"),
+            self.position("systemctl", "restart", DIAL_UNIT),
+            self.position("systemctl", "reset-failed", RAUC_UNIT),
+            self.position("systemctl", "restart", WATCHER_UNIT),
+            self.position("systemctl", "reset-failed", BACKEND_UNIT),
+            self.position("systemctl", "start", BACKEND_UNIT),
+            self.position("busctl", "--system", "emit"),
+        ]
+        self.assertEqual(order[:-1], sorted(order[:-1]))
+        self.assertNotIn(["postinst", "systemctl", "restart", DIAL_UNIT], machine.calls, "the mask keeps dpkg from it")
+        self.assertEqual(markers, [(False, False)], "the Dial's markers are stale from the restart on")
+        for unit in APP_UNITS:
+            self.assertEqual(len(machine.commands("systemctl", "restart", unit)), 0 if unit == BACKEND_UNIT else 1)
+        self.assertEqual(len(machine.commands("systemctl", "start", BACKEND_UNIT)), 1)
+        self.assertEqual(machine.commands("systemctl", "start", RAUC_UNIT), [])
+        self.assertEqual(machine.commands("systemctl", "restart", "--no-block", SMOKE_UNIT), [])
+        self.assertEqual(machine.commands("systemctl", "start", "--no-block", ATTRIBUTES_UNIT),
+                         [["systemctl", "start", "--no-block", ATTRIBUTES_UNIT]])
+        self.assertEqual(machine.commands("psplash-write"), [])
+        self.assertEqual(machine.events, ["applying", "verifying", "committing", "applied"])
+
+        journal = machine.journal()
+        self.assertEqual((journal["staged"], journal["bad"]), (None, {}))
+        tx = journal["history"][-1]
+        self.assertEqual((tx["id"], tx["state"], tx["step"], tx["trigger"], tx["origin"], tx["resume"], tx["error"]),
+                         (tx_id, "applied", None, "dial", "usb", None, None))
+        self.assertEqual((tx["from"]["release"], tx["from"]["apps"][BACKEND]["version"]), (PLATFORM, "1.0.0"))
+        self.assertEqual(tx["observed"][BACKEND], {"status": "ii ", "version": "1.0.0"})
+        self.assertEqual(tx["observed"]["firmware_file"], BASE_VERSIONS[FIRMWARE])
+        self.assertEqual(
+            [(entry["package"], entry["action"], entry["source"]) for entry in tx["plan"]],
+            [(BACKEND, "install", "payload"), (DIAL, "install", "payload"), (WATCHER, "install", "payload"),
+             (WEB_UI, "skip", "installed"), (PLOTTER_UI, "skip", "installed"), (CRASH_REPORTER, "skip", "installed"),
+             (FIRMWARE, "skip", "installed")],
+        )
+        self.assertEqual((tx["rollback"]["target"], tx["rollback"]["fallback"], tx["rollback"]["release"]),
+                         ("from", "base", PLATFORM))
+        self.assertEqual([entry["package"] for entry in tx["rollback"]["plan"]], [BACKEND, DIAL, WATCHER])
+        self.assertEqual(tx["db"], {"current": None, "target": BASE_REVISION, "migration": "none"})
+        self.assertEqual(tx["services"], {"stop": [BACKEND_UNIT], "restart": [DIAL_UNIT, WATCHER_UNIT, BACKEND_UNIT]})
+        self.assertEqual((tx["baseline"]["source"], set(tx["baseline"]["checks"].values())), ("live", {True}))
+        self.assertEqual(tx["baseline"]["units"], {unit: True for unit in APP_UNITS})
+        self.assertEqual((tx["firmware"]["changed"], tx["firmware"]["result"]), (False, "unchanged"))
+        self.assertEqual(tx["smoke"], {
+            "status": "pass", "failed_checks": [], "ignored": [], "waived": [], "unstable": [],
+            "app_checks": {DIAL: True, WATCHER: True},
+        })
+        times = tx["times"]
+        self.assertTrue(times["staged"] <= times["started"] <= times["installed"] <= times["finished"])
+        self.assertIsInstance(tx["installed_mono"], float)
+        self.assertEqual(tx["boot_id"], tool.boot_id())
+
+        status = machine.status()
+        self.assertEqual((status["state"], status["release"], status["release_match"]), ("applied", "R1", True))
+        self.assertEqual((status["transaction"]["id"], status["transaction"]["trigger"]), (tx_id, "dial"))
+        self.assertEqual(status["transaction"]["smoke"], {"status": "pass", "failed_checks": []})
+        self.assertEqual(status["transaction"]["finished_at"], times["finished"])
+        # The checks of the installer are its own: the boot's result is neither stored nor published.
+        self.assertFalse(machine.paths.boot_smoke.exists())
+        for call in machine.calls:
+            if call[0] == tool.PYTHON and "--result-file" in call:
+                self.assertEqual(call[:2] + call[2:6], [tool.PYTHON, str(machine.paths.smoke_report), "--boot",
+                                                        "--no-publish", "--timeout", "0"])
+        # It holds for half a minute before it believes the apps.
+        self.assertGreaterEqual(times["finished"] - times["installed"], 30)
+
+    def test_only_what_changed_is_stopped_and_restarted(self):
+        machine = self.machine
+        self.install("R1", {DIAL: "1.1.0"})
+        machine.calls.clear()
+        tx_id = self.stage("R2", {DIAL: "1.2.0"})
+        pids = {unit: state["pid"] for unit, state in machine.units.items()}
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+        self.assertEqual(machine.commands("systemctl", "stop"), [])
+        self.assertEqual(machine.commands("systemctl", "start", BACKEND_UNIT), [])
+        self.assertEqual(len(machine.commands("systemctl", "restart", DIAL_UNIT)), 1)
+        self.assertEqual({unit for unit in APP_UNITS if machine.units[unit]["pid"] != pids[unit]}, {DIAL_UNIT})
+        tx = machine.last()
+        self.assertEqual(tx["services"], {"stop": [], "restart": [DIAL_UNIT]})
+        self.assertEqual(tx["firmware"]["result"], "unchanged")
+        self.assertEqual([entry["source"] for entry in tx["rollback"]["plan"]], ["cache"])
+        self.assertEqual(tx["id"], tx_id)
+        # The web UI, the plotter UI and the crash reporter restart nothing at all.
+        machine.calls.clear()
+        self.stage("R3", {DIAL: "1.2.0", WEB_UI: "1.1.0", PLOTTER_UI: "1.1.0", CRASH_REPORTER: "1.1.0"},
+                   payload=[WEB_UI, PLOTTER_UI, CRASH_REPORTER])
+        pids = {unit: state["pid"] for unit, state in machine.units.items()}
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R3")
+        self.assertEqual({unit: state["pid"] for unit, state in machine.units.items()}, pids)
+        self.assertEqual(machine.commands("systemctl", "restart"), [])
+        self.assertEqual(machine.last()["smoke"]["app_checks"], {WEB_UI: True, PLOTTER_UI: True, CRASH_REPORTER: True})
+
+    # -- reasons to wait -----------------------------------------------------
+
+    def assertDeferred(self, reason, tx_id):
+        machine = self.machine
+        journal = machine.journal()
+        self.assertEqual((journal["active"], journal["staged"]["id"], journal["staged"]["state"]), (None, tx_id, "staged"))
+        status = machine.status()
+        self.assertEqual(status["state"], "staged")
+        self.assertEqual(status["blocked"]["reason"], reason)
+        self.assertLessEqual(abs(status["blocked"]["at"] - int(machine.now)), 2)
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertEqual(machine.commands("systemctl", "stop"), [])
+        self.assertEqual(machine.commands("systemctl", "mask"), [])
+        self.assertEqual(journal["staged"]["attempts"]["delegate"], 0, "a delegate that ended well is not counted")
+        for unit in APP_UNITS:
+            self.assertTrue(machine.units[unit]["active"])
+
+    def test_an_install_waits_while_something_else_updates_the_machine(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.paths.shutdown_scheduled.parent.mkdir(parents=True)
+        machine.paths.shutdown_scheduled.write_text("USEC=1\n")
+        self.assertEqual(machine.run("timer"), 0)
+        self.assertDeferred("reboot_scheduled", tx_id)
+        machine.paths.shutdown_scheduled.unlink()
+
+        machine.paths.usb_updating.write_text("")
+        self.assertEqual(machine.run("manual"), 0)
+        self.assertDeferred("usb_update", tx_id)
+        machine.paths.usb_updating.unlink()
+
+        machine.rauc_operation = "installing"
+        self.assertEqual(machine.run("manual"), 0)
+        self.assertDeferred("rauc_busy", tx_id)
+        self.assertEqual(machine.events, [])
+
+        # A RAUC that does not answer is not installing anything.
+        machine.rauc_operation = None
+        self.assertEqual(machine.run("manual"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertIsNone(machine.status()["blocked"])
+
+    def test_the_dials_approval_waits_a_moment_for_rauc_to_finish(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.rauc_operation = "installing"
+        started = machine.mono
+
+        def done_later(argv):
+            if machine.mono - started > 12:
+                machine.rauc_operation = "idle"
+
+        machine.on_command = done_later
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertGreater(machine.last()["times"]["started"] - int(machine.now - (machine.mono - started)), 11)
+
+        # And gives up after half a minute.
+        machine = self.new_machine()
+        tx_id = self.stage()
+        machine.paths.usb_updating.write_text("")
+        started = machine.mono
+        self.assertEqual(machine.run("dial"), 0)
+        self.assertDeferred("usb_update", tx_id)
+        self.assertTrue(30 <= machine.mono - started < 40, machine.mono - started)
+        # Any other trigger does not wait at all.
+        started = machine.mono
+        self.assertEqual(machine.run("timer"), 0)
+        self.assertLess(machine.mono - started, 5)
+        # A reboot that waits will not go away in seconds.
+        machine.paths.usb_updating.unlink()
+        machine.paths.shutdown_scheduled.parent.mkdir(parents=True)
+        machine.paths.shutdown_scheduled.write_text("")
+        started = machine.mono
+        self.assertEqual(machine.run("dial"), 0)
+        self.assertDeferred("reboot_scheduled", tx_id)
+        self.assertLess(machine.mono - started, 5)
+
+    def test_an_install_waits_for_a_locked_database(self):
+        machine = self.machine
+        machine.history_db(BASE_REVISION)
+        tx_id = self.stage()
+        holder = sqlite3.connect(machine.paths.history_db, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN EXCLUSIVE")
+        with mock.patch.object(tool, "DB_TIMEOUT", 0.02):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+            self.assertDeferred("db_busy", tx_id)
+            holder.execute("ROLLBACK")
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["db"], {"current": BASE_REVISION, "target": BASE_REVISION, "migration": "none"})
+
+    def test_a_locked_database_does_not_hold_up_a_release_that_keeps_the_backend(self):
+        machine = self.machine
+        machine.history_db(BASE_REVISION)
+        self.stage("R1", {DIAL: "1.1.0"})
+        holder = sqlite3.connect(machine.paths.history_db, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN EXCLUSIVE")
+        with mock.patch.object(tool, "DB_TIMEOUT", 0.02):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+
+    def flash(self):
+        """The backend is in the middle of flashing the ESP32."""
+        machine = self.machine
+        machine.flash_until = machine.mono + 100
+        machine.backend_log = "Firmware 0.2.19 is outdated, upgrading\n"
+
+    def test_a_backend_that_is_flashing_is_never_stopped(self):
+        machine = self.machine
+        tx_id = self.stage()
+        self.flash()
+        started = machine.mono
+        seen = []
+        machine.on_command = lambda argv: seen.append(machine.flash_until) if argv[:2] == ["systemctl", "stop"] else None
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(seen, [None], "the backend was stopped once, after the flash")
+        self.assertGreaterEqual(machine.last()["times"]["started"] - int(machine.now - (machine.mono - started)), 99)
+
+        # A flash that does not end within ten minutes of its announcement: not now.
+        machine = self.new_machine()
+        tx_id = self.stage()
+        self.flash()
+        machine.flash_until = machine.mono + 5000
+        started = machine.mono
+
+        def forget(argv):
+            if machine.mono - started > 600:
+                machine.backend_log = ""  # journalctl --since reaches ten minutes back
+
+        machine.on_command = forget
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("firmware_flash", tx_id)
+        self.assertTrue(600 <= machine.mono - started < 700, machine.mono - started)
+
+        # A release that leaves the backend alone does not care.
+        machine = self.new_machine()
+        self.stage("R1", {WATCHER: "1.1.0"})
+        self.flash()
+        machine.flash_until = machine.mono + 5000
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertLess(machine.mono - started, 120)
+
+    def test_a_silent_esp32_without_an_announced_flash_holds_nothing_up(self):
+        machine = self.machine
+        self.stage()
+        machine.esp_dead = True
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertLess(machine.mono - started, 120)
+
+    # -- refusals at the last moment -----------------------------------------
+
+    def assertRefusedAtApply(self, tx_id, reason, code):
+        machine = self.machine
+        self.assertSettled("refused", PLATFORM)
+        tx = machine.last()
+        self.assertEqual((tx["id"], tx["error"]["reason"], tx["error"]["code"], tx["error"]["step"]),
+                         (tx_id, reason, code, "applying:prepare"))
+        self.assertTrue(tx["error"]["message"])
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertEqual(machine.commands("systemctl", "stop"), [])
+        self.assertEqual(machine.events, ["applying", "refused"])
+        self.assertEqual(machine.journal()["bad"], {}, "a refusal is not a failed install")
+        self.assertEqual(machine.status()["transaction"]["error"]["reason"], reason)
+
+    def test_the_machine_is_looked_at_again_before_the_install(self):
+        def database_moved(machine):
+            machine.history_db("0123456789ab")
+
+        def no_room(machine):
+            machine.free_root = 1 << 20
+
+        def platform_changed(machine):
+            machine.paths.image_version.write_text("2026M1701-nightly\n")
+            machine.base_lock["image"]["version"] = "2026M1701-nightly"
+            machine.paths.base_lock.write_text(json.dumps(machine.base_lock))
+
+        def not_capable(machine):
+            (machine.paths.base_dir / deb_name(WEB_UI, "1.0.0")).unlink()
+
+        def package_spoiled(machine):
+            folder = next((machine.tree / "tx").glob("*")) / "debs"
+            (folder / deb_name(BACKEND, "1.1.0")).write_bytes(b"spoiled")
+
+        def lock_spoiled(machine):
+            folder = next((machine.tree / "tx").glob("*"))
+            lock = json.loads((folder / "app-lock.json").read_text())
+            lock["apps"][DIAL]["sha256"] = "0" * 64
+            (folder / "app-lock.json").write_text(json.dumps(lock))
+
+        def dependency_gone(machine):
+            del machine.others["libc6"]
+
+        cases = [
+            (database_moved, "db_revision", 26), (no_room, "no_space", 24), (platform_changed, "platform_mismatch", 21),
+            (not_capable, "not_capable", 20), (package_spoiled, "source_missing", 23), (lock_spoiled, "lock_invalid", 22),
+            (dependency_gone, "depends", 25),
+        ]
+        for spoil, reason, code in cases:
+            with self.subTest(spoil.__name__):
+                machine = self.new_machine()
+                tx_id = self.stage(backend={"Depends": "libc6"})
+                spoil(machine)
+                self.assertEqual(machine.run(), 0, machine.last_output())
+                self.assertRefusedAtApply(tx_id, reason, code)
+
+    def test_no_way_back_is_found_out_before_anything_changes(self):
+        machine = self.machine
+        self.install("R1", {BACKEND: "1.1.0"}, revision="0123456789ab")
+        machine.history_db("0123456789ab")
+        tx_id = self.stage("R2", {BACKEND: "1.2.0"}, revision="0123456789ab")
+        # R1's backend is the only one R2 can go back to on this database, and its package goes missing.
+        (machine.tree / "cache" / deb_name(BACKEND, "1.1.0")).unlink()
+        (machine.tree / "tx" / tx_id / "debs" / deb_name(BACKEND, "1.1.0")).unlink(missing_ok=True)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = machine.last()
+        self.assertEqual((tx["state"], tx["error"]["reason"], tx["error"]["code"]), ("refused", "rollback_impossible", 27))
+        self.assertEqual(machine.versions()[BACKEND], "1.1.0")
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+
+    # -- the checks ----------------------------------------------------------
+
+    def break_after_install(self, change):
+        """Something goes wrong once dpkg has installed the release."""
+        machine = self.machine
+        done = []
+
+        def after(argv):
+            if not done and argv[:2] == ["systemctl", "unmask"]:
+                done.append(True)
+                change(machine)
+
+        machine.on_command = after
+
+    def assertRolledBack(self, tx_id, reason, detail=None, release=PLATFORM, target="from"):
+        machine = self.machine
+        self.assertSettled("rolled_back", release)
+        tx = machine.last()
+        self.assertEqual((tx["id"], tx["error"]["reason"], tx["error"]["detail"]), (tx_id, reason, detail))
+        self.assertEqual(tx["rollback"]["target"], target)
+        self.assertEqual(machine.events[-2:], ["rolling_back", "rolled_back"])
+        self.assertEqual(machine.journal()["bad"][tx["lock_id"]]["count"], 1)
+        self.assertEqual(machine.journal()["bad"][tx["lock_id"]]["release"], tx["to"]["release"])
+        self.assertEqual(machine.commands("systemctl", "start", "--no-block", ATTRIBUTES_UNIT)[-1:],
+                         [["systemctl", "start", "--no-block", ATTRIBUTES_UNIT]])
+        return tx
+
+    def test_a_check_that_passed_before_and_fails_after_takes_the_release_back(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        machine.broken.add((DIAL, "1.1.0"))
+        started = machine.mono
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "smoke", "dial_ready,dial_home_ready")
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(tx["error"]["step"], "verifying:smoke")
+        self.assertEqual((tx["smoke"]["status"], tx["smoke"]["failed_checks"]), ("fail", ["dial_ready", "dial_home_ready"]))
+        # It kept asking for three minutes before it gave up on the release.
+        self.assertGreaterEqual(machine.mono - started, 180)
+        # What was put back was installed by dpkg from the image's packages, and checked too.
+        installs = machine.commands("dpkg", "--force-confold")
+        self.assertEqual(len(installs), 2)
+        self.assertEqual([Path(file).name for file in installs[1][4:]], [deb_name(BACKEND, "1.0.0"), deb_name(DIAL, "1.0.0")])
+        self.assertEqual([Path(file).parent for file in installs[1][4:]], [machine.paths.base_dir] * 2)
+        self.assertEqual(tx["rollback"]["verify"], {"status": "pass", "failed_checks": [], "ignored": [], "waived": []})
+        self.assertEqual(machine.events, ["applying", "verifying", "rolling_back", "rolled_back"])
+        status = machine.status()
+        self.assertEqual((status["state"], status["release"], status["release_match"]), ("rolled_back", PLATFORM, True))
+        attributes = json.loads(self.attributes())
+        self.assertEqual(attributes["app_update_error"], "smoke:dial_ready,dial_home_ready")
+        # What is installed now is what was put back, and that passed its checks.
+        self.assertEqual((attributes["app_smoke_status"], attributes["app_smoke_failed_checks"]), ("pass", "none"))
+
+    def attributes(self):
+        self.assertEqual(self.machine.main("attributes"), 0)
+        return self.machine.last_output()
+
+    def test_an_app_that_does_not_start_again_takes_the_release_back(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {WATCHER: "1.1.0"})
+        machine.start_fails = lambda unit: unit == WATCHER_UNIT and machine.dpkg[WATCHER][1] == "1.1.0"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "unstable", WATCHER_UNIT)
+        # The failed job is on record; what it means was left to the checks.
+        self.assertEqual(tx["firmware"]["start_errors"], [f"restart {WATCHER_UNIT}: Job for {WATCHER_UNIT} failed."])
+        self.assertNotIn("start_errors", tx["rollback"])
+
+    def test_a_backend_that_does_not_come_up_takes_the_release_back(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {BACKEND: "1.1.0"})
+        machine.broken.add((BACKEND, "1.1.0"))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "smoke", "backend_initialized")
+        self.assertEqual(tx["firmware"]["result"], "unchanged")
+
+    def test_a_check_that_failed_before_is_not_held_against_the_release(self):
+        machine = self.machine
+        machine.esp_dead = True
+        machine.smoke_overrides = {"dial_home_ready": False}
+        self.install("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        tx = machine.last()
+        self.assertEqual(tx["baseline"]["checks"]["esp32_responding"], False)
+        self.assertEqual(tx["smoke"]["ignored"], ["dial_home_ready", "esp32_responding"])
+        self.assertEqual((tx["smoke"]["status"], tx["smoke"]["failed_checks"]), ("pass", []))
+        # Nothing to wait for on an ESP32 that was silent before.
+        self.assertEqual(tx["firmware"]["result"], "unchanged")
+        self.assertLess(tx["times"]["finished"] - tx["times"]["started"], 120)
+
+    def test_a_smoke_report_without_a_result_counts_as_every_check_failing(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {DIAL: "1.1.0"})
+        self.break_after_install(lambda machine: setattr(machine, "smoke_report_works", False))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "smoke", ",".join(tool.SMOKE_CHECKS))
+        # Without a result before the install either, everything counts as having worked.
+        machine = self.new_machine()
+        machine.smoke_report_works = False
+        tx_id = self.stage("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "smoke", ",".join(tool.SMOKE_CHECKS))
+        self.assertEqual((tx["baseline"]["source"], set(tx["baseline"]["checks"].values())), ("none", {True}))
+
+    def test_a_dial_that_shows_a_notification_instead_of_its_home_is_waived(self):
+        machine = self.machine
+        machine.notifications = [{"id": "wifi", "message": "Wi-Fi lost"}]
+        self.install("R1", {DIAL: "1.1.0"})
+        tx = machine.last()
+        self.assertFalse(machine.paths.dial_home_ready.exists())
+        self.assertEqual((tx["smoke"]["status"], tx["smoke"]["waived"], tx["smoke"]["failed_checks"]),
+                         ("pass", ["dial_home_ready"], []))
+        self.assertTrue(tx["baseline"]["notification_pending"])
+        # A notification that was pending right before the restart counts when it is gone afterwards.
+        machine = self.new_machine()
+        machine.notifications = [{"id": "wifi", "message": "Wi-Fi lost"}]
+        self.stage("R1", {DIAL: "1.1.0"})
+        machine.on_command = lambda argv: machine.notifications.clear() if argv[:2] == ["systemctl", "reset-failed"] else None
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["smoke"]["waived"], ["dial_home_ready"])
+        # A fixed Dial needs no waiver.
+        machine = self.new_machine()
+        machine.dial_fixed = True
+        machine.notifications = [{"id": "wifi", "message": "Wi-Fi lost"}]
+        self.install("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.last()["smoke"]["waived"], [])
+
+    def test_the_waiver_covers_the_home_marker_alone(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {DIAL: "1.1.0"})
+        machine.notifications = [{"id": "wifi", "message": "Wi-Fi lost"}]
+        self.break_after_install(lambda machine: machine.smoke_overrides.update(dial_ready=False))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertRolledBack(tx_id, "smoke", "dial_ready,dial_home_ready")
+        # And without a notification there is nothing to waive.
+        machine = self.new_machine()
+        tx_id = self.stage("R1", {DIAL: "1.1.0"})
+        self.break_after_install(lambda machine: machine.smoke_overrides.update(dial_home_ready=False))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertRolledBack(tx_id, "smoke", "dial_home_ready")
+
+    def test_an_app_that_restarts_during_the_hold_takes_the_release_back(self):
+        for unit, change in ((BACKEND_UNIT, {"pid": 7777}), (WATCHER_UNIT, {"restarts": 1}), (DIAL_UNIT, {"active": False})):
+            with self.subTest(unit):
+                machine = self.new_machine()
+                tx_id = self.stage("R1", {WEB_UI: "1.1.0"})
+                held = []
+
+                def crash(seconds, machine=machine, unit=unit, change=change, held=held, real=machine.sleep):
+                    if seconds == tool.STABILITY_HOLD:
+                        held.append(seconds)
+                        machine.units[unit].update(change)
+                    real(seconds)
+
+                with mock.patch.object(tool, "sleep", crash):
+                    self.assertEqual(machine.run(), 0, machine.last_output())
+                self.assertEqual(held[:1], [30])
+                machine.units[DIAL_UNIT]["active"] = True
+                tx = self.assertRolledBack(tx_id, "unstable", unit)
+                self.assertEqual((tx["smoke"]["status"], tx["smoke"]["unstable"]), ("fail", [unit]))
+
+    def test_a_unit_that_was_down_before_is_not_expected_to_hold(self):
+        machine = self.machine
+        machine.units[WATCHER_UNIT]["active"] = False
+        machine.persistent_masks.add(WATCHER_UNIT)
+        self.stage("R1", {WEB_UI: "1.1.0"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = machine.last()
+        self.assertEqual((tx["state"], tx["baseline"]["units"][WATCHER_UNIT]), ("applied", False))
+
+    def test_the_apps_the_smoke_checks_do_not_cover_are_checked_when_installed(self):
+        def watcher(machine):
+            machine.http_overrides[tool.WATCHER_URL] = (500, None)
+
+        def web_ui(machine):
+            machine.http_overrides[tool.WEB_UI_URL] = (404, None)
+
+        def plotter_ui(machine):
+            machine.http_overrides[tool.PLOTTER_UI_URL] = (0, None)
+
+        def crash_reporter(machine):
+            machine.paths.crash_reporter.chmod(0o644)
+
+        def dial(machine):
+            machine.paths.dial_binary.chmod(0o644)
+
+        for package, spoil in ((WATCHER, watcher), (WEB_UI, web_ui), (PLOTTER_UI, plotter_ui),
+                               (CRASH_REPORTER, crash_reporter), (DIAL, dial)):
+            with self.subTest(package):
+                machine = self.new_machine()
+                tx_id = self.stage("R1", {package: "1.1.0"})
+                self.break_after_install(spoil)
+                started = machine.mono
+                self.assertEqual(machine.run(), 0, machine.last_output())
+                tx = self.assertRolledBack(tx_id, "app_check", package)
+                self.assertEqual(tx["smoke"]["app_checks"], {package: False})
+                self.assertGreaterEqual(machine.mono - started, 60 + 30)
+                # The crash reporter is looked at and never run: it reports to Sentry.
+                self.assertEqual([call for call in machine.calls if str(machine.paths.crash_reporter) in call], [])
+                # An app that was not installed is not checked.
+                machine = self.new_machine()
+                other = WEB_UI if package != WEB_UI else PLOTTER_UI
+                self.stage("R1", {other: "1.1.0"})
+                self.break_after_install(spoil)
+                self.assertEqual(machine.run(), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+
+    # -- firmware ------------------------------------------------------------
+
+    def test_a_new_firmware_is_waited_for_until_the_esp32_reports_it(self):
+        machine = self.machine
+        machine.flash_seconds = 95.0
+        tx_id = self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual(tx["firmware"], {
+            "changed": True, "pinned": "0.2.21", "flashing_disabled": False, "reported": "0.2.21",
+            "result": "applied", "backend_started": True,
+        })
+        # New firmware files only land while the backend is down, and exactly one start follows.
+        self.assertEqual(tx["services"], {"stop": [BACKEND_UNIT], "restart": [DIAL_UNIT, BACKEND_UNIT]})
+        self.assertLess(self.position("systemctl", "stop", BACKEND_UNIT), self.position("dpkg", "--force-confold"))
+        self.assertEqual(len(machine.commands("systemctl", "start", BACKEND_UNIT)), 1)
+        self.assertEqual(machine.commands("systemctl", "restart", BACKEND_UNIT), [])
+        self.assertGreaterEqual(tx["times"]["finished"] - tx["times"]["installed"], 95)
+        self.assertEqual(machine.status()["transaction"]["firmware"], {"changed": True, "result": "applied"})
+        self.assertEqual(json.loads(self.attributes())["app_update_firmware"], "applied")
+        self.assertEqual(json.loads(self.attributes())["app_firmware_version"], "0.2.21")
+
+    def test_a_firmware_the_user_does_not_want_flashed_is_not_waited_for(self):
+        machine = self.machine
+        machine.flashing_disabled = True
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["flashing_disabled"], tx["firmware"]["reported"]),
+                         ("not_applied", True, "0.2.20"))
+        self.assertLess(machine.mono - started, 120)
+        self.assertEqual(machine.esp_version, "0.2.20")
+
+    def test_a_firmware_the_esp32_never_reports_takes_the_release_back(self):
+        machine = self.machine
+        machine.flash_works = False
+        tx_id = self.stage("R1", {FIRMWARE: "0.2.21", WATCHER: "1.1.0"})
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "firmware", "timeout")
+        self.assertEqual((tx["firmware"]["result"], tx["error"]["step"]), ("timeout", "verifying:firmware"))
+        self.assertGreaterEqual(machine.mono - started, 600)
+        self.assertEqual(tool.firmware_bin_version(machine.paths.firmware_bin), "0.2.20")
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertIsNone(tx["smoke"], "the checks never ran")
+        # The files that were put back are what the ESP32 runs: that wait ends at once.
+        self.assertEqual(tx["rollback"]["verify"]["firmware"], "applied")
+        self.assertEqual(json.loads(self.attributes())["app_update_firmware"], "timeout")
+
+    def test_an_esp32_on_other_firmware_than_the_files_is_not_this_releases_fault(self):
+        # The release leaves the firmware alone, the backend restarts, and the
+        # ESP32 keeps reporting something else than the files hold.
+        machine = self.machine
+        machine.esp_version = "0.2.19"
+        machine.flash_works = False
+        self.stage("R1", {BACKEND: "1.1.0"})
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["changed"], tx["firmware"]["result"], tx["firmware"]["reported"]),
+                         (False, "mismatch", "0.2.19"))
+        self.assertGreaterEqual(machine.mono - started, 600)
+        # When it does flash them, that is waited for, and the release is "unchanged".
+        machine = self.new_machine()
+        machine.esp_version = "0.2.19"
+        machine.flash_seconds = 50.0
+        self.stage("R1", {BACKEND: "1.1.0"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("unchanged", "0.2.20"))
+        self.assertGreaterEqual(tx["times"]["finished"] - tx["times"]["installed"], 50)
+
+    def test_firmware_versions_are_compared_as_the_backend_compares_them(self):
+        same = [
+            ("0.2.24-491-g7220545c", "0.2.24-491-g7220545c"), (" 0.2.24\n", "0.2.24\0\0"), ("v0.2.24", "0.2.24"),
+            ("0.2.24-0-gabc", "0.2.24-0-gabc\t"), ("0.2.0", "0.2"), ("V1.2.3-4-gabc-dirty", "1.2.3-4-gabc-dirty"),
+        ]
+        different = [
+            ("0.2.24", "0.2.25"), ("0.2.24-491-g7220545c", "0.2.24"), ("0.2.24-491-g7220545c", "0.2.24-491-g0000000"),
+            ("0.2.24-1-gabc", "0.2.24-2-gabc"), ("0.2.24-1-gabc", "0.2.24-1-gabc-dirty"), ("0.2.24", ""), ("", ""),
+            (None, "0.2.24"), ("0.2.24", None), ("0.2.24-0", "0.2.24"),
+        ]
+        for first, second in same:
+            self.assertTrue(tool.fw_equal(first, second), (first, second))
+            self.assertTrue(tool.fw_equal(second, first), (first, second))
+        for first, second in different:
+            self.assertFalse(tool.fw_equal(first, second), (first, second))
+
+    def test_a_firmware_file_that_does_not_carry_the_pin_takes_the_release_back(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {FIRMWARE: "0.2.21"}, firmware={"Stamp": "0.2.21-dirty"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "dpkg", FIRMWARE)
+        self.assertEqual(tx["error"]["step"], "applying:install")
+        self.assertEqual(tool.firmware_bin_version(machine.paths.firmware_bin), "0.2.20")
+
+    # -- commit --------------------------------------------------------------
+
+    def test_a_release_that_only_differs_in_its_name_is_committed_without_an_install(self):
+        machine = self.machine
+        mount = machine.bundle("R0")
+        self.assertEqual(machine.stage(mount, "hawkbit"), 0)
+        machine.calls.clear()
+        machine.events.clear()
+        pids = {unit: state["pid"] for unit, state in machine.units.items()}
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled("applied", "R0")
+        self.assertEqual(machine.events, ["applying", "committing", "applied"])
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertEqual(machine.commands("systemctl", "mask"), [])
+        self.assertEqual(machine.commands("systemctl", "stop"), [])
+        self.assertEqual({unit: state["pid"] for unit, state in machine.units.items() if unit != BACKEND_UNIT and unit != DIAL_UNIT},
+                         {WATCHER_UNIT: pids[WATCHER_UNIT]})
+        tx = machine.last()
+        self.assertEqual({entry["action"] for entry in tx["plan"]}, {"skip"})
+        self.assertIsNone(tx["smoke"], "nothing was installed, so nothing was checked")
+        self.assertEqual(machine.paths.committed_lock.read_text(), (mount / "app-lock.json").read_text())
+
+    def test_a_set_nobody_checked_is_never_committed_unseen(self):
+        # dpkg holds what the release pins, by hand: it is installed again and checked.
+        machine = self.machine
+        machine.dpkg[DIAL] = ("ii ", "1.1.0")
+        self.stage("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(len(machine.commands("dpkg", "--force-confold")), 1)
+        self.assertEqual(machine.last()["smoke"]["status"], "pass")
+        self.assertEqual(machine.events, ["applying", "verifying", "committing", "applied"])
+
+    def test_the_cache_follows_the_committed_release(self):
+        machine = self.machine
+        cache = machine.tree / "cache"
+        self.install("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        self.assertEqual(sorted(entry.name for entry in cache.glob("*")),
+                         [deb_name(BACKEND, "1.1.0"), deb_name(DIAL, "1.1.0")])
+        # R2 keeps R1's backend without bringing it, and goes back to the image's Dial.
+        self.install("R2", {BACKEND: "1.1.0", WATCHER: "1.2.0"}, payload=[WATCHER])
+        self.assertEqual(sorted(entry.name for entry in cache.glob("*")),
+                         [deb_name(BACKEND, "1.1.0"), deb_name(WATCHER, "1.2.0")])
+        tx = machine.last()
+        self.assertEqual([(entry["package"], entry["source"]) for entry in tx["plan"] if entry["action"] == "install"],
+                         [(DIAL, "base"), (WATCHER, "payload")])
+        self.assertEqual([(entry["package"], entry["source"]) for entry in tx["rollback"]["plan"]],
+                         [(DIAL, "cache"), (WATCHER, "base")])
+        # Back to the image's own release: nothing is left to keep.
+        self.install("R3", {})
+        self.assertEqual(list(cache.glob("*")), [])
+        self.assertEqual({entry["source"] for entry in machine.last()["plan"] if entry["action"] == "install"}, {"base"})
+
+    def test_the_way_back_is_kept_next_to_the_release(self):
+        machine = self.machine
+        self.install("R1", {DIAL: "1.1.0"})
+        tx_id = self.stage("R2", {DIAL: "1.2.0"})
+        seen = []
+
+        def look(argv):
+            if argv[:2] == ["dpkg", "--force-confold"] and not seen:
+                folder = machine.tree / "tx" / tx_id / "rollback"
+                seen.append(sorted(entry.name for entry in folder.glob("*")))
+                seen.append((folder / deb_name(DIAL, "1.1.0")).stat().st_ino)
+                seen.append(machine.journal()["active"]["rollback"]["plan"][0]["file"])
+
+        machine.on_command = look
+        cached = machine.tree / "cache" / deb_name(DIAL, "1.1.0")
+        inode = cached.stat().st_ino
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+        self.assertEqual(seen, [[deb_name(DIAL, "1.1.0")], inode,
+                                str(machine.tree / "tx" / tx_id / "rollback" / deb_name(DIAL, "1.1.0"))])
+
+    # -- rollback ------------------------------------------------------------
+
+    def test_a_dpkg_that_fails_takes_the_release_back(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", WATCHER: "1.1.0"})
+        machine.dpkg_fails = lambda fields: fields["Package"] == DIAL and fields["Version"] == "1.1.0"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "dpkg", f"{DIAL},{WATCHER}")
+        self.assertEqual(tx["error"]["step"], "applying:install")
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.events, ["applying", "rolling_back", "rolled_back"])
+        # The units were unmasked after the failed dpkg too, and the backend started again once.
+        unmasks = [index for index, call in enumerate(machine.calls) if call[:2] == ["systemctl", "unmask"]]
+        self.assertGreaterEqual(len(unmasks), 2)
+        self.assertEqual(len(machine.commands("systemctl", "stop", BACKEND_UNIT)), 1)
+        self.assertEqual(len(machine.commands("systemctl", "start", BACKEND_UNIT)), 1)
+        self.assertEqual(tx["rollback"]["verify"]["status"], "pass")
+        self.assertIsNone(tx["times"]["installed"])
+
+    def test_a_package_dpkg_leaves_half_installed_takes_the_release_back(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {WATCHER: "1.1.0"})
+        real = machine.cmd_dpkg
+
+        def quiet_failure(argv, env):
+            result = real(argv, env)
+            if "-i" in argv and machine.dpkg[WATCHER][1] == "1.1.0":
+                machine.dpkg[WATCHER] = ("iU ", "1.1.0")  # unpacked, not configured, and dpkg said nothing
+            return result
+
+        machine.cmd_dpkg = quiet_failure
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertRolledBack(tx_id, "dpkg", WATCHER)
+
+    def test_dpkg_is_waited_for_when_another_process_holds_its_lock(self):
+        machine = self.machine
+        self.stage("R1", {WATCHER: "1.1.0"})
+        machine.dpkg_locked = 3
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(len(machine.commands("dpkg", "--force-confold")), 4)
+        self.assertGreaterEqual(machine.mono - started, 15)
+        # Not for ever: after two minutes it is a failure like any other.
+        machine = self.new_machine()
+        tx_id = self.stage("R1", {WATCHER: "1.1.0"})
+        machine.dpkg_locked = 26
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertRolledBack(tx_id, "dpkg", WATCHER)
+
+    def test_the_images_release_is_the_second_way_back(self):
+        machine = self.machine
+        self.install("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        tx_id = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0", WATCHER: "1.2.0"})
+        # R2 does not install, and R1's Dial does not install any more either.
+        machine.dpkg_fails = lambda fields: (fields["Package"], fields["Version"]) in ((WATCHER, "1.2.0"), (DIAL, "1.1.0"))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "dpkg", WATCHER, release=PLATFORM, target="base")
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual((tx["rollback"]["tried"], tx["rollback"]["fallback"], tx["rollback"]["release"]),
+                         (["from"], None, PLATFORM))
+        self.assertEqual(tx["rollback"]["error"]["reason"], "dpkg")
+        self.assertEqual([entry["package"] for entry in tx["rollback"]["plan"]], list(tool.APPS))
+        self.assertEqual({entry["source"] for entry in tx["rollback"]["plan"]}, {"base"})
+        # The slot is on the image's own release again: its lockfile says so and the cache is empty.
+        self.assertEqual(machine.paths.committed_lock.read_bytes(), machine.paths.base_lock.read_bytes())
+        self.assertEqual(list((machine.tree / "cache").glob("*")), [])
+        self.assertEqual(machine.status()["release"], PLATFORM)
+        installs = machine.commands("dpkg", "--force-confold")
+        self.assertEqual(len(installs), 3)
+        self.assertEqual(len(installs[2][4:]), 7)
+
+    def test_when_nothing_can_be_put_back_the_apps_are_started_on_what_is_there(self):
+        machine = self.machine
+        self.install("R1", {BACKEND: "1.1.0"})
+        tx_id = self.stage("R2", {BACKEND: "1.2.0", WATCHER: "1.2.0"})
+        machine.dpkg_fails = lambda fields: fields["Package"] == WATCHER or fields["Version"] == "1.1.0"
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        journal = machine.journal()
+        tx = journal["history"][-1]
+        self.assertIsNone(journal["active"])
+        self.assertEqual((tx["id"], tx["state"], tx["error"]["reason"]), (tx_id, "failed", "dpkg"))
+        self.assertEqual(tx["rollback"]["tried"], ["from", "base"])
+        self.assertEqual(tx["observed_final"][BACKEND], {"status": "ii ", "version": "1.0.0"})
+        self.assertEqual(tx["observed_final"][WATCHER]["status"], "iF ")
+        self.assertEqual(tx["observed_final"]["firmware_file"], "0.2.20")
+        self.assertEqual(journal["bad"][tx["lock_id"]]["count"], 1)
+        self.assertEqual(machine.events[-2:], ["rolling_back", "failed"])
+        # No dead end: the lockfile still names the last release that was committed,
+        # the machine says that it does not run it, and the apps are up.
+        status = machine.status()
+        self.assertEqual((status["state"], status["release"], status["release_match"]), ("failed", "R1", False))
+        self.assertEqual(json.loads(self.attributes())["release_match"], "false")
+        self.assertEqual(json.loads(self.attributes())["app_smoke_status"], "none")
+        for unit in APP_UNITS:
+            self.assertFalse(machine.masked(unit))
+            self.assertTrue(machine.units[unit]["active"])
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+        # The next release is checked against dpkg as it is, and installs.
+        machine.dpkg_fails = lambda fields: False
+        self.install("R3", {BACKEND: "1.3.0", WATCHER: "1.3.0"})
+        self.assertEqual(machine.journal()["bad"], {})
+
+    def test_a_release_that_fails_twice_in_a_row_is_not_taken_from_hawkbit_again(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {DIAL: "1.1.0"})
+        machine.broken.add((DIAL, "1.1.0"))
+        for count in (1, 2):
+            self.assertEqual(machine.stage(mount, "hawkbit"), 0, machine.last_output())
+            self.assertEqual(machine.run("timer"), 0, machine.last_output())
+            self.assertSettled("rolled_back", PLATFORM)
+            self.assertEqual(next(iter(machine.journal()["bad"].values()))["count"], count)
+        self.assertEqual(machine.stage(mount, "hawkbit"), 30)
+        self.assertEqual(machine.events[-1], "stage_refused")
+        # By USB it is staged, and once it installs the count is forgotten.
+        machine.broken.clear()
+        self.assertEqual(machine.stage(mount, "usb"), 0)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.journal()["bad"], {})
+
+    def test_the_way_back_keeps_to_the_database_too(self):
+        # R1's backend runs on another revision than the image's: once the database is
+        # there, the image's release is no way back from R2, only R1 is.
+        machine = self.machine
+        self.install("R1", {BACKEND: "1.1.0"}, revision="0123456789ab")
+        machine.history_db("0123456789ab")
+        self.stage("R2", {BACKEND: "1.2.0"}, revision="0123456789ab")
+        self.break_after_install(lambda machine: machine.smoke_overrides.update(backend_initialized=False))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["rollback"]["target"], tx["rollback"]["fallback"]), ("from", None))
+        self.assertEqual(machine.versions()[BACKEND], "1.1.0")
+        self.assertEqual([entry.name for entry in (machine.tree / "cache").glob("*")], [deb_name(BACKEND, "1.1.0")])
