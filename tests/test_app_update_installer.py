@@ -9,6 +9,7 @@ further change gets through until the machine is booted again; that is how
 every step of an install is interrupted and recovered from here.
 """
 
+import ast
 import contextlib
 import errno
 import fcntl
@@ -54,6 +55,8 @@ def load(path: Path, name: str):
 
 
 tool = load(TOOL, "meticulous_app_update")
+# The tests replace these with a machine of their own; a few need the real ones.
+REAL_SPAWN, REAL_KILL_GROUP = tool.spawn, tool.kill_group
 
 BACKEND, DIAL, WATCHER, WEB_UI, PLOTTER_UI, CRASH_REPORTER, FIRMWARE = tool.APPS
 BACKEND_UNIT, DIAL_UNIT, WATCHER_UNIT = tool.BACKEND_UNIT, tool.DIAL_UNIT, tool.WATCHER_UNIT
@@ -223,6 +226,8 @@ class Machine:
         self.real_write_new = tool.write_new
         self.patchers = [mock.patch.object(tool, name, replacement) for name, replacement in replacements.items()]
         self.patchers.append(mock.patch.dict(os.environ, {"METICULOUS_APP_UPDATE_ROOT": str(self.root)}))
+        # Power is cut by the tests, not by the host: nothing here needs the disk to have it.
+        self.patchers.append(mock.patch.object(os, "fsync", lambda fd: None))
         for patcher in self.patchers:
             patcher.start()
         self.test.addCleanup(self.close)
@@ -3323,3 +3328,1313 @@ class ExitTests(RecoveryTest):
         self.assertEqual({unit: state["pid"] for unit, state in machine.units.items()}, pids)
         self.assertEqual(machine.commands("systemctl", "mask"), [])
 
+
+
+class SlotTests(RecoveryTest):
+    """The slot's folder on the shared partition describes one root filesystem."""
+
+    def prepared(self):
+        """A machine on R1 with R2 waiting: something in every corner of the folder."""
+        machine = self.machine
+        self.install("R1", {WEB_UI: "1.1.0"})
+        tx_id = self.stage("R2", {WEB_UI: "1.2.0"})
+        journal = machine.journal()
+        journal["bad"] = {"0" * 64: {"count": 2, "last": 1, "release": "R9"}}
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+        (machine.tree / "incoming" / "left").mkdir(parents=True)
+        machine.paths.usb_updating.write_text("")  # the run looks at the folder and installs nothing
+        return tx_id
+
+    def token(self):
+        return self.machine.paths.slot_token.read_text().strip()
+
+    def marker(self):
+        return json.loads((self.machine.tree / "slot.json").read_text())
+
+    def assertKept(self, tx_id):
+        machine = self.machine
+        journal = machine.journal()
+        self.assertEqual(journal["staged"]["id"], tx_id)
+        self.assertEqual(len(journal["bad"]), 1)
+        self.assertEqual([entry.name for entry in (machine.tree / "cache").glob("*")], [deb_name(WEB_UI, "1.1.0")])
+        self.assertTrue((machine.tree / "tx" / tx_id / "installer").exists())
+
+    def assertReset(self, tx_id, key="staged"):
+        machine = self.machine
+        journal = machine.journal()
+        self.assertEqual((journal["staged"], journal["active"], journal["bad"]), (None, None, {}))
+        gone = journal["history"][-1]
+        self.assertEqual((gone["id"], gone["state"], gone["error"]["reason"]), (tx_id, "superseded", "slot_rewritten"))
+        self.assertEqual(journal["history"][0]["state"], "applied", "what happened on this slot stays on record")
+        for name in ("tx", "cache", "incoming"):
+            self.assertEqual(list((machine.tree / name).glob("*")), [], name)
+        self.assertEqual(self.marker()["token"], self.token())
+        self.assertIn("superseded", machine.events)
+
+    def test_the_first_use_gives_the_root_filesystem_a_token(self):
+        machine = self.machine
+        self.assertFalse(machine.paths.slot_token.exists(), "never in the image")
+        self.stage()
+        self.assertRegex(self.token(), r"^[0-9a-f]{32}$")
+        self.assertEqual(stat.S_IMODE(machine.paths.slot_token.stat().st_mode), 0o600)
+        self.assertEqual(self.marker(), {"schema": 1, "token": self.token(), "platform": PLATFORM, "build_date": ""})
+        self.assertEqual(machine.journal()["history"], [])
+
+    def test_the_same_root_filesystem_keeps_everything(self):
+        tx_id = self.prepared()
+        token = self.token()
+        self.assertEqual(self.machine.run(), 0)
+        self.assertEqual(self.token(), token)
+        self.assertKept(tx_id)
+
+    def test_a_lost_marker_is_written_again_and_everything_kept(self):
+        for spoil in (lambda marker: marker.unlink(), lambda marker: marker.write_text("{")):
+            machine = self.new_machine()
+            tx_id = self.prepared()
+            token = self.token()
+            spoil(machine.tree / "slot.json")
+            self.assertEqual(machine.run(), 0, machine.last_output())
+            self.assertEqual((self.token(), self.marker()["token"]), (token, token))
+            self.assertKept(tx_id)
+
+    def test_a_folder_about_another_root_filesystem_is_reset(self):
+        machine = self.machine
+        tx_id = self.prepared()
+        token = self.token()
+        marker = self.marker()
+        marker["token"] = "f" * 32
+        (machine.tree / "slot.json").write_text(json.dumps(marker))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertEqual(self.token(), token)
+        self.assertReset(tx_id)
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+
+    def test_a_new_root_filesystem_under_the_same_slot_name_resets_the_folder(self):
+        for entry in ("run", "boot", "stage"):
+            with self.subTest(entry):
+                machine = self.new_machine()
+                tx_id = self.prepared()
+                token = self.token()
+                # A full image was written over this slot: its packages, its lockfile, no token.
+                machine.paths.slot_token.unlink()
+                machine.install_image()
+                machine.paths.usb_updating.unlink()
+                if entry == "run":
+                    self.assertEqual(machine.run(), 0, machine.last_output())
+                elif entry == "boot":
+                    self.assertEqual(machine.boot(), [0], machine.last_output())
+                else:
+                    self.assertEqual(machine.stage(machine.bundle("R0"), "manual", "--dry-run"), 0, machine.last_output())
+                self.assertNotEqual(self.token(), token)
+                self.assertReset(tx_id)
+                self.assertEqual(machine.versions(), BASE_VERSIONS)
+                self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+
+    def test_an_install_cut_short_on_a_system_that_is_gone_is_not_recovered(self):
+        machine = self.machine
+        self.install("R1", {WEB_UI: "1.1.0"})
+        tx_id = self.stage("R2", {BACKEND: "1.2.0"})
+        machine.cut_step = "applying:start"
+        self.assertIsInstance(machine.run(), PowerCut)
+        machine.paths.slot_token.unlink()
+        machine.install_image()
+        self.assertEqual(machine.boot(), [0], machine.last_output())
+        self.assertReset(tx_id)
+        self.assertEqual([call for call in machine.boot_calls if call[0] == "dpkg"], [])
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+
+    def test_status_and_attributes_never_touch_the_token(self):
+        machine = self.machine
+        self.stage()
+        machine.paths.slot_token.unlink()
+        for command in (("status", "--json"), ("attributes",), ("api",)):
+            self.assertEqual(machine.main(*command), 0)
+        self.assertFalse(machine.paths.slot_token.exists())
+        self.assertIsNotNone(machine.journal()["staged"])
+
+    # -- the machine ran its other system meanwhile ---------------------------
+
+    def booted(self):
+        return json.loads(self.machine.paths.booted.read_text())
+
+    def test_the_stage_and_the_boot_note_which_slot_runs(self):
+        machine = self.machine
+        self.stage()
+        first = self.booted()
+        self.assertEqual((first["schema"], first["slot"], first["boot_id"]), (1, "A", tool.boot_id()))
+        # It is the boot that says so, not every stage.
+        machine.stage(machine.bundle("R2", {DIAL: "1.2.0"}))
+        self.assertEqual(self.booted(), first)
+        machine.boot(apply=False)
+        self.assertEqual((self.booted()["slot"], self.booted()["boot_id"]), ("A", tool.boot_id()))
+        self.assertNotEqual(self.booted()["boot_id"], first["boot_id"])
+
+    def test_a_release_that_waited_while_the_other_system_ran_is_dropped(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.paths.booted.write_text(json.dumps({"schema": 1, "slot": "B", "boot_id": "x", "at": 1}))
+        self.assertEqual(machine.boot(), [0], machine.last_output())
+        journal = machine.journal()
+        gone = journal["history"][-1]
+        self.assertEqual((journal["staged"], gone["id"], gone["state"], gone["error"]["reason"]),
+                         (None, tx_id, "superseded", "slot_switched"))
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+        self.assertEqual(self.booted()["slot"], "A")
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.events, ["superseded"])
+        self.assertEqual(machine.status()["state"], "superseded")
+
+    def test_an_install_cut_short_is_recovered_whatever_ran_meanwhile(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.cut_step = "applying:install"
+        self.assertIsInstance(machine.run(), PowerCut)
+        machine.paths.booted.write_text(json.dumps({"schema": 1, "slot": "B", "boot_id": "x", "at": 1}))
+        self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["id"], tx_id)
+
+    def test_without_a_note_of_the_last_boot_nothing_is_dropped(self):
+        machine = self.machine
+        self.stage()
+        machine.paths.booted.unlink()
+        self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(self.booted()["slot"], "A")
+
+    def test_each_slot_has_a_folder_of_its_own(self):
+        machine = self.machine
+        tx_id = self.stage()
+        token_a = machine.paths.slot_token.read_bytes()
+        # The other slot: another root filesystem, the same data partition.
+        machine.slot = "B"
+        (machine.root / "proc/cmdline").write_text(SLOT_ARGS.format(slot="B") + "\n")
+        machine.paths.slot_token.unlink()
+        self.assertEqual(machine.boot(), [0], machine.last_output())
+        self.assertEqual(self.booted()["slot"], "B")
+        other = json.loads((machine.paths.tree / "B" / "journal.json").read_text())
+        self.assertEqual((other["slot"], other["staged"], other["active"], other["history"]), ("B", None, None, []))
+        self.assertEqual(machine.stage(machine.bundle("R5", {DIAL: "1.5.0"})), 0, machine.last_output())
+        self.assertEqual(machine.journal()["staged"]["to"]["release"], "R5")
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R5")
+        waiting = json.loads((machine.paths.tree / "A" / "journal.json").read_text())["staged"]
+        self.assertEqual(waiting["id"], tx_id, "the other slot's folder is not touched")
+        # Back on the first slot: what waited there is stale.
+        machine.slot = "A"
+        (machine.root / "proc/cmdline").write_text(SLOT_ARGS.format(slot="A") + "\n")
+        machine.paths.slot_token.write_bytes(token_a)
+        machine.install_image()
+        self.assertEqual(machine.boot(), [0], machine.last_output())
+        self.assertEqual(machine.journal()["history"][-1]["error"]["reason"], "slot_switched")
+        self.assertIsNone(machine.journal()["staged"])
+
+
+class JournalTests(RecoveryTest):
+    """The journal is the truth about a slot's transactions, and survives
+    losing its last write, both of its files, and the room to write."""
+
+    def spoil(self, *names):
+        for name in names:
+            (self.machine.tree / name).write_bytes(b'{"schema": 1, "rev": 12, "act')
+
+    def kept_aside(self, family="journal.json.corrupt.*"):
+        return sorted(entry.name for entry in self.machine.tree.glob(family))
+
+    def test_every_write_keeps_the_generation_before_it(self):
+        machine = self.machine
+        self.stage()
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        main = machine.journal()
+        prev = json.loads((machine.tree / "journal.json.prev").read_text())
+        self.assertEqual(prev["rev"], main["rev"] - 1)
+        self.assertEqual(stat.S_IMODE((machine.tree / "journal.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(machine.tree.stat().st_mode), 0o700)
+        self.assertEqual((main["schema"], main["slot"]), (1, "A"))
+
+    def test_a_release_that_waits_survives_the_loss_of_the_last_write(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.rauc_operation = "installing"
+        self.assertEqual(machine.run(), 0)  # two writes, both with the release waiting
+        machine.rauc_operation = "idle"
+        seq = machine.journal()["seq"]
+        self.spoil("journal.json")
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertIn("going on from the generation before it", "".join(machine.output))
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["id"], tx_id)
+        self.assertEqual(machine.journal()["seq"], seq + 1, "the lost write may have given an id away")
+        self.assertEqual(len(self.kept_aside()), 1)
+
+    def test_a_release_only_the_lost_write_knew_is_forgotten_with_its_folder(self):
+        machine = self.machine
+        tx_id = self.stage()
+        self.spoil("journal.json")
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertEqual((journal["staged"], journal["active"], journal["history"]), (None, None, []))
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+        self.assertEqual(machine.status()["state"], "none")
+        # It is delivered again, and its id is a new one: the backend remembers the ones it asked about.
+        again = self.stage()
+        self.assertNotEqual(again, tx_id)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+
+    def test_a_missing_journal_is_a_lost_write_too(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.rauc_operation = "installing"
+        self.assertEqual(machine.run(), 0)
+        machine.rauc_operation = "idle"
+        (machine.tree / "journal.json").unlink()
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["id"], tx_id)
+
+    def test_an_install_whose_last_step_was_lost_is_done_again_from_dpkg(self):
+        for place in ("applying:start", "verifying:firmware", "verifying:smoke"):
+            for at_boot in (True, False):
+                with self.subTest(place, at_boot=at_boot):
+                    machine = self.new_machine()
+                    tx_id = self.stage()
+                    if at_boot:
+                        machine.cut_step = place
+                        self.assertIsInstance(machine.run(), PowerCut)
+                    else:
+                        machine.die_step = place
+                        self.assertIsInstance(machine.run(), Killed)
+                    self.spoil("journal.json")
+                    if at_boot:
+                        self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+                    else:
+                        self.assertEqual(self.restart(), 0, machine.last_output())
+                    self.assertSettled("applied", "R1")
+                    tx = machine.last()
+                    # One step behind what happened: counted and continued as an install.
+                    self.assertEqual((tx["id"], self.counters(tx)), (tx_id, {"install": 1}))
+
+    def test_a_commit_whose_record_was_lost_is_finished(self):
+        machine = self.machine
+        tx_id = self.stage()
+        # The release's lockfile is in place; the cut comes before the cache is filled.
+        machine.cut_when = lambda what: machine.place() == "committing:None" and "/cache" in what
+        self.assertIsInstance(machine.run(), PowerCut)
+        self.assertEqual(machine.committed()["release"]["version"], "R1")
+        self.assertEqual(json.loads((machine.tree / "journal.json.prev").read_text())["active"]["state"], "verifying")
+        self.spoil("journal.json")
+        self.assertEqual(machine.boot(), [0], machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["id"], self.counters(tx)), (tx_id, {"run": 1}))
+        self.assertEqual([call for call in machine.boot_calls if call[0] == "dpkg"], [])
+
+    def test_a_rollback_whose_last_step_was_lost_is_done_again_from_dpkg(self):
+        for place in ("rolling_back:start", "rolling_back:verify", "rolling_back:commit"):
+            with self.subTest(place):
+                machine = self.new_machine()
+                tx_id = self.failing_release()
+                machine.cut_step = place
+                self.assertIsInstance(machine.run(), PowerCut)
+                self.spoil("journal.json")
+                self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+                self.assertSettled("rolled_back", PLATFORM)
+                tx = machine.last()
+                self.assertEqual((tx["id"], tx["error"]["reason"], self.counters(tx)), (tx_id, "dpkg", {"rollback": 1}))
+
+    def test_a_lost_journal_over_untouched_packages_starts_empty(self):
+        machine = self.machine
+        self.install("R1", {WEB_UI: "1.1.0"})
+        tx_id = self.stage("R2", {WEB_UI: "1.2.0"})
+        (machine.tree / "cache" / "stale_1.0_all.deb").write_bytes(b"left by nobody")
+        self.spoil("journal.json", "journal.json.prev")
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertEqual((journal["staged"], journal["active"], journal["history"], journal["bad"]), (None, None, [], {}))
+        self.assertGreaterEqual(journal["seq"], int(machine.now) - 5, "ids never come again")
+        self.assertEqual(len(self.kept_aside()), 1)
+        self.assertEqual(len(self.kept_aside("journal.json.prev.corrupt.*")), 1)
+        # What nobody knows of goes; what the committed release pins stays.
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+        self.assertEqual([entry.name for entry in (machine.tree / "cache").glob("*")], [deb_name(WEB_UI, "1.1.0")])
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertEqual(machine.status()["state"], "none")
+        again = self.stage("R2", {WEB_UI: "1.2.0"})
+        self.assertNotEqual(again, tx_id)
+        self.assertGreater(int(again.split("-")[0]), int(tx_id.split("-")[0]))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+
+    def test_the_newest_three_unreadable_journals_are_kept(self):
+        machine = self.machine
+        self.stage()
+        machine.paths.usb_updating.write_text("")
+        for _ in range(5):
+            machine.tick(10)
+            self.spoil("journal.json", "journal.json.prev")
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertEqual(len(self.kept_aside()), 3)
+        self.assertLessEqual(len(self.kept_aside("journal.json.prev.corrupt.*")), 3)
+        stamps = [int(name.rsplit(".", 1)[1]) for name in self.kept_aside()]
+        self.assertGreater(min(stamps), int(machine.now) - 35)
+
+    def lost_under_an_install(self, at_boot, drop_cache=False):
+        machine = self.machine
+        self.install("R1", {BACKEND: "1.1.0"})
+        self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        if at_boot:
+            machine.cut_step = "applying:start"
+            self.assertIsInstance(machine.run(), PowerCut)
+        else:
+            machine.die_step = "applying:start"
+            self.assertIsInstance(machine.run(), Killed)
+        self.assertEqual(machine.versions()[BACKEND], "1.2.0")
+        self.spoil("journal.json", "journal.json.prev")
+        if drop_cache:
+            (machine.tree / "cache" / deb_name(BACKEND, "1.1.0")).unlink()
+        machine.events.clear()
+        if at_boot:
+            self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+        else:
+            self.assertEqual(self.restart(), 0, machine.last_output())
+        return machine.last()
+
+    def test_a_lost_journal_over_changed_packages_has_the_committed_release_put_back(self):
+        for at_boot in (True, False):
+            with self.subTest(at_boot=at_boot):
+                machine = self.new_machine()
+                tx = self.lost_under_an_install(at_boot)
+                self.assertSettled("rolled_back", "R1")
+                self.assertEqual((tx["origin"], tx["error"]["reason"], tx["to"]["release"]), ("recovery", "journal_lost", "R1"))
+                self.assertEqual((tx["rollback"]["target"], tx["rollback"]["release"]), ("from", "R1"))
+                self.assertEqual({entry["package"]: entry["source"] for entry in tx["rollback"]["plan"]},
+                                 {BACKEND: "cache", DIAL: "base"})
+                self.assertEqual(machine.versions(), dict(BASE_VERSIONS, **{BACKEND: "1.1.0"}))
+                self.assertEqual(machine.journal()["bad"], {}, "no release is to blame")
+                self.assertEqual(machine.events[-2:], ["rolling_back", "rolled_back"])
+                self.assertEqual(tx["rollback"]["verify"]["status"], "pass")
+                if at_boot:
+                    self.assertAppsUntouched(machine.boot_calls)
+                attributes = json.loads((machine.main("attributes"), machine.last_output())[1])
+                self.assertEqual((attributes["app_update_origin"], attributes["app_update_error"], attributes["release_match"]),
+                                 ("recovery", "journal_lost", "true"))
+
+    def test_without_the_committed_releases_packages_the_images_release_is_put_back(self):
+        machine = self.machine
+        tx = self.lost_under_an_install(at_boot=True, drop_cache=True)
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertEqual((tx["origin"], tx["rollback"]["target"], tx["rollback"]["release"]), ("recovery", "base", PLATFORM))
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.paths.committed_lock.read_bytes(), machine.paths.base_lock.read_bytes())
+
+    def test_the_history_keeps_the_last_twenty(self):
+        machine = self.machine
+        self.stage()
+        journal = machine.journal()
+        journal["history"] = [{"id": f"{index}-000000000000", "state": "applied"} for index in range(30)]
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        history = machine.journal()["history"]
+        self.assertEqual(len(history), 20)
+        self.assertEqual((history[0]["id"], history[-1]["state"]), ("11-000000000000", "applied"))
+
+    # -- no room to write ------------------------------------------------------
+
+    def test_a_full_disk_costs_the_reserve_and_not_the_record(self):
+        machine = self.machine
+        self.stage()
+        reserve = machine.tree / "reserve.bin"
+        self.assertEqual(reserve.stat().st_size, 1 << 20, "set aside when the release was staged")
+        refused = []
+
+        def full(path):
+            if path.name == "journal.json.new" and reserve.exists():
+                refused.append(machine.place())
+                return errno.ENOSPC
+            return None
+
+        machine.write_errors = full
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(refused, [None], "one write found the disk full, and freed the megabyte")
+        self.assertFalse(machine.paths.journal_fallback.exists())
+        self.assertEqual(reserve.stat().st_size, 1 << 20, "and it is set aside again at the end")
+        self.assertLess(machine.mono - started, 400)
+
+    def test_a_release_is_not_begun_on_a_disk_that_takes_no_record(self):
+        machine = self.machine
+        tx_id = self.stage()
+        before = (machine.tree / "journal.json").read_bytes()
+        machine.write_errors = lambda path: errno.ENOSPC if path.name == "journal.json.new" else None
+        for env in (DIRECT, None):
+            with self.subTest(direct=bool(env)):
+                machine.calls.clear()
+                self.assertEqual(machine.run("dial", env=env), 0, machine.last_output())
+                self.assertEqual((machine.tree / "journal.json").read_bytes(), before)
+                status = machine.status()
+                self.assertEqual((status["state"], status["blocked"]["reason"], status["transaction"]["id"]),
+                                 ("staged", "journal_unwritable", tx_id))
+                self.assertEqual(machine.versions(), BASE_VERSIONS)
+                self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+                self.assertEqual(machine.commands("systemctl", "stop"), [])
+        # With room again the record on the root filesystem comes home and the release is installed.
+        self.assertTrue(machine.paths.journal_fallback.exists())
+        machine.write_errors = lambda path: None
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertFalse(machine.paths.journal_fallback.exists())
+        self.assertIsNone(machine.status()["blocked"])
+
+    def test_a_disk_that_fills_up_under_an_install_has_the_release_taken_back(self):
+        machine = self.machine
+        tx_id = self.stage()
+        full = []
+        machine.on_command = lambda argv: full.append(argv) if argv[:2] == ["dpkg", "--force-confold"] else None
+        machine.write_errors = lambda path: errno.ENOSPC if full and path.name == "journal.json.new" else None
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        # No step forward without a record of it: the way back is recorded on the root filesystem.
+        record = json.loads(machine.paths.journal_fallback.read_text())
+        tx = record["history"][-1]
+        self.assertEqual((record["active"], tx["id"], tx["state"], tx["error"]["reason"]),
+                         (None, tx_id, "rolled_back", "journal_unwritable"))
+        self.assertEqual(stat.S_IMODE(machine.paths.journal_fallback.stat().st_mode), 0o600)
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.place(), "applying:install", "what the data partition still says")
+        self.assertEqual(machine.status()["state"], "rolled_back")
+        for unit in APP_UNITS:
+            self.assertFalse(machine.masked(unit))
+            self.assertTrue(machine.units[unit]["active"])
+        self.assertEqual(machine.events[-2:], ["rolling_back", "rolled_back"])
+        # Later runs go by the newer record, and bring it home once they can.
+        machine.calls.clear()
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertTrue(machine.paths.journal_fallback.exists())
+        machine.write_errors = lambda path: None
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertFalse(machine.paths.journal_fallback.exists())
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+
+    def test_a_power_cut_after_the_way_back_went_to_the_root_filesystem_is_recovered_from_there(self):
+        machine = self.machine
+        tx_id = self.stage()
+        full = []
+        machine.on_command = lambda argv: full.append(argv) if argv[:2] == ["dpkg", "--force-confold"] else None
+        machine.write_errors = lambda path: errno.ENOSPC if full and path.name == "journal.json.new" else None
+        machine.cut_step = None
+        machine.cut_when = lambda what: "dpkg unpacks" in what and len(full) == 2
+        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertEqual(json.loads(machine.paths.journal_fallback.read_text())["active"]["state"], "rolling_back")
+        self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+        tx = json.loads(machine.paths.journal_fallback.read_text())["history"][-1]
+        self.assertEqual((tx["id"], tx["state"], tx["error"]["reason"]), (tx_id, "rolled_back", "journal_unwritable"))
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+
+    def test_with_no_place_to_write_at_all_the_release_is_still_taken_back(self):
+        machine = self.machine
+        self.stage()
+        full = []
+        machine.on_command = lambda argv: full.append(argv) if argv[:2] == ["dpkg", "--force-confold"] else None
+
+        def nowhere(path):
+            if full and path.name == "journal.json.new":
+                return errno.ENOSPC
+            if full and path.name == "journal.fallback.json.tmp":
+                return errno.EROFS
+            return None
+
+        machine.write_errors = nowhere
+        self.assertEqual(machine.run("dial", env=DIRECT), 0, machine.last_output())
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.status()["state"], "rolled_back")
+        for unit in APP_UNITS:
+            self.assertFalse(machine.masked(unit))
+            self.assertTrue(machine.units[unit]["active"])
+        # The disks say less than happened; whoever reads them next ends in a state that holds.
+        machine.write_errors = lambda path: None
+        self.assertEqual(self.restart("dial", env=DIRECT), 0, machine.last_output())
+        self.assertIsNone(machine.journal()["active"])
+        self.assertSettled()
+
+
+class NightlyTests(RecoveryTest):
+    """The 03:00 run also does the restart every night has."""
+
+    def old(self):
+        """A machine whose apps have run for more than an hour."""
+        machine = self.new_machine()
+        machine.mono = 5000.0
+        return machine
+
+    def restarts(self):
+        return self.machine.commands("systemctl", "start", RESTART_UNIT)
+
+    def test_the_timer_run_restarts_backend_and_dial(self):
+        machine = self.old()
+        pids = {unit: state["pid"] for unit, state in machine.units.items()}
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertEqual(self.restarts(), [["systemctl", "start", RESTART_UNIT]])
+        self.assertFalse(machine.paths.nightly_pending.exists())
+        self.assertEqual({unit for unit in APP_UNITS if machine.units[unit]["pid"] != pids[unit]}, {BACKEND_UNIT, DIAL_UNIT})
+        # On a machine that never staged a thing there is a status all the same.
+        self.assertEqual((machine.status()["state"], machine.status()["transaction"]), ("none", None))
+        self.assertFalse(machine.paths.tree.exists())
+
+    def test_no_other_trigger_restarts_them(self):
+        machine = self.old()
+        for trigger in ("dial", "boot", "manual", "nonsense"):
+            self.assertEqual(machine.run(trigger), 0, machine.last_output())
+        self.assertEqual(self.restarts(), [])
+
+    def test_a_night_with_an_install_restarts_them_once(self):
+        machine = self.old()
+        self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(self.restarts(), [], "both were started by the install a moment ago")
+        self.assertEqual(len(machine.commands("systemctl", "restart", DIAL_UNIT)), 1)
+        self.assertFalse(machine.paths.nightly_pending.exists())
+
+    def test_an_install_that_left_one_of_them_alone_is_followed_by_the_restart(self):
+        machine = self.old()
+        self.stage("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(len(self.restarts()), 1)
+        # After the install, never inside it.
+        self.assertGreater(self.position("systemctl", "start", RESTART_UNIT),
+                           self.position("systemctl", "start", "--no-block", ATTRIBUTES_UNIT))
+
+    def test_apps_started_within_ten_minutes_are_not_restarted(self):
+        machine = self.old()
+        for unit in (BACKEND_UNIT, DIAL_UNIT):
+            machine.units[unit].update(started=machine.mono - 590, entered=machine.mono - 590)
+        self.assertEqual(machine.run("timer"), 0)
+        self.assertEqual(self.restarts(), [])
+        machine.units[DIAL_UNIT].update(entered=machine.mono - 700)
+        self.assertEqual(machine.run("timer"), 0)
+        self.assertEqual(len(self.restarts()), 1)
+
+    def test_a_timer_run_behind_another_run_leaves_the_restart_to_it(self):
+        machine = self.old()
+        machine.paths.run_dir.mkdir(parents=True)
+        holder = os.open(machine.paths.apply_lock, os.O_RDWR | os.O_CREAT)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        started = machine.mono
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertTrue(120 <= machine.mono - started < 130, machine.mono - started)
+        self.assertEqual(self.restarts(), [])
+        self.assertTrue(machine.paths.nightly_pending.exists())
+        self.assertEqual(machine.commands("systemctl"), [], "it touched nothing")
+        # Asked not to wait, it says that the lock is busy.
+        started = machine.mono
+        self.assertEqual(machine.run("manual", "--no-wait"), 75)
+        self.assertLess(machine.mono - started, 1)
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        # The run that held the lock finds the flag when it is done.
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(len(self.restarts()), 1)
+        self.assertFalse(machine.paths.nightly_pending.exists())
+        self.assertEqual(machine.run("dial"), 0)
+        self.assertEqual(len(self.restarts()), 1)
+
+    def test_the_restart_waits_for_a_flash_and_is_skipped_for_one_that_does_not_end(self):
+        machine = self.old()
+        machine.flash_until = machine.mono + 100
+        machine.backend_log = "Firmware 0.2.19 is outdated, upgrading\n"
+        seen = []
+        machine.on_command = lambda argv: seen.append(machine.flash_until) if argv == ["systemctl", "start", RESTART_UNIT] else None
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertEqual(seen, [None], "the restart came after the flash")
+
+        machine = self.old()
+        machine.flash_until = machine.mono + 50000
+        machine.backend_log = "Firmware 0.2.19 is outdated, upgrading\n"
+        started = machine.mono
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertEqual(self.restarts(), [])
+        self.assertTrue(600 <= machine.mono - started < 660, machine.mono - started)
+        self.assertFalse(machine.paths.nightly_pending.exists(), "there is no restart this night")
+        self.assertIn("no nightly restart", machine.last_output())
+
+
+class ReadOnlyTests(InstallerTest):
+    """status, attributes and api: asked at any moment, by anyone."""
+
+    ATTRIBUTES = {
+        "release_version", "release_match", "app_update_capable", "app_backend_version", "app_dial_version",
+        "app_watcher_version", "app_web_ui_version", "app_plotter_ui_version", "app_crash_reporter_version",
+        "app_firmware_version", "app_update_state", "app_update_target", "app_update_from", "app_update_at",
+        "app_update_trigger", "app_update_origin", "app_update_firmware", "app_update_error", "app_smoke_status",
+        "app_smoke_failed_checks",
+    }
+
+    def ask(self, *command):
+        self.assertEqual(self.machine.main(*command), 0, self.machine.last_output())
+        return json.loads(self.machine.last_output())
+
+    def snapshot(self):
+        return {
+            str(path): (path.lstat().st_mtime_ns, path.lstat().st_size, path.lstat().st_ino)
+            for path in sorted(self.machine.root.rglob("*"))
+        }
+
+    def test_the_api_a_launcher_speaks(self):
+        self.assertEqual(self.ask("api"), {"installer_api": [1], "journal_schema": 1})
+        self.assertEqual(self.machine.calls, [])
+
+    def test_they_wait_for_no_lock_and_write_nothing(self):
+        machine = self.machine
+        self.stage()
+        machine.cut_step = "applying:install"
+        self.assertIsInstance(machine.run(), PowerCut)   # a run is in the middle of it
+        machine.dying = None
+        holders = []
+        for path in (machine.paths.apply_lock, machine.paths.journal_lock):
+            holders.append(os.open(path, os.O_RDWR | os.O_CREAT))
+            self.addCleanup(os.close, holders[-1])
+            fcntl.flock(holders[-1], fcntl.LOCK_EX)
+        before, started = self.snapshot(), machine.mono
+        machine.calls.clear()
+        status = self.ask("status", "--json")
+        attributes = self.ask("attributes")
+        self.assertEqual(machine.main("status"), 0)
+        self.assertEqual(self.ask("api")["installer_api"], [1])
+        self.assertEqual(self.snapshot(), before)
+        self.assertLess(machine.mono - started, 5)
+        self.assertEqual((status["state"], status["step"]), ("applying", "install"))
+        self.assertEqual(attributes["app_update_state"], "applying")
+        self.assertEqual({call[0] for call in machine.calls}, {"dpkg-query", "dpkg-deb"} & {call[0] for call in machine.calls})
+
+    def test_status_of_a_machine_as_built(self):
+        status = self.ask("status", "--json")
+        self.assertEqual({key: value for key, value in status.items() if key != "updated_at"}, {
+            "schema": 1, "slot": "A", "capable": True, "platform": PLATFORM, "release": PLATFORM,
+            "release_match": True, "state": "none", "step": None, "blocked": None, "transaction": None,
+        })
+        self.assertEqual(status["updated_at"], int(self.machine.now))
+        self.assertFalse(self.machine.paths.run_dir.exists())
+
+    def test_status_of_a_release_that_waits(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {BACKEND: "1.1.0", WEB_UI: "1.1.0", FIRMWARE: "0.2.21"}, origin="usb")
+        status = self.ask("status", "--json")
+        self.assertEqual(status, json.loads(machine.paths.status.read_text()) | {"updated_at": status["updated_at"]})
+        self.assertEqual(status["transaction"], {
+            "id": tx_id, "origin": "usb", "trigger": None, "from_release": PLATFORM, "to_release": "R1",
+            "changes": [
+                {"package": BACKEND, "from": "1.0.0", "to": "1.1.0"}, {"package": WEB_UI, "from": "1.0.0", "to": "1.1.0"},
+                {"package": FIRMWARE, "from": "0.2.20", "to": "0.2.21"},
+            ],
+            "restarts": [BACKEND_UNIT, DIAL_UNIT],
+            "firmware": {"changed": True, "result": None}, "smoke": {"status": None, "failed_checks": []},
+            "staged_at": status["transaction"]["staged_at"], "started_at": None, "finished_at": None, "error": None,
+        })
+        self.assertEqual((status["state"], status["step"], status["blocked"]), ("staged", None, None))
+        # What stands in the way is looked at now, whatever the last run found.
+        machine.paths.usb_updating.write_text("")
+        self.assertEqual(self.ask("status", "--json")["blocked"], {"reason": "usb_update", "at": int(machine.now)})
+        machine.paths.shutdown_scheduled.parent.mkdir(parents=True)
+        machine.paths.shutdown_scheduled.write_text("")
+        self.assertEqual(self.ask("status", "--json")["blocked"]["reason"], "reboot_scheduled")
+        machine.paths.usb_updating.unlink()
+        machine.paths.shutdown_scheduled.unlink()
+        machine.rauc_operation = "installing"
+        self.assertEqual(self.ask("status", "--json")["blocked"]["reason"], "rauc_busy")
+        self.assertIsNone(machine.status()["blocked"], "the file is not this command's to write")
+
+    def test_status_for_a_person(self):
+        machine = self.machine
+        tx_id = self.stage("R1", {DIAL: "1.1.0"})
+        machine.paths.usb_updating.write_text("")
+        self.assertEqual(machine.main("status"), 0)
+        lines = machine.last_output().splitlines()
+        self.assertEqual(lines, [
+            f"app-update: slot A, platform {PLATFORM}, release {PLATFORM} (installed)",
+            "app-update: this system can take app updates",
+            f"app-update: update {tx_id} to release R1: staged",
+            f"app-update:   {DIAL}: 1.0.0 -> 1.1.0",
+            "app-update:   not installed now: usb_update",
+        ])
+        for line in lines:
+            self.assertFalse(line.startswith("<< "), "RAUC reads lines that start so")
+
+    def test_release_match_says_whether_dpkg_holds_the_committed_release(self):
+        machine = self.machine
+        self.assertTrue(self.ask("status", "--json")["release_match"])
+        machine.dpkg[WATCHER] = ("ii ", "0.9.0")
+        self.assertFalse(self.ask("status", "--json")["release_match"])
+        machine.dpkg[WATCHER] = ("iU ", "1.0.0")
+        self.assertFalse(self.ask("status", "--json")["release_match"])
+        machine.dpkg[WATCHER] = ("ii ", "1.0.0")
+        machine.paths.firmware_bin.write_bytes(firmware_image("0.2.99"))
+        self.assertFalse(self.ask("status", "--json")["release_match"])
+        self.assertEqual(self.ask("attributes")["release_match"], "false")
+
+    def test_attributes_of_a_machine_as_built(self):
+        attributes = self.ask("attributes")
+        self.assertEqual(set(attributes), self.ATTRIBUTES)
+        self.assertEqual(attributes, {
+            "release_version": PLATFORM, "release_match": "true", "app_update_capable": "true",
+            "app_backend_version": "1.0.0", "app_dial_version": "1.0.0", "app_watcher_version": "1.0.0",
+            "app_web_ui_version": "1.0.0", "app_plotter_ui_version": "1.0.0", "app_crash_reporter_version": "1.0.0",
+            "app_firmware_version": "0.2.20", "app_update_state": "none", "app_update_target": "none",
+            "app_update_from": "none", "app_update_at": "none", "app_update_trigger": "none",
+            "app_update_origin": "none", "app_update_firmware": "none", "app_update_error": "none",
+            "app_smoke_status": "none", "app_smoke_failed_checks": "none",
+        })
+
+    def test_attributes_through_an_install(self):
+        machine = self.machine
+        self.stage("R1", {BACKEND: "1.1.0~rc1+g1a2b3c4d", FIRMWARE: "0.2.21"}, origin="hawkbit")
+        staged = self.ask("attributes")
+        self.assertEqual(
+            {key: staged[key] for key in ("app_update_state", "app_update_target", "app_update_from", "app_update_origin",
+                                          "app_update_trigger", "release_version", "app_backend_version")},
+            {"app_update_state": "staged", "app_update_target": "R1", "app_update_from": PLATFORM,
+             "app_update_origin": "hawkbit", "app_update_trigger": "none", "release_version": PLATFORM,
+             "app_backend_version": "1.0.0"},
+        )
+        self.assertRegex(staged["app_update_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        applied = self.ask("attributes")
+        self.assertEqual(set(applied), self.ATTRIBUTES)
+        self.assertEqual(
+            {key: applied[key] for key in self.ATTRIBUTES - {"app_update_at"}},
+            {
+                "release_version": "R1", "release_match": "true", "app_update_capable": "true",
+                "app_backend_version": "1.1.0~rc1+g1a2b3c4d", "app_dial_version": "1.0.0", "app_watcher_version": "1.0.0",
+                "app_web_ui_version": "1.0.0", "app_plotter_ui_version": "1.0.0", "app_crash_reporter_version": "1.0.0",
+                "app_firmware_version": "0.2.21", "app_update_state": "applied", "app_update_target": "R1",
+                "app_update_from": PLATFORM, "app_update_trigger": "timer", "app_update_origin": "hawkbit",
+                "app_update_firmware": "applied", "app_update_error": "none", "app_smoke_status": "pass",
+                "app_smoke_failed_checks": "none",
+            },
+        )
+        self.assertGreater(applied["app_update_at"], staged["app_update_at"])
+        for value in applied.values():
+            self.assertRegex(value, r"^[A-Za-z0-9_.,:@+~-]{1,128}$")
+
+    def test_attributes_of_packages_dpkg_does_not_hold_whole(self):
+        machine = self.machine
+        machine.dpkg[WATCHER] = ("iF ", "1.0.0")
+        machine.dpkg[WEB_UI] = ("rc ", "1.0.0")
+        del machine.dpkg[PLOTTER_UI]
+        machine.paths.committed_lock.unlink()
+        attributes = self.ask("attributes")
+        self.assertEqual(
+            (attributes["app_watcher_version"], attributes["app_web_ui_version"], attributes["app_plotter_ui_version"]),
+            ("broken", "missing", "missing"),
+        )
+        # Without a lockfile of what runs, the image is its own release, and nobody can say that it runs it.
+        self.assertEqual((attributes["release_version"], attributes["release_match"], attributes["app_update_capable"]),
+                         (PLATFORM, "false", "true"))
+        machine.paths.image_version.unlink()
+        self.assertEqual(self.ask("attributes")["release_version"], "unknown")
+
+    def test_a_system_that_was_not_started_from_a_slot(self):
+        machine = self.machine
+        (machine.root / "proc/cmdline").write_text("console=ttymxc0,115200 root=/dev/mmcblk2p3 rootwait rw\n")
+        status = self.ask("status", "--json")
+        self.assertEqual((status["slot"], status["capable"], status["state"], status["release"], status["release_match"]),
+                         (None, False, "none", PLATFORM, True))
+        attributes = self.ask("attributes")
+        self.assertEqual(set(attributes), self.ATTRIBUTES)
+        self.assertEqual((attributes["app_update_capable"], attributes["release_version"], attributes["app_dial_version"]),
+                         ("false", PLATFORM, "1.0.0"))
+        self.assertEqual(self.ask("api")["journal_schema"], 1)
+        self.assertEqual(machine.main("status"), 0)
+        self.assertIn("cannot take app updates", machine.last_output())
+        # Nothing to install on, and nothing to break either.
+        machine.mono = 5000.0
+        self.assertEqual(machine.main("boot"), 0)
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertEqual(machine.commands("systemctl", "start", RESTART_UNIT), [["systemctl", "start", RESTART_UNIT]])
+        self.assertEqual(machine.main("restore", "--base"), 20)
+        self.assertFalse(machine.paths.tree.exists())
+        self.assertEqual(machine.status()["slot"], None)
+
+    def test_a_journal_nobody_can_read_does_not_stop_them(self):
+        machine = self.machine
+        self.stage()
+        (machine.tree / "journal.json").write_bytes(b"\xff\xfe{")
+        (machine.tree / "journal.json.prev").write_bytes(b"")
+        before = self.snapshot()
+        self.assertEqual(self.ask("status", "--json")["state"], "none")
+        self.assertEqual(self.ask("attributes")["app_update_state"], "none")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_folder_on_the_data_partition_survives_a_factory_reset(self):
+        # A factory reset removes every entry of /meticulous-user whose name does not start with a dot.
+        paths = tool.Paths("/")
+        self.assertEqual(str(paths.tree), "/meticulous-user/.app-update")
+        self.assertTrue(paths.tree.name.startswith("."))
+        self.assertEqual(paths.tree.parent, paths.user)
+        self.stage()
+        tree = self.machine.paths.tree
+        self.assertEqual(stat.S_IMODE(tree.stat().st_mode), 0o700)
+        self.assertEqual(sorted(entry.name for entry in tree.iterdir()), ["A", "booted.json"])
+
+
+class RestoreTests(RecoveryTest):
+    """restore --base: back to the image's own release, without a bundle."""
+
+    def test_the_images_release_is_staged_and_a_trigger_installs_it(self):
+        machine = self.machine
+        self.install("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.main("restore", "--base"), 0, machine.last_output())
+        tx = machine.journal()["staged"]
+        self.assertEqual((tx["origin"], tx["to"]["release"], tx["state"]), ("manual", PLATFORM, "staged"))
+        folder = machine.tree / "tx" / tx["id"]
+        # Its installer is the installed copy, and it needs no package the image does not keep.
+        self.assertEqual((folder / "installer").read_bytes(), machine.paths.tool.read_bytes())
+        self.assertEqual(tx["installer"]["sha256"], sha256(machine.paths.tool.read_bytes()))
+        self.assertEqual((folder / "app-lock.json").read_bytes(), machine.paths.base_lock.read_bytes())
+        self.assertEqual(list((folder / "debs").glob("*")), [])
+        self.assertEqual(machine.versions()[BACKEND], "1.1.0", "nothing is installed yet")
+        self.assertEqual(machine.events, ["staged"])
+        self.assertEqual(machine.status()["transaction"]["to_release"], PLATFORM)
+        self.assertEqual(machine.run("manual"), 0, machine.last_output())
+        self.assertSettled("applied", PLATFORM)
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+        self.assertEqual(machine.paths.committed_lock.read_bytes(), machine.paths.base_lock.read_bytes())
+        self.assertEqual(machine.last()["firmware"]["result"], "applied")
+        self.assertEqual(list((machine.tree / "cache").glob("*")), [])
+
+    def test_on_the_images_release_there_is_nothing_to_restore(self):
+        machine = self.machine
+        self.assertEqual(machine.main("restore", "--base"), 0, machine.last_output())
+        self.assertIsNone(machine.journal()["staged"])
+        self.assertFalse(machine.paths.last_stage.exists(), "that file is the handler's")
+
+    def test_packages_installed_by_hand_are_put_back_too(self):
+        machine = self.machine
+        machine.dpkg[WATCHER] = ("ii ", "9.9.9")
+        self.assertEqual(machine.main("restore", "--base"), 0, machine.last_output())
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", PLATFORM)
+        self.assertEqual(machine.versions(), BASE_VERSIONS)
+
+    def test_it_takes_the_place_of_a_release_that_waits(self):
+        machine = self.machine
+        self.install("R1", {DIAL: "1.1.0"})
+        waiting = self.stage("R2", {DIAL: "1.2.0"})
+        self.assertEqual(machine.main("restore", "--base"), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "newer_bundle"))
+        self.assertEqual(journal["staged"]["to"]["release"], PLATFORM)
+
+    def test_its_refusals(self):
+        machine = self.machine
+        self.assertEqual(machine.main("restore"), 2)
+        self.install("R1", {DIAL: "1.1.0"})
+        (machine.paths.base_dir / deb_name(DIAL, "1.0.0")).unlink()
+        self.assertEqual(machine.main("restore", "--base"), 20)
+        self.assertIn("REFUSED not_capable", machine.last_output())
+
+        machine = self.new_machine()
+        self.install("R1", {DIAL: "1.1.0"})
+        machine.free_user = 1 << 20
+        self.assertEqual(machine.main("restore", "--base"), 24)
+
+        # A database the image's backend cannot use, and no other backend to go back to.
+        machine = self.new_machine()
+        self.install("R1", {BACKEND: "1.1.0"}, revision="0123456789ab")
+        machine.history_db("0123456789ab")
+        self.assertEqual(machine.main("restore", "--base"), 26)
+        self.assertIsNone(machine.journal()["staged"])
+
+
+class FaultTests(RecoveryTest):
+    """The bench's way of stopping the installer at a chosen step."""
+
+    def test_exit_at_a_step(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.paths.run_fault.write_text("exit@applying:install\n")
+        result = machine.run(env=DIRECT)
+        self.assertIsInstance(result, Died)
+        self.assertEqual(result.code, 70)
+        self.assertFalse(machine.paths.run_fault.exists(), "used up before it acts, or it would act for ever")
+        self.assertEqual(machine.place(), "applying:install")
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [], "right after the step was written")
+        self.assertIn("bench fault exit@applying:install", machine.last_output())
+        self.assertEqual(self.restart(env=DIRECT), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual((machine.last()["id"], self.counters(machine.last())), (tx_id, {"install": 1}))
+
+    def test_hang_at_a_step_in_the_folder_that_survives_a_reboot(self):
+        machine = self.machine
+        self.stage()
+        fault = machine.tree / "fault"
+        fault.write_text("hang@verifying:smoke")
+        self.assertIsInstance(machine.run(env=DIRECT), Hung)
+        self.assertFalse(fault.exists())
+        self.assertEqual(machine.place(), "verifying:smoke")
+        # reboot -ff
+        self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(self.counters(machine.last()), {"verify": 1})
+
+    def test_every_step_can_be_named(self):
+        for place in ("applying:prepare", "applying:migrate", "applying:install", "applying:start",
+                      "verifying:firmware", "verifying:smoke"):
+            with self.subTest(place):
+                machine = self.new_machine()
+                self.stage()
+                machine.paths.run_fault.write_text(f"exit@{place}\n")
+                self.assertIsInstance(machine.run(env=DIRECT), Died)
+                self.assertEqual(machine.place(), place)
+        for place in ROLLBACK_STEPS:
+            with self.subTest(place):
+                machine = self.new_machine()
+                self.failing_release()
+                machine.paths.run_fault.write_text(f"hang@{place}\n")
+                self.assertIsInstance(machine.run(env=DIRECT), Hung)
+                self.assertEqual(machine.place(), place)
+
+    def test_a_file_that_asks_for_nothing_known_is_left_alone(self):
+        for text in ("exit@applying:install\nhang@verifying:smoke\n", "explode@applying:install\n", "exit@applying\n",
+                     "", "exit@rolling_back:install\n"):
+            with self.subTest(text):
+                machine = self.new_machine()
+                self.stage()
+                machine.paths.run_fault.write_text(text)
+                self.assertEqual(machine.run(), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+                self.assertEqual(machine.paths.run_fault.read_text(), text)
+
+    def test_a_link_is_not_a_fault_file(self):
+        machine = self.machine
+        self.stage()
+        (machine.root / "elsewhere").write_text("exit@applying:install\n")
+        machine.paths.run_fault.symlink_to(machine.root / "elsewhere")
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+
+
+class PowerCutTests(RecoveryTest):
+    """The power goes at every single change the installer makes, one run
+    after another, and each time the next boot must end with the machine on
+    one whole release, its apps running, and nothing left over."""
+
+    def sweep(self, prepare, expected, die=False, minimum=60):
+        point, ends = 0, set()
+        while True:
+            point += 1
+            machine = self.new_machine()
+            prepare()
+            machine.effects = 0
+            if die:
+                machine.die_at = point
+            else:
+                machine.cut_at = point
+            result = machine.run("dial")
+            if not isinstance(result, (PowerCut, Killed)):
+                self.assertEqual(result, 0, machine.last_output())
+                break
+            with self.subTest(point=point, at=str(result), place=machine.place()):
+                if die:
+                    codes = [self.restart("dial")]
+                else:
+                    codes = machine.boot()
+                self.assertEqual(set(codes), {0}, machine.last_output())
+                self.assertSettled()
+                tx = machine.last()
+                ends.add(tx["state"])
+                self.assertIn(tx["state"], expected, tx.get("error"))
+                self.assertLessEqual(sum(self.counters(tx).values()), 1)
+        self.assertGreater(point, minimum)
+        return ends
+
+    def test_a_power_cut_at_any_point_of_an_install(self):
+        ends = self.sweep(lambda: self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"}), {"applied"})
+        self.assertEqual(ends, {"applied"})
+
+    def test_a_power_cut_at_any_point_of_an_install_over_another_release(self):
+        def prepare():
+            self.install("R1", {BACKEND: "1.1.0", WEB_UI: "1.1.0"})
+            self.stage("R2", {BACKEND: "1.2.0", WATCHER: "1.2.0"})
+
+        self.assertEqual(self.sweep(prepare, {"applied"}), {"applied"})
+        self.assertEqual(self.machine.committed()["release"]["version"], "R2")
+
+    def test_a_power_cut_at_any_point_of_a_rollback(self):
+        self.assertEqual(self.sweep(self.failing_release, {"rolled_back"}), {"rolled_back"})
+
+    def test_a_power_cut_at_any_point_of_a_rollback_to_the_images_release(self):
+        def prepare():
+            self.install("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+            self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0", WATCHER: "1.2.0"})
+            # Neither R2 installs nor does R1's Dial any more.
+            self.machine.dpkg_fails = lambda fields: (fields["Package"], fields["Version"]) in ((WATCHER, "1.2.0"), (DIAL, "1.1.0"))
+
+        self.assertEqual(self.sweep(prepare, {"rolled_back"}), {"rolled_back"})
+        self.assertEqual(self.machine.versions(), BASE_VERSIONS)
+
+    def test_a_power_cut_at_any_point_of_a_release_that_fails_its_checks(self):
+        def prepare():
+            self.stage("R1", {DIAL: "1.1.0"})
+            self.machine.broken.add((DIAL, "1.1.0"))
+
+        self.assertEqual(self.sweep(prepare, {"rolled_back"}), {"rolled_back"})
+
+    def test_a_run_killed_at_any_point_of_an_install(self):
+        ends = self.sweep(lambda: self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"}), {"applied"}, die=True)
+        self.assertEqual(ends, {"applied"})
+
+    def test_a_run_killed_at_any_point_of_a_rollback(self):
+        self.assertEqual(self.sweep(self.failing_release, {"rolled_back"}, die=True), {"rolled_back"})
+
+    def test_a_second_power_cut_during_the_recovery(self):
+        for first in ("applying:install", "verifying:smoke", "rolling_back:install"):
+            point = 0
+            while True:
+                point += 1
+                machine = self.new_machine()
+                if first.startswith("rolling_back"):
+                    self.failing_release()
+                else:
+                    self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+                machine.cut_step = first
+                self.assertIsInstance(machine.run("dial"), PowerCut)
+                machine.reboot()
+                machine.effects, machine.cut_at = 0, point
+                codes = [machine.main("boot")]
+                if not isinstance(codes[0], PowerCut):
+                    machine.finish_boot()
+                    codes.append(machine.main("run", "--trigger=boot"))
+                    if not isinstance(codes[1], PowerCut):
+                        self.assertEqual(codes, [0, 0], machine.last_output())
+                        break
+                with self.subTest(first=first, point=point, at=str(codes[-1])):
+                    self.assertEqual(set(machine.boot()), {0}, machine.last_output())
+                    self.assertSettled()
+                    self.assertIn(machine.last()["state"], ("applied", "rolled_back"))
+            self.assertGreater(point, 20)
+
+
+class ProcessTests(InstallerTest):
+    """What only real processes show: the file as python3 -I runs it, and the
+    copy of a release started, watched and stopped for real."""
+
+    REPORTING = '''#!/usr/bin/python3 -I
+import fcntl, json, os, sys
+root = os.environ["METICULOUS_APP_UPDATE_ROOT"]
+lock = os.path.join(root, "run/meticulous-app-update/apply.lock")
+fd = int([part for part in sys.argv if part.startswith("--lock-fd=")][0].split("=")[1])
+other = os.open(lock, os.O_RDWR)
+try:
+    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    held = False
+except OSError:
+    held = True
+report = {
+    "argv": sys.argv[1:], "isolated": sys.flags.isolated, "pid": os.getpid(), "sid": os.getsid(0),
+    "same_lock": os.fstat(fd).st_ino == os.stat(lock).st_ino, "held": held, "stdin": os.fstat(0).st_rdev == os.stat(os.devnull).st_rdev,
+}
+with open(os.path.join(root, "report.json"), "w") as file:
+    json.dump(report, file)
+sys.exit(%d)
+'''
+    SLEEPING = '''#!/usr/bin/python3 -I
+import os, signal, subprocess, sys, time
+if %r:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+root = os.environ["METICULOUS_APP_UPDATE_ROOT"]
+with open(os.path.join(root, "ready.tmp"), "w") as file:
+    file.write(str(child.pid))
+os.replace(os.path.join(root, "ready.tmp"), os.path.join(root, "ready"))
+time.sleep(600)
+'''
+
+    def script(self, *argv):
+        return subprocess.run(
+            [sys.executable, "-I", str(TOOL), *argv], capture_output=True, text=True, timeout=120,
+            env=dict(os.environ, PATH=str(self.no_commands())),
+        )
+
+    def no_commands(self):
+        """A PATH without a single command: nothing of the host is run."""
+        folder = self.machine.root / "no-commands"
+        folder.mkdir(exist_ok=True)
+        return folder
+
+    def plant(self, tx_id, source):
+        """Put another program in the place of the release's installer, as the
+        one that was staged."""
+        machine = self.machine
+        installer = machine.tree / "tx" / tx_id / "installer"
+        installer.write_text(source)
+        journal = machine.journal()
+        journal["staged"]["installer"]["sha256"] = sha256(source.encode())
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+
+    @contextlib.contextmanager
+    def real_processes(self, stale=600, wait_for=None):
+        """The launcher starts and stops real processes, and watches them by a
+        clock that really passes, a hundred times as fast."""
+        machine = self.machine
+        started = []
+        log = machine.root / "processes.log"
+
+        def nap(seconds):
+            time.sleep(min(seconds, 0.05))
+            machine.tick(seconds)
+
+        def spawn(argv, pass_fds=()):
+            process = REAL_SPAWN(argv, pass_fds)
+            started.append(process)
+            deadline = time.monotonic() + 20
+            while wait_for is not None and not wait_for.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            return process
+
+        def reap():
+            for process in started:
+                if process.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=10)
+
+        self.addCleanup(reap)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved = os.dup(1), os.dup(2)
+        with open(log, "ab") as file:  # what the processes print goes here, not into the test's output
+            os.dup2(file.fileno(), 1)
+            os.dup2(file.fileno(), 2)
+        try:
+            with mock.patch.object(tool, "spawn", spawn), mock.patch.object(tool, "kill_group", REAL_KILL_GROUP), \
+                    mock.patch.object(tool, "PYTHON", sys.executable), mock.patch.object(tool, "sleep", nap), \
+                    mock.patch.object(tool, "DELEGATE_STALE", {"run": stale, "boot": stale}), \
+                    mock.patch.dict(os.environ, {"PATH": str(self.no_commands())}):
+                yield started
+        finally:
+            for index, fd in enumerate(saved):
+                os.dup2(fd, index + 1)
+                os.close(fd)
+
+    def gone(self, pid):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            time.sleep(0.05)
+        return False
+
+    def test_the_file_is_a_script_for_the_isolated_interpreter(self):
+        self.assertEqual(TOOL.read_text().splitlines()[0], "#!/usr/bin/python3 -I")
+        self.assertEqual(stat.S_IMODE(TOOL.stat().st_mode) & 0o111, 0o111)
+        done = self.script("api")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(json.loads(done.stdout), {"installer_api": [1], "journal_schema": 1})
+        done = self.script("fly")
+        self.assertEqual(done.returncode, 2)
+        self.assertTrue(done.stdout.startswith("app-update: usage: "))
+        self.assertEqual(self.script("--help").returncode, 0)
+
+    def test_it_imports_nothing_but_the_standard_library(self):
+        names = set()
+        for node in ast.walk(ast.parse(TOOL.read_text())):
+            if isinstance(node, ast.Import):
+                names.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                names.add(node.module.split(".")[0])
+        self.assertIn("json", names)
+        self.assertEqual(names - set(sys.stdlib_module_names), set())
+
+    def test_status_and_attributes_as_real_processes(self):
+        machine = self.machine
+        tx_id = self.stage()
+        done = self.script("status", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        status = json.loads(done.stdout)
+        self.assertEqual(len(done.stdout.splitlines()), 1)
+        self.assertEqual((status["slot"], status["state"], status["transaction"]["id"], status["capable"]),
+                         ("A", "staged", tx_id, True))
+        # No dpkg to ask on this PATH: then nobody can say that the release is installed.
+        self.assertFalse(status["release_match"])
+        done = self.script("attributes")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        attributes = json.loads(done.stdout)
+        self.assertEqual((attributes["app_update_state"], attributes["app_dial_version"]), ("staged", "missing"))
+
+    def test_a_real_copy_of_the_tool_defers_as_the_launcher_would(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.paths.usb_updating.write_text("")
+        machine.paths.status.unlink()
+        with self.real_processes() as started:
+            self.assertEqual(machine.run("manual"), 0, machine.last_output())
+        self.assertEqual([process.poll() for process in started], [0])
+        self.assertIn("stays staged: usb_update", (machine.root / "processes.log").read_text())
+        self.assertEqual((machine.journal()["staged"]["id"], machine.journal()["staged"]["attempts"]["delegate"]), (tx_id, 0))
+        self.assertEqual(machine.status()["blocked"]["reason"], "usb_update")
+
+    def test_the_copy_is_started_in_a_session_of_its_own_under_the_launchers_lock(self):
+        machine = self.machine
+        tx_id = self.stage()
+        self.plant(tx_id, self.REPORTING % 0)
+        with self.real_processes() as started:
+            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        report = json.loads((machine.root / "report.json").read_text())
+        self.assertEqual(report["argv"][:3], ["run", "--delegated", "--trigger=dial"])
+        self.assertRegex(report["argv"][3], r"^--lock-fd=\d+$")
+        self.assertEqual(report["argv"][4], "--budget=4500")
+        self.assertEqual(report["isolated"], 1)
+        self.assertEqual((report["sid"], report["pid"]), (started[0].pid, started[0].pid))
+        self.assertNotEqual(report["sid"], os.getsid(0))
+        self.assertTrue(report["same_lock"], "the descriptor it was given is the lock")
+        self.assertTrue(report["held"], "and the lock is held while it runs")
+        self.assertTrue(report["stdin"])
+        # It said that it handled what it found: the journal is the truth, and here nothing was done.
+        self.assertEqual((machine.journal()["staged"]["id"], machine.journal()["staged"]["attempts"]["delegate"]), (tx_id, 0))
+
+    def test_a_real_copy_that_fails_has_the_release_refused(self):
+        machine = self.machine
+        tx_id = self.stage()
+        self.plant(tx_id, self.REPORTING % 3)
+        with self.real_processes() as started:
+            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(started[0].poll(), 3)
+        self.assertSettled("refused", PLATFORM)
+        self.assertEqual((machine.last()["error"]["reason"], machine.last()["error"]["detail"]), ("installer_error", "exit"))
+
+    def test_a_copy_that_cannot_be_executed_has_the_release_refused(self):
+        machine = self.machine
+        tx_id = self.stage()
+        with self.real_processes() as started, mock.patch.object(tool, "PYTHON", str(machine.root / "no-python")):
+            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(started, [])
+        self.assertSettled("refused", PLATFORM)
+        self.assertEqual((machine.last()["id"], machine.last()["error"]["detail"]), (tx_id, "damaged"))
+
+    def test_a_real_copy_that_hangs_is_terminated_with_everything_it_started(self):
+        for stubborn, signum in ((False, signal.SIGTERM), (True, signal.SIGKILL)):
+            with self.subTest(stubborn=stubborn):
+                machine = self.new_machine()
+                tx_id = self.stage()
+                self.plant(tx_id, self.SLEEPING % stubborn)
+                ready = machine.root / "ready"
+                with self.real_processes(stale=60, wait_for=ready) as started:
+                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(started[0].poll(), -signum)
+                # The whole group got the signal, not only the process the launcher knows.
+                self.assertTrue(self.gone(int(ready.read_text())))
+                self.assertSettled("refused", PLATFORM)
+                self.assertEqual((machine.last()["id"], machine.last()["error"]["detail"]), (tx_id, "stalled"))
+
+
+if __name__ == "__main__":
+    unittest.main()

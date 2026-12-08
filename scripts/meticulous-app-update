@@ -1358,6 +1358,7 @@ class Journal:
         self.main_good = False  # the file in place is worth keeping as the previous generation
         self.degraded = False   # journal.json cannot be written: records go to the root filesystem
         self.memory = None      # nor can that: the newest record only lives here
+        self.restored = False   # a lost journal was replaced by a transaction that puts a release back
         self.last_errno = None
 
     @contextlib.contextmanager
@@ -1438,6 +1439,7 @@ class Journal:
             # Ids must never come again: the backend remembers the ones it asked about.
             record = empty_record(self.slot, seq=clock())
             restore_after_loss(self.paths, self.slot, record)
+            self.restored = record["active"] is not None
         else:
             record = empty_record(self.slot)
         self.write(record)
@@ -1659,6 +1661,13 @@ class Context:
         """Have the machine's attributes sent to hawkBit now, not at the next hour."""
         self.changed = False
         sh(["systemctl", "start", "--no-block", ATTRIBUTES_UNIT], timeout=30)
+
+
+def announce_restore(ctx):
+    """Tell whoever listens when repairing the journal has made a transaction."""
+    if ctx.journal.restored:
+        ctx.journal.restored = False
+        ctx.event("rolling_back")
 
 
 def differs(first, second):
@@ -2264,6 +2273,7 @@ class Stage:
             journal.read()
             if load_json(paths.booted) is None:
                 note_booted(ctx)
+        announce_restore(ctx)
 
         if self.restore:
             lock_bytes, kinds = paths.base_lock.read_bytes(), ("platform", "app")
@@ -3716,6 +3726,7 @@ def cmd_boot(paths, options):
                     slot_identity(ctx)
                     record = slot_switch(ctx, ctx.journal.read())
                     cleanup(ctx, record)
+                announce_restore(ctx)
                 launch(ctx, "boot")
         except Terminated:
             say("terminated")
@@ -3763,6 +3774,7 @@ def cmd_run(paths, options):
                 with ctx.journal.locked():
                     slot_identity(ctx)
                     cleanup(ctx, ctx.journal.read())
+                announce_restore(ctx)
                 launch(ctx, "run")
         except Terminated:
             say("terminated")
