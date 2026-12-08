@@ -4636,5 +4636,111 @@ time.sleep(600)
                 self.assertEqual((machine.last()["id"], machine.last()["error"]["detail"]), (tx_id, "stalled"))
 
 
+class RunTests(RecoveryTest):
+    """What a run meets besides a release to install."""
+
+    def test_a_run_with_nothing_to_do_changes_nothing(self):
+        machine = self.machine
+        self.install("R1", {WEB_UI: "1.1.0"})
+        before = (machine.tree / "journal.json").read_bytes()
+        spawned = len(machine.spawned)
+        for trigger in ("dial", "boot", "manual"):
+            self.assertEqual(machine.run(trigger), 0, machine.last_output())
+        self.assertEqual(machine.main("boot"), 0)
+        self.assertEqual((machine.tree / "journal.json").read_bytes(), before)
+        self.assertEqual((machine.events, len(machine.spawned)), ([], spawned))
+        self.assertEqual(machine.commands("systemctl", "start", "--no-block", ATTRIBUTES_UNIT), [])
+        self.assertEqual(machine.status()["state"], "applied")
+
+    def test_an_unknown_trigger_counts_as_manual(self):
+        machine = self.machine
+        self.stage()
+        self.assertEqual(machine.run("whatever"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["trigger"], "manual")
+        self.assertIn("--trigger=manual", machine.spawned[-1])
+
+    def test_a_transaction_that_ended_and_was_not_filed_is_filed(self):
+        machine = self.machine
+        tx_id = self.stage()
+        journal = machine.journal()
+        journal["active"], journal["staged"] = journal["staged"], None
+        journal["active"].update(state="refused", step=None)
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertEqual((journal["active"], journal["history"][-1]["id"], journal["history"][-1]["state"]),
+                         (None, tx_id, "refused"))
+        self.assertEqual(machine.spawned, [])
+        self.assertEqual(machine.run(), 0)
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+        self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+
+    def test_a_release_delivered_during_an_install_waits_its_turn(self):
+        machine = self.machine
+        first = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        mount = machine.bundle("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        delivered = []
+
+        def deliver(argv):
+            if argv[:2] == ["dpkg", "--force-confold"] and not delivered:
+                delivered.append(None)
+                delivered[0] = machine.stage(mount, "hawkbit")  # RAUC runs the handler while dpkg is at work
+
+        machine.on_command = deliver
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(delivered, [0])
+        self.assertSettled("applied", "R1")
+        journal = machine.journal()
+        self.assertEqual((journal["history"][-1]["id"], journal["staged"]["to"]["release"]), (first, "R2"))
+        self.assertEqual(machine.status()["state"], "staged")
+        self.assertEqual(machine.events, ["applying", "staged", "verifying", "committing", "applied"])
+        # The commit of the first took nothing the second needs.
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+        self.assertEqual((machine.last()["from"]["release"], machine.last()["rollback"]["release"]), ("R1", "R1"))
+
+    def test_the_release_being_installed_delivered_again_changes_nothing(self):
+        machine = self.machine
+        first = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        mount = machine.root / "bundles" / "1-R1"
+        delivered = []
+
+        def deliver(argv):
+            if argv[:2] == ["dpkg", "--force-confold"] and not delivered:
+                delivered.append(None)
+                delivered[0] = machine.stage(mount, "hawkbit")
+
+        machine.on_command = deliver
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(delivered, [0])
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_staged")
+        self.assertSettled("applied", "R1")
+        self.assertEqual((machine.last()["id"], machine.journal()["staged"]), (first, None))
+
+    def test_two_runs_never_work_at_the_same_time(self):
+        machine = self.machine
+        self.stage()
+        second = []
+
+        def another(argv):
+            if argv[:2] == ["dpkg", "--force-confold"] and not second:
+                second.append(None)
+                started = machine.mono
+                second[0] = (machine.run("dial", "--no-wait"), machine.run("timer"), machine.mono - started)
+
+        machine.on_command = another
+        machine.mono = 5000.0
+        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(second[0][:2], (75, 0))
+        self.assertGreaterEqual(second[0][2], 120)
+        self.assertSettled("applied", "R1")
+        self.assertEqual(len(machine.commands("dpkg", "--force-confold")), 1)
+        self.assertEqual(len(machine.spawned), 1)
+        # The night's run that gave up left its restart to this one; the install had just restarted both.
+        self.assertFalse(machine.paths.nightly_pending.exists())
+        self.assertEqual(machine.commands("systemctl", "start", RESTART_UNIT), [])
+        self.assertIn("no nightly restart", machine.last_output())
+
 if __name__ == "__main__":
     unittest.main()
