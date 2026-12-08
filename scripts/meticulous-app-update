@@ -1623,6 +1623,7 @@ class Context:
         self.apply_fd = None    # the apply lock this invocation runs under
         self.changed = False    # a state changed: hawkBit's copy of it is out of date
         self.bus_down = False
+        self.handoff = False    # True on the @boot run taking over a boot unit's resume="verify"
 
     def tx_dir(self, tx_id):
         return self.folder / "tx" / tx_id
@@ -2563,6 +2564,7 @@ class Engine:
         self.tx_dir = None
         self.masked = False
         self.problem = None
+        self.installed_at = None
 
     def adopt(self, tx):
         self.tx = tx
@@ -2705,6 +2707,7 @@ class Engine:
         tx = self.tx
         state, step = tx.get("state"), tx.get("step")
         if state == "staged":
+            tx["trigger"] = tx.get("trigger") or self.ctx.trigger
             return self.finish("refused", error, holder="staged")
         if state == "applying" and step in ("prepare", "migrate"):
             return self.finish("refused", error)
@@ -2764,6 +2767,12 @@ class Engine:
                 return self.hand_off("verifying", "firmware")
             if step == "start":
                 return self.start_and_verify()
+            if self.ctx.handoff:
+                if self.ctx.trigger == "boot":
+                    wait_for_boot_restart()
+                if tx["firmware"].get("backend_started"):
+                    self.wait_backend()
+                return self.verify()
             self.start(tx["services"], tx, tx["firmware"])
             return self.verify()
         if state == "committing":
@@ -2976,6 +2985,7 @@ class Engine:
         packages = install_names(plan)
         by_package = {entry["package"]: entry for entry in plan}
         self.problem = None
+        self.installed_at = None
         if not packages:
             return True
         if self.boot and self.remaining() < BOOT_PHASE_MIN:
@@ -3023,6 +3033,9 @@ class Engine:
             finally:
                 self.unmask()
                 if self.boot:
+                    # Capture monotonic time before units_up queues the apps so
+                    # any start timestamp comparison sees them as started after.
+                    self.installed_at = monotonic()
                     units_up(paths, boot=True)  # the mask may have dropped the boot's start jobs
         observed, stamped = dpkg_observed(packages), firmware_bin_version(paths.firmware_bin)
         wrong = [
@@ -3052,7 +3065,8 @@ class Engine:
             return LEAVE
         if not outcome:
             return self.rollback(self.problem)
-        tx["installed_mono"], tx["installed_boot"] = monotonic(), boot_id()
+        tx["installed_mono"] = self.installed_at if self.installed_at is not None else monotonic()
+        tx["installed_boot"] = boot_id()
         tx["times"]["installed"] = clock()
         if self.boot:
             return self.hand_off("verifying", "firmware")
@@ -3063,7 +3077,8 @@ class Engine:
         the rest to the run that follows them."""
         tx = self.tx
         marks = tx if state == "verifying" else tx["rollback"]
-        marks["installed_mono"], marks["installed_boot"] = monotonic(), boot_id()
+        marks["installed_mono"] = self.installed_at if self.installed_at is not None else monotonic()
+        marks["installed_boot"] = boot_id()
         (tx["firmware"] if state == "verifying" else tx["rollback"])["backend_started"] = True
         tx["resume"] = "verify"
         self.enter(state, step)
@@ -3397,7 +3412,7 @@ class Engine:
             if set_matches(self.paths, {package: pins[package] for package in install_names(rollback["plan"])}):
                 if self.boot:
                     return self.hand_off("rolling_back", "verify")
-                return self.rollback_finish()
+                return self.rollback_finish(skip_start=self.ctx.handoff and tx.get("step") == "verify")
         return self.rollback_install(recovering=True)
 
     def rollback_install(self, recovering):
@@ -3421,17 +3436,24 @@ class Engine:
             if not self.next_target():
                 return self.finish("failed", self.rollback_failed())
             recovering = False
-        rollback["installed_mono"], rollback["installed_boot"] = monotonic(), boot_id()
+        rollback["installed_mono"] = self.installed_at if self.installed_at is not None else monotonic()
+        rollback["installed_boot"] = boot_id()
         if self.boot:
             return self.hand_off("rolling_back", "verify")
         return self.rollback_finish()
 
-    def rollback_finish(self):
+    def rollback_finish(self, skip_start=False):
         tx, paths = self.tx, self.paths
         rollback = tx["rollback"]
         packages = install_names(rollback["plan"])
-        self.enter("rolling_back", "start")
-        self.start(service_plan(packages), rollback, rollback)
+        if skip_start:
+            if self.ctx.trigger == "boot":
+                wait_for_boot_restart()
+            if rollback.get("backend_started"):
+                self.wait_backend()
+        else:
+            self.enter("rolling_back", "start")
+            self.start(service_plan(packages), rollback, rollback)
         self.enter("rolling_back", "verify")
         # Recorded, and nothing more: there is no further way back from here.
         baseline = tx.get("baseline") or no_baseline()
@@ -3471,7 +3493,7 @@ def count_attempt(ctx):
             tx["resume"] = None
             journal.write(record)
             ctx.write_status(record)
-            return None, False
+            return "resume", False
         state, step = tx.get("state"), tx.get("step")
         if state == "applying" and step == "install":
             counter = "install"
@@ -3576,11 +3598,21 @@ def delegate(ctx, command):
         f"--lock-fd={ctx.apply_fd}", f"--budget={int(cap)}",
     ]
     say(f"{tx_id}: starting the release's own installer")
+    previous = os.environ.get("METICULOUS_APP_UPDATE_HANDOFF")
+    if ctx.handoff:
+        os.environ["METICULOUS_APP_UPDATE_HANDOFF"] = "1"
+    else:
+        os.environ.pop("METICULOUS_APP_UPDATE_HANDOFF", None)
     try:
         process = spawn(argv, pass_fds=[ctx.apply_fd])
     except OSError as error:
         say(f"the release's installer cannot be started: {error}")
         return "damaged", tx_id
+    finally:
+        if previous is None:
+            os.environ.pop("METICULOUS_APP_UPDATE_HANDOFF", None)
+        else:
+            os.environ["METICULOUS_APP_UPDATE_HANDOFF"] = previous
     outcome = watch(ctx, process, cap, DELEGATE_STALE[mode])
     if outcome == "ok":
         with journal.locked():
@@ -3626,6 +3658,7 @@ def launch(ctx, command):
             engine.adopt(record["active"])
             engine.give_up(counter)
             return
+        ctx.handoff = counter == "resume"
     outcome, handed = delegate(ctx, command)
     if outcome == "ok":
         return
@@ -3718,6 +3751,7 @@ def run_delegated(paths, kind, trigger, options):
         raise Usage("--delegated needs a system started from an update slot")
     ctx = Context(paths, slot, kind, trigger, budget=options.budget)
     ctx.apply_fd = options.lock_fd
+    ctx.handoff = os.environ.pop("METICULOUS_APP_UPDATE_HANDOFF", None) == "1"
     with ctx.journal.locked():
         record = ctx.journal.read()
     tx = record["active"] or record["staged"]

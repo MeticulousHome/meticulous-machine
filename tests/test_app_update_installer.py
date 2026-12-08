@@ -2791,6 +2791,38 @@ class RecoveryTableTests(RecoveryTest):
         self.assertEqual(machine.events, ["applying", "verifying", "committing", "applied"])
         self.assertEqual((tx["trigger"], tx["smoke"]["status"], tx["firmware"]["result"]), ("boot", "pass", "unchanged"))
 
+    def test_a_boot_handoff_restarts_nothing_even_if_units_started_early(self):
+        machine = self.machine
+        self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        self.assertEqual(machine.boot(apply=False), [0], machine.last_output())
+        tx = machine.journal()["active"]
+        # Simulate systemd starting units before hand_off completed its timestamp.
+        for unit in APP_UNITS:
+            machine.units[unit].update(active=True, started=tx["installed_mono"] - 1.0)
+        machine.calls.clear()
+        self.assertEqual(machine.run("boot"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.commands("systemctl", "restart"), [["systemctl", "restart", "--no-block", SMOKE_UNIT]])
+        self.assertEqual(machine.commands("systemctl", "start", BACKEND_UNIT), [])
+
+        machine2 = self.new_machine()
+        self.stage("R2", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+        machine2.cut_step = "applying:install"
+        self.assertIsInstance(machine2.run("dial"), PowerCut)
+        machine2.dpkg_fails = lambda fields: fields["Package"] == DIAL and fields["Version"] == "1.1.0"
+        self.assertEqual(machine2.boot(apply=False), [0], machine2.last_output())
+        tx2 = machine2.journal()["active"]
+        self.assertEqual((tx2["state"], tx2["step"], tx2["resume"]), ("rolling_back", "verify", "verify"))
+        for unit in APP_UNITS:
+            machine2.units[unit].update(active=True, started=tx2["rollback"]["installed_mono"] - 1.0)
+        machine2.calls.clear()
+        machine2.seen_steps.clear()
+        self.assertEqual(machine2.run("boot"), 0, machine2.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertEqual(machine2.commands("systemctl", "restart"), [["systemctl", "restart", "--no-block", SMOKE_UNIT]])
+        self.assertEqual(machine2.commands("systemctl", "start", BACKEND_UNIT), [])
+        self.assertNotIn("rolling_back:start", machine2.seen_steps)
+
     def test_what_failed_at_the_last_boot_is_not_held_against_a_release_installed_at_boot(self):
         machine = self.machine
         machine.esp_dead = True
@@ -3050,9 +3082,10 @@ class DelegationTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage()
                 spoil(machine.tree / "tx" / tx_id / "installer")
-                self.assertEqual(machine.run(), 0, machine.last_output())
+                self.assertEqual(machine.run("dial"), 0, machine.last_output())
                 self.assertEqual(machine.spawned, [])
                 self.assertRefusedByTheLauncher(tx_id, "damaged")
+                self.assertEqual(machine.last()["trigger"], "dial")
 
     def test_a_copy_damaged_after_the_packages_changed_has_the_release_taken_back(self):
         machine = self.machine
