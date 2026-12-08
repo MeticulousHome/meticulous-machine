@@ -349,6 +349,15 @@ function skip_prompt() {
     worker acknowledge-all
 }
 
+# pending_notifications: the backend lists at least one notification nobody
+# answered. A backend that does not answer lists none.
+function pending_notifications() {
+    local count
+    count="$(worker pending-count)" || return 1
+    case "$count" in "" | *[!0-9]* | 0) return 1 ;; esac
+    return 0
+}
+
 # to_base: puts the base release back unless the machine is on it with nothing
 # staged.
 function to_base() {
@@ -741,6 +750,10 @@ function scenario_10() {
         return
     fi
     to_base || return
+    # A run that ended on other firmware files left flashing switched off and
+    # a note of what it was. On the image's files it goes back.
+    worker flashing restore ||
+        { verdict FAIL "setup: disallow_firmware_flashing, left switched by an earlier run, was not put back"; return; }
     open_scenario || return
     stage firmware "$delivery" || return
     id="$staged_tx"
@@ -991,11 +1004,11 @@ function scenario_17() {
     # the notifications in memory, keeps running.
     ensure_release r1 || return
     open_scenario keep || return
-    if [ "$(worker pending-count)" = "0" ]; then
+    if ! pending_notifications; then
         echo "    nothing is pending: making the notification of scenario 5"
         deliver platform stick || return
     fi
-    if [ "$(worker pending-count)" = "0" ]; then
+    if ! pending_notifications; then
         verdict NOTRUN "no notification is pending"
         return
     fi
@@ -1005,7 +1018,7 @@ function scenario_17() {
     check expect-tx "$id" state=applied
     check expect-installed
     verdict INFO "checks waived for the pending notification: $(worker tx-field "$id" smoke.waived)"
-    expect "the notification is still pending after the apply" [ "$(worker pending-count)" != "0" ]
+    expect "the notification is still pending after the apply" pending_notifications
     observed "the Dial played its ready animation first and showed the notification after it"
     close_scenario
 }
@@ -1154,7 +1167,13 @@ if [ "$restore" = "restore" ] && [ -z "$keep_state" ] && [ -z "$stopped" ]; then
     echo
     echo "=== Back to the base release ==="
     worker between acknowledge
-    to_base
+    # A scenario that stopped early can have left its apply on the way. Base
+    # staged behind it would stay staged: that run takes one transaction.
+    if worker wait-no-active "$APPLY_WAIT"; then
+        to_base
+    else
+        verdict FAIL "a transaction is still being applied; the machine was not returned to its base release"
+    fi
 fi
 
 echo

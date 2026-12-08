@@ -979,6 +979,28 @@ class AppBundleCheckTests(unittest.TestCase):
         body = shell_function(APP_CHECK, "begin")
         self.assertLess(body.index("worker between keep"), body.index('worker wait-no-active "$APPLY_WAIT"'))
 
+    def test_the_return_to_base_waits_for_an_apply_that_is_still_running(self):
+        # A scenario that stops early can leave its apply on the way. A base
+        # release staged meanwhile would be left staged by that run.
+        end = self.script.split('\nscenario="end"\n')[1]
+        self.assertLess(end.index('worker wait-no-active "$APPLY_WAIT"'), end.index("to_base"))
+
+    def test_the_firmware_scenario_first_puts_back_what_an_earlier_run_left(self):
+        # With flashing still switched off its first half could only fail.
+        body = shell_function(APP_CHECK, "scenario_10")
+        self.assertLess(body.index("to_base || return"), body.index("worker flashing restore"))
+        self.assertLess(body.index("worker flashing restore"), body.index('stage firmware "$delivery"'))
+
+    def test_a_backend_that_does_not_answer_has_no_pending_notification(self):
+        function = shell_function(APP_CHECK, "pending_notifications")
+        for worker, expected in (("echo 2", 0), ("echo 0", 1), ("return 3", 1), ("echo", 1)):
+            with self.subTest(worker=worker):
+                done = run("bash", "-c", f"{function}\nfunction worker() {{ {worker}; }}\npending_notifications")
+                self.assertEqual(done.returncode, expected, done.stderr)
+        body = shell_function(APP_CHECK, "scenario_17")
+        self.assertIn('expect "the notification is still pending after the apply" pending_notifications', body)
+        self.assertNotIn("pending-count", body)
+
     def test_bundles_are_found_by_role_and_nothing_else_is_taken(self):
         done = self.check(self.MACHINE, "5")
         self.assertEqual(done.returncode, 1)
@@ -1989,6 +2011,13 @@ class AppBundleWorkerTests(MachineStandIn):
         self.stage_outcome(exit_code=21, reason="platform_mismatch", message="This update is for another platform.")
         self.assertIn("PASS a notification tells the user why", self.assert_passes("expect-refusal-shown"))
 
+    def test_no_notification_is_only_seen_on_a_backend_that_answers(self):
+        environment = dict(self.environment, BENCH_APP_API=self.backend.url + "/nowhere")
+        done = run("bash", self.work / "worker.sh", "expect-notification", "app-update-prompt-7-3fa9c1d2e4b6", "0", "", "1", env=environment)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("FAIL the backend does not list its notifications (HTTP 404)", done.stdout)
+        self.assertNotIn("PASS ", done.stdout)
+
     def test_every_notification_is_answered_as_a_press_on_the_dial_would(self):
         self.backend.notifications = [self.prompt(), {"id": "plain", "message": "Hello", "responses": []}]
         done = self.worker("acknowledge-all")
@@ -2021,6 +2050,22 @@ class AppBundleWorkerTests(MachineStandIn):
         self.assertIs(self.backend.settings["disallow_firmware_flashing"], False)
         self.assertFalse((self.work / "flashing-was").exists())
         self.assertEqual(self.worker("flashing", "set", "maybe").returncode, 3)
+
+    def test_flashing_is_not_switched_when_what_it_was_cannot_be_noted(self):
+        # Without the note nothing would ever put the setting back.
+        self.backend.settings["disallow_firmware_flashing"] = None
+        done = self.worker("flashing", "set", "true")
+        self.assertEqual(done.returncode, 3, done.stdout)
+        self.assertEqual(self.backend.requests, [])
+        self.assertFalse((self.work / "flashing-was").exists())
+        # A value that is no setting leaves no note either.
+        self.backend.settings["disallow_firmware_flashing"] = False
+        self.assertEqual(self.worker("flashing", "set", "maybe").returncode, 3)
+        self.assertFalse((self.work / "flashing-was").exists())
+        # An empty note of an earlier attempt does not stand for a value.
+        (self.work / "flashing-was").write_text("")
+        self.assertEqual(self.worker("flashing", "set", "true").returncode, 0)
+        self.assertEqual((self.work / "flashing-was").read_text().strip(), "false")
 
     # --- What changes the machine ---
 

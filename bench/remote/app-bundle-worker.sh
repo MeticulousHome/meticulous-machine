@@ -796,16 +796,22 @@ function cmd_expect_usb_waited() {
 # expect-notification <id> <count> [<first response> [<seconds>]]: the backend
 # lists the id <count> times as unacknowledged. It needs a moment to post.
 function cmd_expect_notification() {
-    local id="$1" count="$2" first="${3:-}" deadline found=0 line=""
+    local id="$1" count="$2" first="${3:-}" deadline found=0 line="" listed=""
     deadline=$((SECONDS + ${4:-40}))
     while :; do
         if notifications >"$TMP/notes.txt"; then
+            listed=1
             line="$(grep "^$id"$'\037' "$TMP/notes.txt" | head -n 1)"
             found="$(grep -c "^$id"$'\037' "$TMP/notes.txt")"
         fi
-        [ "$found" != "$count" ] && [ "$SECONDS" -lt "$deadline" ] || break
+        { [ -z "$listed" ] || [ "$found" != "$count" ]; } && [ "$SECONDS" -lt "$deadline" ] || break
         sleep "$POLL"
     done
+    if [ -z "$listed" ]; then
+        # No answer is not "none pending".
+        fail "the backend does not list its notifications (HTTP $api_code)"
+        return 0
+    fi
     if [ "$found" = "$count" ]; then
         pass "the backend lists notification $id $count time(s)"
     else
@@ -1176,16 +1182,13 @@ function flashing_disallowed() {
 # flashing get | set <true|false> | restore: the backend's
 # disallow_firmware_flashing. "restore" puts back what the first "set" found.
 function cmd_flashing() {
-    local wanted
+    local wanted was
     case "$1" in
     get)
         flashing_disallowed
         return
         ;;
-    set)
-        wanted="$2"
-        [ -e "$WORK/flashing-was" ] || flashing_disallowed >"$WORK/flashing-was"
-        ;;
+    set) wanted="$2" ;;
     restore)
         [ -s "$WORK/flashing-was" ] || { rm -f "$WORK/flashing-was"; return 0; }
         wanted="$(cat "$WORK/flashing-was")"
@@ -1196,6 +1199,14 @@ function cmd_flashing() {
     true | false) ;;
     *) echo "disallow_firmware_flashing can be true or false, not '$wanted'"; return 3 ;;
     esac
+    if [ "$1" = "set" ] && [ ! -s "$WORK/flashing-was" ]; then
+        # Without the note of what it was, nothing would ever put it back.
+        was="$(flashing_disallowed)"
+        case "$was" in
+        true | false) echo "$was" >"$WORK/flashing-was" ;;
+        *) echo "the backend does not say what disallow_firmware_flashing is, so it is left alone"; return 3 ;;
+        esac
+    fi
     api POST /api/v1/settings "$(js body "disallow_firmware_flashing:=$wanted")"
     if [ "$(flashing_disallowed)" != "$wanted" ]; then
         echo "the backend did not take disallow_firmware_flashing=$wanted (HTTP $api_code)"
