@@ -3709,6 +3709,27 @@ class JournalTests(RecoveryTest):
         self.assertEqual(stat.S_IMODE(machine.tree.stat().st_mode), 0o700)
         self.assertEqual((main["schema"], main["slot"]), (1, "A"))
 
+    def test_a_write_that_is_made_a_second_time_leaves_no_file_behind(self):
+        machine = self.machine
+        self.stage("R1", {WEB_UI: "1.1.0"})
+        failed = []
+        effect = machine.effect
+
+        def once(what):
+            effect(what)
+            if what == f"replace {machine.tree / 'journal.json'}" and machine.place() == "committing:None" and not failed:
+                # The generation before is in its place already; the new one does not get into its own.
+                failed.append(what)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        with mock.patch.object(tool, "checkpoint", once):
+            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(len(failed), 1)
+        self.assertSettled("applied", "R1")
+        self.assertEqual(sorted(entry.name for entry in machine.tree.glob("journal.json*")),
+                         ["journal.json", "journal.json.prev"])
+        self.assertEqual(json.loads((machine.tree / "journal.json.prev").read_text())["rev"], machine.journal()["rev"] - 1)
+
     def test_a_release_that_waits_survives_the_loss_of_the_last_write(self):
         machine = self.machine
         tx_id = self.stage()
