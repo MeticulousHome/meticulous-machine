@@ -3735,6 +3735,46 @@ class JournalTests(RecoveryTest):
     def kept_aside(self, family="journal.json.corrupt.*"):
         return sorted(entry.name for entry in self.machine.tree.glob(family))
 
+    def lose(self, *names):
+        """What a write that never reached the disk leaves, at whatever moment:
+        a file of its own, so that the other name of the generation before
+        (the two share a file between the two renames of a write) keeps it."""
+        for name in names:
+            path = self.machine.tree / name
+            if path.exists():
+                lost = path.with_name(name + ".lost")
+                lost.write_bytes(b'{"schema": 1, "rev": 12, "act')
+                os.replace(lost, path)
+
+    def cut_anywhere(self, prepare):
+        """A machine whose power went at each change of a run in turn."""
+        point = 0
+        while True:
+            point += 1
+            machine = self.new_machine()
+            prepare()
+            machine.effects, machine.cut_at = 0, point
+            result = machine.run("dial")
+            if not isinstance(result, PowerCut):
+                self.assertEqual(result, 0, machine.last_output())
+                self.assertGreater(point, 40)
+                return
+            yield point, str(result), machine.place()
+
+    def assertOnTheCommittedRelease(self):
+        machine = self.machine
+        journal, committed = machine.journal(), machine.committed()
+        self.assertIsNone(journal["active"], machine.place())
+        for package, entry in committed["apps"].items():
+            self.assertEqual(machine.dpkg[package], ("ii ", entry["version"]), package)
+        self.assertEqual(tool.firmware_bin_version(machine.paths.firmware_bin), committed["apps"][FIRMWARE]["version"])
+        for unit in APP_UNITS:
+            self.assertFalse(machine.masked(unit), f"{unit} is masked")
+            self.assertTrue(machine.units[unit]["active"], f"{unit} does not run")
+        self.assertEqual(list((machine.tree / "tx").glob("*")), [])
+        self.assertTrue(machine.status()["release_match"])
+        return journal
+
     def test_every_write_keeps_the_generation_before_it(self):
         machine = self.machine
         self.stage()
@@ -3857,6 +3897,36 @@ class JournalTests(RecoveryTest):
                 self.assertSettled("rolled_back", PLATFORM)
                 tx = machine.last()
                 self.assertEqual((tx["id"], tx["error"]["reason"], self.counters(tx)), (tx_id, "dpkg", {"rollback": 1}))
+
+    def test_the_last_write_lost_at_any_point_of_an_install_or_a_rollback(self):
+        for name, prepare in (
+            ("install", lambda: self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})), ("rollback", self.failing_release),
+        ):
+            ends = set()
+            for point, at, place in self.cut_anywhere(prepare):
+                self.lose("journal.json")
+                with self.subTest(name, point=point, at=at, place=place):
+                    self.assertEqual(set(self.machine.boot()), {0}, self.machine.last_output())
+                    journal = self.assertOnTheCommittedRelease()
+                    self.assertIsNone(journal["staged"])
+                    # A release only the lost write knew is forgotten; any other one comes to its end.
+                    ends.add(journal["history"][-1]["state"] if journal["history"] else None)
+            self.assertEqual(ends, {None, "applied" if name == "install" else "rolled_back"})
+
+    def test_both_files_lost_at_any_point_of_an_install_over_another_release(self):
+        def prepare():
+            self.install("R1", {BACKEND: "1.1.0", WEB_UI: "1.1.0"})
+            self.stage("R2", {BACKEND: "1.2.0", WATCHER: "1.2.0"})
+
+        releases = set()
+        for point, at, place in self.cut_anywhere(prepare):
+            self.lose("journal.json", "journal.json.prev")
+            with self.subTest(point=point, at=at, place=place):
+                self.assertEqual(set(self.machine.boot()), {0}, self.machine.last_output())
+                self.assertOnTheCommittedRelease()
+                releases.add(self.machine.committed()["release"]["version"])
+        # Whatever was installed is brought to the release that was committed last.
+        self.assertEqual(releases, {"R1", "R2"})
 
     def test_a_lost_journal_over_untouched_packages_starts_empty(self):
         machine = self.machine
@@ -4073,6 +4143,66 @@ class JournalTests(RecoveryTest):
         self.assertEqual(self.restart("dial", env=DIRECT), 0, machine.last_output())
         self.assertIsNone(machine.journal()["active"])
         self.assertSettled()
+
+
+    def test_a_disk_that_takes_no_record_from_any_write_of_a_run_on(self):
+        # (the root filesystem takes it, the run uses its own code, the release fails, what comes next)
+        cases = (
+            (True, False, False, "run"), (True, True, False, "run"), (True, False, True, "run"),
+            (True, False, False, "boot"), (True, False, False, "boot on the full disk"),
+            (False, False, False, "run"), (False, True, False, "boot"), (False, False, True, "boot"),
+        )
+        for fallback, direct, failing, then in cases:
+            env = DIRECT if direct else None
+            first, ends = 0, set()
+            while True:
+                first += 1
+                machine = self.new_machine()
+                if failing:
+                    self.failing_release()
+                else:
+                    self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+                writes, full = [], [True]
+
+                def refuse(path):
+                    if not full[0]:
+                        return None
+                    if path.name == "journal.json.new":
+                        writes.append(path)
+                        if len(writes) >= first:
+                            return errno.ENOSPC
+                    if not fallback and len(writes) >= first and path.name == "journal.fallback.json.tmp":
+                        return errno.EROFS
+                    return None
+
+                machine.write_errors = refuse
+                result = machine.run("dial", env=env)
+                if len(writes) < first:
+                    self.assertEqual(result, 0, machine.last_output())
+                    break
+                with self.subTest(fallback=fallback, direct=direct, failing=failing, then=then, first=first,
+                                  place=machine.place()):
+                    self.assertIn(result, (0, 1), machine.last_output())
+                    for unit in APP_UNITS:
+                        self.assertFalse(machine.masked(unit), f"{unit} is masked")
+                        self.assertTrue(machine.units[unit]["active"], f"{unit} does not run")
+                    if then == "boot on the full disk":
+                        machine.boot()
+                    full[0] = False
+                    if then.startswith("boot"):
+                        self.assertEqual(set(machine.boot()), {0}, machine.last_output())
+                    for _ in range(8):
+                        code = self.restart("dial", env=env)
+                        self.assertIn(code, (0, 1), machine.last_output())
+                        journal = machine.journal()
+                        if code == 0 and journal["active"] is None and journal["staged"] is None:
+                            break
+                    self.assertFalse(machine.paths.journal_fallback.exists())
+                    self.assertIsNone(journal["staged"], machine.last_output())
+                    self.assertSettled()
+                    ends.add(machine.last()["state"])
+            self.assertGreater(first, 5)
+            self.assertLessEqual(ends, {"rolled_back"} if failing else {"applied", "rolled_back"})
 
 
 class NightlyTests(RecoveryTest):
@@ -4598,12 +4728,67 @@ class PowerCutTests(RecoveryTest):
 
         self.assertEqual(self.sweep(prepare, {"rolled_back"}), {"rolled_back"})
 
+    def test_a_power_cut_at_any_point_of_an_install_the_boot_begins(self):
+        # The release waits when the machine is switched on: the boot unit
+        # installs its packages and hands the checks to the apply step.
+        point = 0
+        while True:
+            point += 1
+            machine = self.new_machine()
+            self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"})
+            machine.reboot()
+            machine.effects, machine.cut_at = 0, point
+            codes = [machine.main("boot")]
+            if not isinstance(codes[0], PowerCut):
+                machine.finish_boot()
+                machine.tick(2.0)
+                codes.append(machine.main("run", "--trigger=boot"))
+                if not isinstance(codes[1], PowerCut):
+                    self.assertEqual(codes, [0, 0], machine.last_output())
+                    break
+            with self.subTest(point=point, at=str(codes[-1]), place=machine.place()):
+                self.assertEqual(set(machine.boot()), {0}, machine.last_output())
+                self.assertSettled("applied", "R1")
+                self.assertLessEqual(sum(self.counters(machine.last()).values()), 1)
+        self.assertGreater(point, 60)
+        self.assertSettled("applied", "R1")
+
     def test_a_run_killed_at_any_point_of_an_install(self):
         ends = self.sweep(lambda: self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"}), {"applied"}, die=True)
         self.assertEqual(ends, {"applied"})
 
     def test_a_run_killed_at_any_point_of_a_rollback(self):
         self.assertEqual(self.sweep(self.failing_release, {"rolled_back"}, die=True), {"rolled_back"})
+
+    def test_a_run_killed_at_any_command_of_an_install_or_a_rollback(self):
+        # Between two commands a run leaves the most undone: the backend
+        # stopped and nothing installed yet, the units masked.
+        good = {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"}
+        for prepare, end in ((lambda: self.stage("R1", good), "applied"), (self.failing_release, "rolled_back")):
+            index = 0
+            while True:
+                index += 1
+                machine = self.new_machine()
+                prepare()
+                seen = []
+
+                def kill(argv):
+                    seen.append(" ".join(argv))
+                    if len(seen) == index:
+                        machine.dying = Killed(seen[-1])
+                        raise machine.dying
+
+                machine.on_command = kill
+                result = machine.run("dial")
+                if not isinstance(result, Killed):
+                    self.assertEqual(result, 0, machine.last_output())
+                    break
+                machine.on_command = lambda argv: None
+                with self.subTest(end, index=index, at=seen[-1][:70], place=machine.place()):
+                    self.assertEqual(self.restart("dial"), 0, machine.last_output())
+                    self.assertSettled(end)
+                    self.assertLessEqual(sum(self.counters(machine.last()).values()), 1)
+            self.assertGreater(index, 40)
 
     def test_a_second_power_cut_during_the_recovery(self):
         for first in ("applying:install", "verifying:smoke", "rolling_back:install"):
@@ -4941,6 +5126,43 @@ class RunTests(RecoveryTest):
         self.assertEqual(machine.run("dial"), 0, machine.last_output())
         self.assertSettled("applied", "R2")
         self.assertEqual((machine.last()["from"]["release"], machine.last()["rollback"]["release"]), ("R1", "R1"))
+
+    def test_a_release_delivered_at_any_command_of_an_install_waits_its_turn(self):
+        index, firsts = 0, set()
+        while True:
+            index += 1
+            machine = self.new_machine()
+            first = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+            mount = machine.bundle("R2", {BACKEND: "1.2.0", WATCHER: "1.2.0"})
+            seen, delivered = [], []
+
+            def deliver(argv):
+                if machine.depth != 1:
+                    return  # a command of the handler itself
+                seen.append(" ".join(argv))
+                if len(seen) == index:
+                    delivered.append(machine.stage(mount, "hawkbit"))
+
+            machine.on_command = deliver
+            result = machine.run("dial")
+            if not delivered:
+                break
+            with self.subTest(index=index, at=seen[index - 1][:60]):
+                self.assertEqual(result, 0, machine.last_output())
+                journal = machine.journal()
+                self.assertIsNone(journal["active"], machine.place())
+                ended = {tx["id"]: tx["state"] for tx in journal["history"]}
+                self.assertIn(ended.get(first), ("applied", "superseded"), ended)
+                firsts.add(ended[first])
+                # The handler runs in this very process here: at a command run
+                # with the journal locked it cannot get in, and gives up.
+                self.assertIn(delivered[0], (0, 31))
+                if delivered[0] == 0:
+                    self.assertEqual(journal["staged"]["to"]["release"], "R2")
+                    self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                self.assertSettled("applied", "R2" if delivered[0] == 0 else "R1")
+        self.assertGreater(index, 20)
+        self.assertEqual(firsts, {"applied", "superseded"})
 
     def test_the_release_being_installed_delivered_again_changes_nothing(self):
         machine = self.machine
