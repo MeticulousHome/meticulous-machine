@@ -2424,10 +2424,13 @@ class Stage:
         try:
             fs_mkdir(ctx.folder / "incoming")
             scratch = ctx.folder / "incoming" / secrets.token_hex(8)
-            fs_mkdir(scratch)
-            self.scratch = scratch
-            self.scratch_fd = os.open(scratch / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(self.scratch_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A run clears this folder up with the journal locked, and takes
+            # every entry whose lock is free: so is this one's until it is held.
+            with ctx.journal.locked():
+                fs_mkdir(scratch)
+                self.scratch = scratch
+                self.scratch_fd = os.open(scratch / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(self.scratch_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             write_new(scratch / "app-lock.json", lock_bytes, sync=True)
             fs_copy(source, scratch / "installer", mode=0o755)
             fs_mkdir(scratch / "debs")

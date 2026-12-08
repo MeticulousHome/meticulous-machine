@@ -1630,6 +1630,39 @@ class StageTests(InstallerTest):
         self.assertEqual([entry.name for entry in incoming.glob("*")], ["alive"])
         self.assertEqual(list((machine.tree / "tx").glob("*")), [])
 
+    def test_a_cleanup_never_takes_the_folder_a_handler_has_just_made(self):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"})
+        machine.use_slot()
+        make, came = tool.fs_mkdir, []
+
+        def clear_up():
+            # What a run does as it begins, with the journal locked.
+            other = tool.Context(machine.paths, machine.slot, "run")
+            try:
+                with other.journal.locked(timeout=0):
+                    tool.cleanup(other, other.journal.read())
+                came.append("cleared up")
+            except tool.LockTimeout:
+                came.append("had to wait")
+
+        def fs_mkdir(path, mode=0o700):
+            make(path, mode)
+            if Path(path).parent.name == "incoming":
+                clear_up()  # the folder is there, and nobody holds its lock yet
+
+        def later(path):
+            if path.name == "app-lock.json" and path.parent.parent.name == "incoming":
+                clear_up()  # the first file goes into the folder
+            return None
+
+        machine.write_errors = later
+        with mock.patch.object(tool, "fs_mkdir", fs_mkdir):
+            self.assertEqual(machine.stage(mount, "hawkbit"), 0, machine.last_output())
+        self.assertEqual(came, ["had to wait", "cleared up"])
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+
 
 class ApplyTests(InstallerTest):
     def test_a_staged_release_is_installed_checked_and_committed(self):
