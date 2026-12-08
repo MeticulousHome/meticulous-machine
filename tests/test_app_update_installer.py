@@ -92,6 +92,13 @@ class Killed(BaseException):
     """The whole unit was killed, the launcher and what it started."""
 
 
+class Endless(BaseException):
+    """One call of the installer went on for days: on a machine it would never end."""
+
+
+ENDLESS = 3 * 86400
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -184,6 +191,7 @@ class Machine:
         self.start_fails = lambda unit: False   # the start job of a unit fails
         self.broken = set()                     # (package, version) that starts and never works
         self.rauc_operation = "idle"
+        self.depth, self.entered = 0, 0.0       # calls of the installer under way, and when the first began
         self.backend_log = ""
         self.esp_version, self.esp_dead = BASE_VERSIONS[FIRMWARE], False
         self.flash_seconds, self.flash_until, self.flash_works = 20.0, None, True
@@ -247,6 +255,8 @@ class Machine:
             raise self.dying
         self.mono += seconds
         self.now += seconds
+        if self.depth and self.mono - self.entered > ENDLESS:
+            raise Endless(f"still at work after {int(self.mono - self.entered)} s")
         if self.flash_until is not None and self.mono >= self.flash_until:
             self.flash_until = None
             if self.flash_works:
@@ -607,6 +617,9 @@ class Machine:
     def main(self, *argv, env=None):
         """Run the installer once. The exit code, or what it died of."""
         out = io.StringIO()
+        if not self.depth:
+            self.entered = self.mono
+        self.depth += 1
         try:
             with mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), \
                     contextlib.redirect_stderr(io.StringIO()):
@@ -617,6 +630,7 @@ class Machine:
         except (PowerCut, Hung) as stopped:
             return stopped
         finally:
+            self.depth -= 1
             self.output.append(out.getvalue())
 
     def last_output(self):
@@ -2636,6 +2650,37 @@ class RecoveryTableTests(RecoveryTest):
         self.assertLess(self.position("systemctl", "mask", "--runtime", *APP_UNITS), self.position("dpkg", "--force-confold"))
         self.assertEqual(self.counters(machine.last()), {"install": 1})
 
+    def test_an_install_that_is_continued_waits_for_a_flash_and_then_goes_on(self):
+        # A flash that ends, and one that outlasts the wait: an install that was begun is not put off again.
+        for lasts, earliest, latest in ((100, 99, 130), (650, 600, 640)):
+            with self.subTest(lasts=lasts):
+                machine = self.new_machine()
+                tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+                machine.die_step = "applying:install"
+                self.assertIsInstance(machine.run("dial"), Killed)
+                machine.dying = None
+                machine.failsafe()
+                machine.tick(20)
+                machine.flash_until = machine.mono + lasts
+                machine.backend_log = "Firmware 0.2.19 is outdated, upgrading\n"
+                started = machine.mono
+                stopped = []
+
+                def note(argv):
+                    if argv[:3] == ["systemctl", "stop", BACKEND_UNIT]:
+                        stopped.append(machine.mono - started)
+                    if machine.mono - started > 600:
+                        machine.backend_log = ""  # journalctl --since reaches ten minutes back
+
+                machine.on_command = note
+                machine.calls.clear()
+                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(len(stopped), 1, stopped)
+                self.assertTrue(earliest <= stopped[0] < latest, stopped)
+                self.assertLess(self.position("systemctl", "stop", BACKEND_UNIT), self.position("dpkg", "--force-confold"))
+                self.assertSettled("applied", "R1")
+                self.assertEqual((machine.last()["id"], machine.status()["blocked"]), (tx_id, None))
+
     def test_a_run_that_died_at_any_step_of_a_rollback_is_continued_by_the_next_run(self):
         for place in ROLLBACK_STEPS:
             with self.subTest(place):
@@ -2806,6 +2851,23 @@ class LimitTests(RecoveryTest):
         tx = machine.last()
         self.assertEqual((tx["id"], tx["error"]["reason"], tx["error"]["detail"]), (tx_id, "attempts", "verify"))
         self.assertEqual(self.counters(tx), {"verify": 3})
+
+    def test_the_reason_on_record_is_the_one_a_release_keeps(self):
+        machine = self.machine
+        tx_id = self.stage()
+        machine.die_step = "verifying:smoke"
+        self.assertIsInstance(machine.run(env=DIRECT), Killed)
+        # A copy of this tool from another release may have said why before it stopped.
+        journal = machine.journal()
+        journal["active"]["error"] = dict(tool.make_error("smoke", "The update did not pass its checks."), step="verifying:smoke")
+        journal["active"]["attempts"]["run"] = 3
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+        self.assertEqual(self.restart(env=DIRECT), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        tx = machine.last()
+        self.assertEqual((tx["id"], tx["error"]["reason"], tx["error"]["step"], self.counters(tx)),
+                         (tx_id, "smoke", "verifying:smoke", {"run": 4}))
+        self.assertEqual(machine.status()["transaction"]["error"]["reason"], "smoke")
 
     def test_the_fourth_return_to_a_release_nothing_was_changed_for_refuses_it(self):
         machine = self.machine
