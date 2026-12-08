@@ -3480,8 +3480,9 @@ def count_attempt(ctx):
     """Count this entry against the step the transaction was left at, before
     anything else is done with it. Every way of coming back to a step is
     counted, so no transaction can be retried for ever. Returns (counter,
-    whether that was once too often); the counter is None when the entry was
-    planned and counts as nothing."""
+    whether that was once too often). The counter is None when no transaction
+    is under way, and "resume" when the boot unit left the checks to this run:
+    that entry was planned and counts as nothing."""
     journal = ctx.journal
     with journal.locked():
         record = journal.read()
