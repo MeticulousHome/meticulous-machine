@@ -263,6 +263,12 @@ function b_copy_components() {
         --channel "$(cat ./image-build-channel 2>/dev/null || true)" \
         "${APP_LOCK_ARGS[@]}"
     install -m 0644 app-lock.json "${ROOTFS_DIR}/opt/app-lock.json"
+    # The packages themselves stay in the image, with a copy of the lockfile
+    # that is never rewritten: an app update installs from them the apps it
+    # does not bring, and goes back to them. An image with an app that has no
+    # package keeps only the lockfile, and takes no app update.
+    python3 generate-app-lock.py base-debs --lock app-lock.json \
+        --dest "${ROOTFS_DIR}/opt/meticulous-base-debs" "${APP_LOCK_ARGS[@]}"
     python3 generate-app-lock.py check --lock "${ROOTFS_DIR}/opt/app-lock.json" --rootfs "${ROOTFS_DIR}"
 
     export LATEST_KERNEL=$(ls -Art ${LINUX_BUILD_DIR}/linux-image*.deb | tail -n 1) || true
