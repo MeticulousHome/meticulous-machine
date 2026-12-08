@@ -2999,15 +2999,19 @@ class Engine:
             if self.boot:
                 sh(["psplash-write", "MSG Installing update"], timeout=2)  # nobody may be listening
             try:
+                stop = not self.boot and service_plan(packages)["stop"] and unit_active(BACKEND_UNIT)
+                if stop:
+                    # Never stop a backend that is flashing. A transaction
+                    # that is already under way goes on after the wait. The
+                    # wait comes before the mask, which is only for dpkg: a
+                    # masked unit that fails meanwhile is not started again.
+                    flash_guard()
                 if not self.mask():
                     if self.boot:
                         say("the app units cannot be masked: the apps start first")
                         return LEAVE
                     say("the app units could not be masked: the Dial may restart early")
-                if not self.boot and service_plan(packages)["stop"] and unit_active(BACKEND_UNIT):
-                    # Never stop a backend that is flashing. A transaction
-                    # that is already under way goes on after the wait.
-                    flash_guard()
+                if stop:
                     sh(["systemctl", "stop", BACKEND_UNIT], timeout=120)
                 say("dpkg installs " + ", ".join(f"{package} {pins[package]['version']}" for package in todo))
                 done = self.dpkg(files)

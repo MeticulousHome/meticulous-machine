@@ -2665,11 +2665,13 @@ class RecoveryTableTests(RecoveryTest):
                 machine.flash_until = machine.mono + lasts
                 machine.backend_log = "Firmware 0.2.19 is outdated, upgrading\n"
                 started = machine.mono
-                stopped = []
+                stopped, masked = [], []
 
                 def note(argv):
                     if argv[:3] == ["systemctl", "stop", BACKEND_UNIT]:
                         stopped.append(machine.mono - started)
+                    if argv[:2] == ["systemctl", "mask"]:
+                        masked.append(machine.mono - started)
                     if machine.mono - started > 600:
                         machine.backend_log = ""  # journalctl --since reaches ten minutes back
 
@@ -2678,6 +2680,8 @@ class RecoveryTableTests(RecoveryTest):
                 self.assertEqual(machine.run("dial"), 0, machine.last_output())
                 self.assertEqual(len(stopped), 1, stopped)
                 self.assertTrue(earliest <= stopped[0] < latest, stopped)
+                # The wait comes first: an app that fails during it can still be restarted.
+                self.assertTrue(earliest <= masked[0] <= stopped[0], masked)
                 self.assertLess(self.position("systemctl", "stop", BACKEND_UNIT), self.position("dpkg", "--force-confold"))
                 self.assertSettled("applied", "R1")
                 self.assertEqual((machine.last()["id"], machine.status()["blocked"]), (tx_id, None))
