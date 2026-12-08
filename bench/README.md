@@ -2,20 +2,24 @@
 
 An app bundle is a signed RAUC bundle that carries app packages and installs them
 through a full custom handler instead of writing a rootfs to the other slot. Before
-any machine-side code is written, three assumptions of that design are checked here.
+any machine-side code was written, three assumptions of that design were checked here.
+Check 4 is the bench procedure for the machine-side code itself.
 
 | Check | Assumption | Script |
 |---|---|---|
 | 1 | A handler bundle leaves slot status and the U-Boot boot counters untouched | `check-handler-bundle.sh` |
 | 2 | hawkBit serves full images and app releases from two filters, and a "required migration step" keeps a pending full image (filter auto-assignment only, see "What it does not cover") | `hawkbit-filter-check.py` |
 | 3 | Every app package installs cleanly over a newer version of itself, and its service comes back | `check-deb-downgrade.sh` |
+| 4 | An app bundle delivered by USB is staged, applied, refused or rolled back as designed, through every trigger and through a power loss | `check-app-bundle.sh` |
 
-All scripts run on a developer Mac (bash 3.2, python3, `ssh`, `gh`). Checks 1 and 3
+All scripts run on a developer Mac (bash 3.2, python3, `ssh`, `gh`). Checks 1, 3 and 4
 talk to one bench machine as root over ssh. Check 2 talks to a hawkBit server and
 needs no machine. Results go to `bench-results/`, which git ignores.
 
-None of the scripts reboots a machine or changes a value of the boot environment. What
-they do cause, indirectly:
+None of the scripts changes a value of the boot environment or marks a slot. Checks 1
+to 3 never reboot a machine. Check 4 does, in the four scenarios that are about a
+reboot or a power loss, and only when it is started with `--allow-reboot`. What the
+checks do cause, indirectly:
 
 - Check 3 restarts the backend and the watcher, and every such restart also restarts
   `meticulous-rauc.service`, which runs `rauc status mark-good` for the booted slot: about
@@ -27,6 +31,8 @@ they do cause, indirectly:
   `os-update-status.txt` and `backend-journal.txt` for it. An app bundle will be announced
   the same way, which is an input for the design.
 - Checks 1 and 3 stop `rauc-hawkbit-updater` while they run and start it again at the end.
+- Check 4 installs app releases, restarts backend, Dial and watcher many times, and
+  leaves the machine on its base release when it ran to its end. See its own section.
 
 ## Before you start
 
@@ -34,9 +40,10 @@ they do cause, indirectly:
   backend, the watcher and the Dial several times.
 - ssh must be enabled on the machine (Settings > Advanced on the Dial). The scripts
   open one shared connection, so the root password is asked once at most.
-- Run checks 1 and 3 well away from 03:00 machine time: `meticulous-restart.timer`
-  restarts the backend and the Dial then. Check 3 tests no app between 02:40 and 03:10.
-- No update may be running: both checks stop if `/tmp/updating` exists or RAUC is busy.
+- Run checks 1, 3 and 4 well away from 03:00 machine time: `meticulous-restart.timer`
+  restarts the backend and the Dial then, and on an image with the app update tool it
+  starts the apply step first. Checks 3 and 4 start nothing between 02:40 and 03:10.
+- No update may be running: the checks stop if `/tmp/updating` exists or RAUC is busy.
 - Wait until the machine has finished booting. `meticulous-rauc.service` must have
   run, otherwise the boot counter of the current boot is still one short.
 
@@ -340,13 +347,223 @@ Things to know:
 | "the worker died without a verdict" | The worker was killed (reboot, power loss, full disk). A package may be between two versions; read `worker.log` on the machine. |
 | "THE BACKEND STARTED A FIRMWARE FLASH" | The firmware files on the machine did not match the ESP32 before the check. Let the flash finish and do not power off. |
 
+## Check 4: app bundle by USB
+
+The machine side of app updates is one tool, `meticulous-app-update`. It runs as the
+handler of an app bundle and stages the release; the apply step
+(`meticulous-app-update@<trigger>.service`) installs, verifies and commits it or rolls it
+back, started by the Dial's approval, the 03:00 timer, a boot, or by hand. The check
+plays the 18 scenarios below on a bench machine. The assertions run on the machine, in
+`remote/app-bundle-worker.sh`; `check-app-bundle.sh` on the Mac delivers the bundles,
+pulls the triggers, takes a snapshot before and after every scenario and compares slot
+status and boot environment as check 1 does.
+
+### Before you start
+
+On top of the list at the top of this file:
+
+- The machine runs the bench image (`app-update-bench`), installed as a full image by
+  USB, so that both the image and its base packages are the ones the bundles were built
+  against. `meticulous-app-update status --json` has to say `"capable": true`; the check
+  stops otherwise.
+- The Dial is running, and somebody can see it: three items are things only a person
+  sees. Without a terminal they are reported as not observed.
+- One USB stick. Scenarios 1, 5, 12, 17 and 18 are about the stick; the script says
+  which file has to be on it, as its only `.raucb` file, and when to plug it. The
+  machine installs whatever bundle the stick holds, so keep full image bundles off it.
+- For the scenarios that reboot, log in with an ssh key. The script reconnects after
+  every boot and would ask for the root password each time.
+- Nothing is assigned to the machine in hawkBit. The check leaves
+  `rauc-hawkbit-updater` running, because the USB script has to bring it back by
+  itself; a full image that arrives during a scenario would be installed and would
+  defer every apply until its reboot.
+
+### 1. Build the bundles
+
+The signing key only exists in CI. Every bundle comes from `build-app-bundle.yml`, which
+takes an image build of `app-update-bench` as the platform (`base-lock-run-id`) and
+packages from a run of that branch (`debs-run-id`). The check finds a bundle by the role
+in its release name: `rauc_meticulous_app_bench-<role>[-<anything>].raucb`.
+
+| Role | `release` | `apps` | What else | What it is |
+|---|---|---|---|---|
+| `r1` | `bench-r1` | `backend` | | the image with another backend |
+| `r2` | `bench-r2` | `backend dial` | | `r1` with another Dial; on top of `r1` it changes the Dial only |
+| `r3` | `bench-r3` | `backend dial watcher` | | `r2` with another watcher |
+| `base` | `bench-base` | none | | no payload: pins exactly what the image pins |
+| `platform` | `bench-platform` | `backend` | `base-lock-run-id` of another image build | a release for another platform |
+| `dbgate` | `bench-dbgate` | `backend` | `db-revision` `000000000000` | a backend that claims another database revision |
+| `firmware` | `bench-firmware` | `firmware` | a `debs-run-id` with another firmware | the image with another firmware |
+
+`debs-run-id` is a second build of `app-update-bench`, made after a commit on the
+backend, Dial and watcher branches of its version set, so that these three packages
+differ from the image's. `r1`, `r2` and `r3` take their packages from that one run.
+
+```sh
+gh workflow run build-app-bundle.yml -R MeticulousHome/meticulous-machine \
+  -f release=bench-r1 -f base-lock-run-id=<image run> -f debs-run-id=<second run> -f apps="backend"
+gh run download -R MeticulousHome/meticulous-machine -D bench-results/app-bundles <run id>
+```
+
+Put the seven `.raucb` files into one folder, without subfolders. The workflow uploads
+nothing to hawkBit.
+
+### 2. Run the check
+
+```sh
+bench/check-app-bundle.sh --bundles bench-results/app-bundles <ip> 1,2
+bench/check-app-bundle.sh --bundles bench-results/app-bundles --allow-reboot <ip> all
+```
+
+`all` is 1 to 18 without 13. A scenario can be run on its own; it first brings the
+machine to the release it starts from. Every scenario starts by answering all pending
+notifications through the API (scenarios 2 and 17 keep the ones they are about),
+`systemctl reset-failed 'meticulous-app-update@*.service'` and removing a leftover fault
+file, waits for an apply that an earlier scenario left running, and returns to the base
+release with `meticulous-app-update restore --base` and the manual trigger where it
+needs to.
+
+Before the first scenario the script copies every bundle to
+`/meticulous-user/bench-app-bundle/` and asks the machine's `rauc info` about it: a
+bundle with a slot image or a hook is refused, and the release it names is what the
+assertions compare with. Where a scenario is not about the stick, the bundle is
+installed from there with `rauc install`, which the handler records as origin `manual`;
+`--stick` asks for the stick every time instead.
+
+| # | Scenario | Bundles | Pass when |
+|---|---|---|---|
+| 1 | Stage by USB stick | `r1` on the stick | handler exit 0, origin `usb`; `/tmp/updating` gone and `rauc-hawkbit-updater` running; no restart announced and no "Update Complete"; the prompt is listed with `Skip` first and seen on the Dial; the attributes say `staged` |
+| 2 | Approve as the Dial does (`POST /api/v1/notifications/acknowledge` with `Update`), then a second release through `POST /api/v1/update/app/apply` | `r1`, `r2` | both `applied` with trigger `dial`; dpkg at the pins; `/opt/app-lock.json` is the bundle's lockfile; the cache holds the changed package; one result notification; attributes published; the boot smoke result untouched |
+| 3 | Reboot with a bundle staged | `r1` | the boot unit finished before the backend started; `applied` with trigger `boot`; `meticulous-rauc.service` ran; no notification. Asks whether the splash screen showed "Installing update" |
+| 4 | `systemctl start meticulous-app-update@timer.service`, with a release staged and with nothing staged | `r1` | staged: `applied`, backend and Dial started once; nothing staged: backend and Dial restarted once, as every night; no notification either way |
+| 5 | Wrong platform | `platform` on the stick | handler exit 21; a notification carries the handler's sentence; no "Update Complete"; no transaction; packages, files and lockfile unchanged |
+| 6 | Database gate | `dbgate` | handler exit 26; no transaction; packages, files and lockfile unchanged |
+| 7 | Rollback: the Dial is masked (`systemctl mask`, while it keeps running), then a release that restarts it is applied | `r1`, `r2` | `rolled_back`; dpkg back at the pins of `r1`; `app_update_error=smoke:...`; `app_smoke_*` set; no crash report started |
+| 8 | Back to base: with the `base` bundle, then with `restore --base` | `r1`, `base` | both `applied`; every package the plan installs comes from `base`; the cache is empty |
+| 9 | Skip releases both ways: `r1` to `r3`, then `r3` to `r1` | `r1`, `r3` | both `applied`; on the way down Dial and watcher come from `base` |
+| 10 | Firmware change, then again with `disallow_firmware_flashing` | `firmware` | first `firmware.result=applied`, then `not_applied` without a wait. Reports the pinned and the reported version and the seconds the transaction took after dpkg |
+| 11 | Crash and power loss: the installer is stopped at `applying:install`, `verifying:smoke` and `rolling_back:install` and the power is cut each time; then it is made to exit at `applying:install` | `r1`, `r2` | `applied`, `applied`, `rolled_back`, `rolled_back`; dpkg at the pins of the lockfile and the three apps running after each |
+| 12 | Concurrency: a second bundle during an apply; a stick during an apply; a stick while the handler of a hawkBit delivery runs | `r1`, `r2`; `r2` on the stick | the second release is staged, and applied by the next trigger; dpkg at the pins of one lockfile; origins `manual`, `usb` and `hawkbit` recorded as delivered |
+| 13 | Full image over a slot (by hand, see below) | `r1`, `r2` | the staged transaction is `superseded` (`slot_rewritten`); cache empty; the attributes report this slot's dpkg versions |
+| 14 | Verify limit: the power is cut three times while the state is `verifying` | `r1` | the first two boots verify again (`attempts.verify` 1 and 2); the third ends `rolled_back` |
+| 15 | Stuck installer copy: a fault that survives the reboot holds the bundle's installer at `applying:install` | `r1` | `rolled_back` with trigger `boot` and `error.reason=installer_error`; the apps run |
+| 16 | Recall: `r2` is staged, then the bundle of the installed release arrives | `r1`, `r2` | handler exit 0 `already_installed`; `r2` is `superseded` (`recalled`); the next trigger applies nothing |
+| 17 | A notification is pending while a release that restarts only the Dial is applied | `r1`, `r2`; `platform` on the stick if nothing is pending | `applied`; the notification is still pending, and seen on the Dial after its ready animation |
+| 18 | Known bad: a hawkBit delivery rolls back twice and arrives a third time; then the same release by USB | `r1`, `r2`; `r2` on the stick | third hawkBit delivery: handler exit 30; by USB: staged with origin `usb` |
+
+How the script gets a machine into these situations:
+
+- **Trigger.** Scenario 2 answers the prompt as the Dial does and calls the REST route.
+  Scenarios 3 and 15 reboot. Everything else starts
+  `meticulous-app-update@manual.service`, and scenario 4 the `timer` instance.
+- **Fault.** The installer has a bench hook: a root-owned file with one line,
+  `hang@<state>:<step>` or `exit@<state>:<step>`, makes it sleep or exit at that step.
+  Scenarios 11, 14, 15 and 18 use it. In 14 it holds the installer at `verifying:smoke`
+  so that every power cut lands in the verification.
+- **Power loss** is `reboot -ff`: no unit is stopped and nothing is unmounted. `reboot`
+  still syncs the file systems first, so it is milder than a pulled plug: a write of the
+  last seconds is never lost. Before every restart the script waits until
+  `meticulous-rauc.service` has marked the running boot good, and does not restart the
+  machine if it has not: U-Boot lowers the boot counter on every start, and three
+  starts in a row without that unit boot the other slot. If the
+  machine comes back in its other slot anyway, or not at all, the run stops there:
+  no further scenario, no return to base, no clean-up in a slot that got none of the
+  setup. The last lines say what to run once the machine is back in its slot.
+- **After a boot** the script waits for two units, `meticulous-app-update-boot.service`
+  and `meticulous-app-update@boot.service`, and takes the transaction for deferred only
+  when neither runs any more.
+- **hawkBit delivery** (12, 18) is `rauc install` of a copy at
+  `/meticulous-user/bundleVerify.raucb`, the file the hawkBit client downloads to, with
+  the client stopped meanwhile. No hawkBit server is involved. It is refused while that
+  file exists, which is a real download.
+- **A busy handler** (12, third part): the worker holds the installer's journal lock for
+  25 s, so the handler of the hawkBit delivery waits and RAUC stays busy long enough to
+  plug the stick. The handler gives up on that lock after 30 s.
+- **A failing check** (7, 11): `systemctl mask meticulous-dial.service` while the Dial
+  runs. It keeps running, the restart of the apply fails, the checks fail, the release
+  is rolled back. The script unmasks and restarts the Dial afterwards, also when it is
+  interrupted.
+
+What it changes besides the releases: `rauc-hawkbit-updater` is stopped during a hawkBit
+delivery and started again; `disallow_firmware_flashing` is set in scenario 10 and put
+back once the image's firmware files are installed again; the work folder
+`/meticulous-user/bench-app-bundle` is removed at the end. If a run ends with other
+firmware files installed, the setting stays, the last lines say so, and the work folder
+is kept so that the next run puts it back once the machine is on base. When the run
+reaches its end the machine is returned to its base release (`--no-restore` leaves it).
+When it is interrupted, the last lines say which release is installed and how to go
+back.
+
+The snapshot of every scenario (`<out>/<scenario>/before` and `after`) also holds the
+installer's `journal.json` and `status.json`, the listing of `cache/` and `tx/`, the
+attributes, the notifications and the journal of the app update units.
+
+### Scenario 13, by hand
+
+The script never switches slots and never installs an image. Run `13` once: it installs
+`r1`, so that the cache holds a package, stages `r2` and remembers the slot. Then boot
+the other slot (`rauc status mark-active other` and a reboot), install the same image
+from there by USB, which writes it over the first slot and boots it, and run `13` again.
+It then checks that the rewritten slot dropped the transaction, emptied its cache, is on
+the image's own packages and reports them.
+
+### One real night
+
+`check-app-bundle.sh --bundles <dir> <ip> evening` stages `r1`, answers the prompt with
+`Skip` and stops. Leave the machine switched on. After 03:10 run
+`check-app-bundle.sh <ip> morning`: the last transaction was applied by the timer at
+03:00, backend and Dial were started once since, and no notification is pending.
+
+### What PASS looks like
+
+`CHECK 4: PASS` with every line of the verdict `PASS` or `INFO`, and exit status 0.
+Each scenario ends with the items that have to be the same in both snapshots: `rauc
+status`, `central.raucs`, `BOOT_ORDER`, `BOOT_A_LEFT`, `BOOT_B_LEFT`, the whole
+`fw_printenv` output, the booted slot, and no scheduled shutdown.
+
+- `CHECK 4: INCOMPLETE` (exit 2): nothing failed, but a `NOTRUN` line says what was not
+  shown: a scenario that needs `--allow-reboot`, a stick that was not plugged in time,
+  an item nobody looked at, a machine without history database (6) or without an ESP32
+  that answers (10).
+- `CHECK 4: FAIL` (exit 1): see below. A scenario that fails in its setup stops there;
+  the next one starts from the base release again.
+
+Record with the results: the answer to the splash screen question (3), the two firmware
+version strings and the durations (10), and whether a restarted Dial showed the pending
+notification after its ready animation (17). For the flash, scenario 10 reports when
+the backend logged its start and how long the transaction went on after it; that
+includes the checks after the flash, so it is an upper bound.
+
+### What a failure means
+
+| Failing item | Meaning |
+|---|---|
+| handler exit code or reason differs | The refusal table of the installer and what the handler does on this machine disagree. `app-update-last-stage.json` of the snapshot has the handler's own sentence. |
+| `/tmp/updating` left, or the updater stopped (1, 5) | The USB script treats the app bundle as a full image: the machine gets no update until it reboots. |
+| "Update Complete", or a notification that asks for a reboot | The backend took RAUC's `Completed` for an OS update. |
+| no prompt, or `Skip` is not first (1, 2) | The backend did not see the staged release, or the machine was not idle. With `Update` first a press on the Dial installs without a choice. |
+| transaction did not come to an end; "left the transaction at 'staged' (blocked: ...)" | The run deferred the apply: the reason is the installer's (`rauc_busy`, `usb_update`, `reboot_scheduled`, `db_busy`, `firmware_flash`). |
+| `rolled_back` where `applied` was expected | The transaction's `error` and `smoke` in `app-update-journal.json` name the step and the failed checks. A lone `dial_home_ready` points at a Dial without the ready-before-notifications fix. |
+| dpkg is not at the pins of `/opt/app-lock.json` | A mixed set: the installer ended a transaction without the packages of one lockfile. This is the failure the design exists to prevent. |
+| an app unit is not running or still masked | The exit invariant does not hold on that path; `app-update-units-journal.txt` shows whether the failsafe ran. |
+| the boot unit finished after the backend started (3) | The apps started on packages dpkg was still changing. |
+| scenario 14 never reaches `rolled_back`, or 15 does not within the boot | A power cycle or a stuck installer during an apply does not end by itself. |
+| `BOOT_ORDER`, a `BOOT_x_LEFT` or the booted slot changed | An app update reached the boot environment, or a boot was not marked good. After a scenario with power cuts, check the booted slot before anything else. |
+| the boot smoke result was rewritten (2) | An apply changed `boot_smoke_*`, which rollout gating reads as the result of the boot. |
+
 ## Tests
 
 `python3 -m unittest -v tests/test_bench_checks.py` covers what runs without a machine:
 the manifests, the handler, the snapshot validation, the guards of the hawkBit check and
-a full run of it against a stand-in server.
+a full run of it against a stand-in server; for check 4 the guards of the Mac side (which
+bundles it takes, where and when it may restart a machine), every assertion of the
+worker against a folder, stand-ins for `systemctl`, `journalctl`, `dpkg-query` and `rauc`,
+and a stand-in backend, and scenarios 2, 6, 8, 9, 13 and 16 played from the first ssh to
+the verdict against a stand-in installer that does what the design says.
 
-A green run of these tests is not a validation of the three assumptions. Until the bench
+A green run of these tests is not a validation of the three assumptions, and not a run of
+check 4: no scenario of it has been played on a machine, and its stand-ins answer what
+the design says the installer, the backend and the USB script will answer. Until the bench
 runs are done, nothing below has run against the real thing:
 
 1. `rauc bundle` on the two bundle folders, and both workflows.

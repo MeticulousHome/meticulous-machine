@@ -12,6 +12,10 @@
 # is taken and the script fails if a compared item is missing, empty or an
 # error. "--validate <outdir>" does only that, on a snapshot taken earlier.
 #
+# Besides the items that are compared it records, for reading afterwards, what
+# an app update leaves behind: the installer's journal and status, the listing
+# of its cache and staged releases, and the journal of its units.
+#
 # usage: snapshot-state.sh <ip> <outdir> [<journal since>]
 #        snapshot-state.sh --validate <outdir>
 #   <journal since>  anything journalctl --since takes, e.g. "@1764800000".
@@ -78,12 +82,14 @@ mkdir -p "$out"
 
 # The machine prints every item behind a marker line and awk cuts the stream
 # into files here.
-mssh "bash -s -- '$BENCH_MARKER' '$since' '$BENCH_APPS'" <<'REMOTE' |
+mssh "bash -s -- '$BENCH_MARKER' '$since' '$BENCH_APPS' '$BENCH_APP_TREE' '$BENCH_APP_RUN'" <<'REMOTE' |
 # A failing first command of a pipe must not hide behind the last one.
 set -o pipefail
 marker="$1"
 since="$2"
 apps="$3"
+app_tree="$4"
+app_run="$5"
 
 # item <file> <command>...: one file of the snapshot.
 function item() {
@@ -191,6 +197,66 @@ function journal() {
         -u rauc.service -u rauc-hawkbit-updater.service -u meticulous-rauc.service -u usb-rauc-install.service
 }
 
+# --- App updates. Images from before the installer have none of this, which
+# is recorded as "absent" and not as a failed command.
+
+# The installer's subtree of the booted slot.
+function app_slot_tree() {
+    echo "$app_tree/$(sed -n 's/.*rauc\.slot=\([A-Za-z0-9]*\).*/\1/p' /proc/cmdline)"
+}
+
+function or_absent() {
+    if [ -e "$1" ]; then cat "$1"; else echo "absent  $1"; fi
+}
+
+function app_update_files() {
+    # Staged releases (tx/) and the packages kept for a rollback (cache/) of
+    # the booted slot; then the whole tree, the other slot's part included.
+    local slot_tree
+    slot_tree="$(app_slot_tree)"
+    for folder in "$slot_tree/cache" "$slot_tree/tx"; do
+        echo "[$folder]"
+        if [ -d "$folder" ]; then ls -laR "$folder"; else echo "absent"; fi
+    done
+    echo "[$app_tree]"
+    if [ -d "$app_tree" ]; then
+        find "$app_tree" -printf '%M %s %T@ %p\n' | LC_ALL=C sort -k 4
+    else
+        echo "absent"
+    fi
+    echo "[$app_run]"
+    if [ -d "$app_run" ]; then ls -la "$app_run"; else echo "absent"; fi
+}
+
+function app_update_tool() {
+    # status, attributes and api take no lock and write nothing.
+    if [ -f /usr/local/bin/meticulous-app-update ]; then
+        /usr/bin/python3 -I /usr/local/bin/meticulous-app-update "$@"
+    else
+        echo "absent  /usr/local/bin/meticulous-app-update"
+    fi
+}
+
+function app_locks() {
+    for file in /opt/app-lock.json /opt/meticulous-base-debs/app-lock.json; do
+        if [ -f "$file" ]; then sha256sum "$file"; else echo "absent  $file"; fi
+    done
+    if [ -d /opt/meticulous-base-debs ]; then ls -la /opt/meticulous-base-debs; fi
+}
+
+function app_update_units_journal() {
+    # The boot unit, the apply step of every trigger and the failsafe; then the
+    # units an apply starts or is started by.
+    journalctl -b -o short-iso --no-pager ${since:+--since "$since"} \
+        -u 'meticulous-app-update*' -u usb-rauc-install.service \
+        -u meticulous-restart.service -u meticulous-hawkbit-attributes.service \
+        -u meticulous-smoke-report.service
+}
+
+function notifications() {
+    python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/api/v1/notifications?acknowledged=false", timeout=5).read().decode())'
+}
+
 # Compared by check-handler-bundle.sh.
 item rauc-status.json rauc status --detailed --output-format=json
 item boot-counters.txt boot_counters
@@ -225,6 +291,18 @@ item marker.txt bash -c "cat '$marker' 2>/dev/null || echo 'no marker'"
 item journal.txt journal
 item os-update-status.txt os_update_status
 item backend-journal.txt backend_journal
+
+# What check-app-bundle.sh is about. Also for the record.
+item app-update-journal.json or_absent "$(app_slot_tree)/journal.json"
+item app-update-journal-prev.json or_absent "$(app_slot_tree)/journal.json.prev"
+item app-update-status.json or_absent "$app_run/status.json"
+item app-update-last-stage.json or_absent "$app_run/last-stage.json"
+item app-update-tool-status.json app_update_tool status --json
+item app-update-attributes.json app_update_tool attributes
+item app-update-files.txt app_update_files
+item app-update-units-journal.txt app_update_units_journal
+item app-locks.txt app_locks
+item notifications.json notifications
 REMOTE
     awk -v out="$out" '
         /^@@@BENCH-ITEM / {
