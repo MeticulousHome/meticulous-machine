@@ -346,6 +346,20 @@ function cmd_now() {
     date +%s
 }
 
+# stage-since: the machine's time for a delivery that follows. No handler
+# outcome is as young as it: the installer writes whole seconds, and an outcome
+# left in this very second by the delivery before would be taken for the next
+# one's by wait-stage and expect-stage.
+function cmd_stage_since() {
+    local now
+    now="$(date +%s)"
+    if [ "$(js get "$RUN/last-stage.json" at)" = "$now" ]; then
+        sleep 1
+        now="$(date +%s)"
+    fi
+    echo "$now"
+}
+
 # Prints what stands in the way of a run; nothing when the machine is ready.
 function cmd_preflight() {
     if ! tool api >/dev/null 2>&1; then
@@ -1112,7 +1126,11 @@ function cmd_acknowledge_all() {
     done <"$TMP/notes.txt"
 }
 
-# Stages the return to the base release. A trigger applies it.
+# Stages the return to the base release, in the place of a release that waits.
+# A trigger applies it. On the base release there is nothing to stage: a
+# release that waits is taken back and the exit status is 0 all the same. It
+# is not a handler run, so it leaves no last-stage.json; a refusal is the
+# installer's own exit status and its "REFUSED <reason>" line.
 function cmd_restore_base() {
     local result
     tool restore --base

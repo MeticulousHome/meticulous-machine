@@ -275,7 +275,7 @@ stage_reason=""
 function deliver() {
     local role="$1" how="$2" limit="${3:-$STICK_WAIT}" file release
     file="$(bundle_of "$role")" || return 1
-    stage_since="$(machine_time)" || { verdict FAIL "the machine does not answer"; return 1; }
+    stage_since="$(worker stage-since)" || { verdict FAIL "the machine does not answer"; return 1; }
     case "$how" in
     stick)
         echo
@@ -359,7 +359,10 @@ function pending_notifications() {
 }
 
 # to_base: puts the base release back unless the machine is on it with nothing
-# staged.
+# staged. What "restore --base" leaves staged is the base release or nothing:
+# on another release it stages the base one, in the place of a release that
+# waits there; on the base release it stages nothing and takes back a release
+# that waits (superseded, "recalled"), so there is nothing to trigger.
 function to_base() {
     local id
     [ "$(worker release-state)" != "base" ] || return 0
@@ -367,6 +370,8 @@ function to_base() {
     worker restore-base | sed 's/^/    /' || { verdict FAIL "setup: restore --base refused"; return 1; }
     if id="$(worker tx-id staged)"; then
         run_staged manual "$id" || return 1
+    else
+        echo "    setup: nothing is staged, so the base release was installed already and nothing is triggered"
     fi
     [ "$(worker release-state)" = "base" ] ||
         { verdict FAIL "setup: the machine is not on its base release after restore --base"; return 1; }

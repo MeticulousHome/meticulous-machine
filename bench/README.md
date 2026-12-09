@@ -28,8 +28,9 @@ checks do cause, indirectly:
   after either test bundle the Dial shows "Update Complete" in the quick settings until
   the backend restarts, and the backend runs `umount /mnt/possible_updater; rm -r
   /mnt/possible_updater`. The compared items do not show this; the snapshot records
-  `os-update-status.txt` and `backend-journal.txt` for it. An app bundle will be announced
-  the same way, which is an input for the design.
+  `os-update-status.txt` and `backend-journal.txt` for it. An app bundle would be announced
+  the same way, which was an input for the design: check 4 expects no "Update Complete"
+  after one (scenarios 1 and 5).
 - Checks 1 and 3 stop `rauc-hawkbit-updater` while they run and start it again at the end.
 - Check 4 installs app releases, restarts backend, Dial and watcher many times, and
   leaves the machine on its base release when it ran to its end. See its own section.
@@ -102,10 +103,19 @@ stops on such a snapshot before it installs anything, because two probes that fa
 same way would otherwise compare as "unchanged". `snapshot-state.sh --validate <outdir>`
 runs that test on a snapshot taken earlier.
 
-The check installs with `rauc install` over ssh. A USB stick is not the same path:
-`media_rauc_install.sh` stops `rauc-hawkbit-updater` and creates `/tmp/updating`, and on
-success leaves both that way until a reboot. After a handler bundle installed by USB,
-reboot or run `systemctl start rauc-hawkbit-updater; rm /tmp/updating`.
+The check installs with `rauc install` over ssh. A USB stick is not the same path, and
+what it leaves depends on the image. On an image whose USB script knows app bundles
+(`app_bundle.sh` is installed beside it), `media_rauc_install.sh` takes every signed
+bundle without an image for an app bundle, and a handler test bundle is one. It stops
+`rauc-hawkbit-updater` and creates `/tmp/updating` for the install and sends no
+`RecoveryUpdate`. After the `ok` bundle it removes the flag and restarts the updater, and
+its log says "app bundle staged, no reboot needed", although nothing is staged: the test
+handler is not the app update tool. After the `fail` bundle it reports the failure
+(`UpdateFailed`, with RAUC's `LastError` line), removes the flag and restarts the
+updater. Nothing is left to undo either way. On an older image the script takes the
+bundle for a full image: it announces a recovery update, and after the `ok` bundle it
+leaves the flag and the stopped updater until a reboot, so reboot there or run
+`systemctl start rauc-hawkbit-updater; rm /tmp/updating`.
 
 ### What PASS looks like
 
@@ -421,7 +431,10 @@ notifications through the API (scenarios 2 and 17 keep the ones they are about),
 `systemctl reset-failed 'meticulous-app-update@*.service'` and removing a leftover fault
 file, waits for an apply that an earlier scenario left running, and returns to the base
 release with `meticulous-app-update restore --base` and the manual trigger where it
-needs to.
+needs to. On another release `restore --base` stages the base release, in the place of a
+release that waits. On the base release it stages nothing: a release that waits there
+(scenario 1 and `evening` leave one) is taken back, `superseded` with `recalled`, and
+there is nothing to trigger. It is not a handler run and writes no `last-stage.json`.
 
 Before the first scenario the script copies every bundle to
 `/meticulous-user/bench-app-bundle/` and asks the machine's `rauc info` about it: a
@@ -559,12 +572,16 @@ a full run of it against a stand-in server; for check 4 the guards of the Mac si
 bundles it takes, where and when it may restart a machine), every assertion of the
 worker against a folder, stand-ins for `systemctl`, `journalctl`, `dpkg-query` and `rauc`,
 and a stand-in backend, and scenarios 2, 6, 8, 9, 13 and 16 played from the first ssh to
-the verdict against a stand-in installer that does what the design says.
+the verdict against a stand-in installer. The stand-in follows
+`scripts/meticulous-app-update` in what the two scripts read from it: the handler's
+outcome and exit status, the journal's fields, the reasons a staged release is taken back
+for, and what `restore --base` does. It installs nothing.
 
 A green run of these tests is not a validation of the three assumptions, and not a run of
 check 4: no scenario of it has been played on a machine, and its stand-ins answer what
-the design says the installer, the backend and the USB script will answer. Until the bench
-runs are done, nothing below has run against the real thing:
+the installer and the USB script are written to answer and what the design says the
+backend answers. Until the bench runs are done, nothing below has run against the real
+thing:
 
 1. `rauc bundle` on the two bundle folders, and both workflows.
 2. The handler on a machine: whether it executes from the verity mount, and whether the

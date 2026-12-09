@@ -28,6 +28,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -1319,9 +1320,11 @@ echo "$2 ${3:-}" >>"$STUB/snapshots"
 """,
 }
 
-# The installer as the design describes it, as far as the Mac side can tell the
+# What scripts/meticulous-app-update does, as far as the Mac side can tell the
 # difference: it stages what "rauc install" hands it, applies what is staged
-# when the apply step is started, and keeps the journal. Not the installer.
+# when the apply step is started, and keeps the journal. Not the installer: it
+# installs nothing. Where the installer changes what the bench reads (the
+# handler's outcome, a reason, what "restore --base" does), this has to follow.
 FAKE_MACHINE = r'''#!/usr/bin/env python3
 import hashlib, json, os, shutil, sys, time
 from pathlib import Path
@@ -1354,10 +1357,18 @@ def outcome(code, reason, release, origin):
     return 0 if code == 0 else 1
 
 
-def stage(lock, origin, refuse=None, fails=False):
+def stage(lock, origin, refuse=None, fails=False, handler=True):
     journal, release, identifier = read(SLOT / "journal.json"), lock["release"]["version"], lock_id(lock)
     if refuse:
         return outcome(refuse[0], refuse[1], release, origin)
+
+    def done(code, reason):
+        if handler:
+            return outcome(code, reason, release, origin)
+        # "restore --base" is the tool called by hand, not a handler run: it
+        # says what it did and leaves no outcome behind.
+        print(f"app-update: {release}: {reason}.")
+        return code
 
     def supersede(reason):
         journal["history"].append(dict(journal["staged"], state="superseded", error={"reason": reason}))
@@ -1369,9 +1380,9 @@ def stage(lock, origin, refuse=None, fails=False):
         if staged:
             supersede("recalled")
             write(SLOT / "journal.json", journal)
-        return outcome(0, "already_installed", release, origin)
+        return done(0, "already_installed")
     if staged and staged["lock_id"] == identifier:
-        return outcome(0, "already_staged", release, origin)
+        return done(0, "already_staged")
     if origin == "hawkbit" and journal["bad"].get(identifier, {}).get("count", 0) >= 2:
         return outcome(30, "known_bad", release, origin)
     if staged:
@@ -1383,7 +1394,7 @@ def stage(lock, origin, refuse=None, fails=False):
     journal["staged"] = {"id": name, "lock_id": identifier, "origin": origin, "trigger": None, "state": "staged", "step": None,
                          "to": {"release": release}, "times": {"staged": int(time.time()), "finished": None}, "error": None, "fails": fails}
     write(SLOT / "journal.json", journal)
-    return outcome(0, "ok", release, origin)
+    return done(0, "ok")
 
 
 def bundle_lock(bundle):
@@ -1434,7 +1445,7 @@ def apply(trigger):
 
 def main(command, argument=None):
     if command == "restore":
-        return stage(read(BASE), "manual")
+        return stage(read(BASE), "manual", handler=False)
     if command == "apply":
         return apply(argument.split("@")[1].split(".")[0])
     bundle = read(Path(argument))
@@ -1622,6 +1633,19 @@ class AppBundleWorkerTests(MachineStandIn):
         done = self.worker("wait-stage", "151", "1")
         self.assertEqual(done.returncode, 1)
         self.assertIn("no handler ran within 1 s", done.stdout)
+
+    def test_a_delivery_starts_after_the_second_of_the_outcome_before_it(self):
+        # The installer writes whole seconds, and "since" itself counts as new.
+        self.assertEqual(self.worker("stage-since").returncode, 0)
+        self.stage_outcome(at=int(time.time()) - 5)
+        self.assertLessEqual(abs(int(self.worker("stage-since").stdout) - time.time()), 2)
+
+        left = int(time.time())
+        self.stage_outcome(at=left)
+        since = int(self.worker("stage-since").stdout)
+        self.assertGreater(since, left)
+        self.assertIn("no handler outcome since the delivery", self.assert_fails("expect-stage", str(since), "0", "ok"))
+        self.assertEqual(self.worker("wait-stage", str(since), "1").returncode, 1)
         (self.run_dir / "last-stage.json").unlink()
         self.assertEqual(self.worker("wait-stage", "0", "1").returncode, 1)
 
@@ -2225,9 +2249,9 @@ class AppBundleWorkerTests(MachineStandIn):
 
 class AppBundleRunTests(MachineStandIn):
     """The Mac side played from its first ssh to its verdict, against the
-    stand-in machine and an installer that does what the design says. It shows
-    that the two scripts fit together; the scenarios themselves need the
-    machine, the real installer, a stick and somebody at the Dial."""
+    stand-in machine and a stand-in installer that answers as the real one
+    does. It shows that the two scripts fit together; the scenarios themselves
+    need the machine, the real installer, a stick and somebody at the Dial."""
 
     MACHINE = "192.0.2.1"  # TEST-NET-1; the stand-in ssh never leaves this computer
 
@@ -2365,6 +2389,46 @@ class AppBundleRunTests(MachineStandIn):
         self.assertNotIn("FAIL", "\n".join(self.verdicts()))
         journal = json.loads((self.slot / "journal.json").read_text())
         self.assertEqual([(done["id"], done["state"]) for done in journal["history"]][0], (waiting, "applied"))
+
+    def test_the_setup_takes_back_a_release_that_waits_on_the_base_release(self):
+        # As scenario 1 or "evening" leaves the machine: on base, r1 staged.
+        run(self.stub / "bin" / "fake-machine", "install", self.bundles / "rauc_meticulous_app_bench-r1.raucb", env=self.environment)
+        waiting = json.loads((self.slot / "journal.json").read_text())["staged"]["id"]
+
+        code, output = self.play("6")
+
+        # On its base release the installer has nothing to stage for
+        # "restore --base": it takes the waiting release back and exits 0.
+        self.assertEqual(code, 0, output)
+        self.assertIn("restore --base: exit 0", output)
+        self.assertIn("setup: nothing is staged, so the base release was installed already and nothing is triggered", output)
+        self.assertNotIn("FAIL", "\n".join(self.verdicts()))
+        journal = json.loads((self.slot / "journal.json").read_text())
+        self.assertEqual([(done["id"], done["state"], done["error"]) for done in journal["history"]],
+                         [(waiting, "superseded", {"reason": "recalled"})])
+        self.assertIsNone(journal["staged"])
+        # Nothing was triggered for it.
+        self.assertFalse(any(call.startswith("systemctl start") and "meticulous-app-update@" in call for call in self.calls()))
+
+    def test_restore_base_is_no_handler_run(self):
+        outcome = self.run_dir / "last-stage.json"
+        # On the base release with nothing staged: nothing to do.
+        done = self.worker("restore-base")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("already_installed", done.stdout)
+        self.assertIsNone(json.loads((self.slot / "journal.json").read_text())["staged"])
+        self.assertFalse(outcome.exists(), "that file is the handler's")
+
+        # On another release: the base release is staged, by hand.
+        fake = self.stub / "bin" / "fake-machine"
+        run(fake, "install", self.bundles / "rauc_meticulous_app_bench-r1.raucb", env=self.environment)
+        run(fake, "apply", "meticulous-app-update@manual.service", env=self.environment)
+        outcome.unlink()
+        done = self.worker("restore-base")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        staged = json.loads((self.slot / "journal.json").read_text())["staged"]
+        self.assertEqual((staged["origin"], staged["to"]["release"]), ("manual", "2026M1602-bench"))
+        self.assertFalse(outcome.exists(), "that file is the handler's")
 
     def test_flashing_stays_off_while_the_firmware_files_are_not_the_image_s(self):
         firmware = {"meticulous-firmware": {"version": "0.2.25", "architecture": "all", "sha256": "f" * 64, "size": 4}}
