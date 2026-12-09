@@ -2316,7 +2316,7 @@ class Stage:
         )
         info = {}
         plan = assess(
-            paths, slot, to_apps, mount / "debs" if mount else None, None, info,
+            paths, slot, to_apps, mount, None, info,
             db_wait=False, copy_bytes=copy_bytes,
         )
         if self.dry_run:
@@ -2346,13 +2346,14 @@ class Stage:
 
     def check_payload(self, mount, to_apps):
         """{package: file} of the packages the bundle brings. Each must be the
-        very file the lockfile pins."""
-        debs = mount / "debs"
+        very file the lockfile pins. They sit at the top of the bundle, next to
+        the installer and the lockfile: RAUC builds no bundle with a folder in
+        it."""
         payload = {}
-        if not os.path.lexists(debs):
-            return payload
         names = {canonical(package, pin): package for package, pin in to_apps.items()}
-        for entry in entries(debs):
+        for entry in entries(mount):
+            if not entry.name.endswith(".deb"):
+                continue
             package = names.get(entry.name)
             if package is None or entry.is_symlink() or not entry.is_file():
                 raise Refusal("lock_invalid", f"The update brings {entry.name}, which its lockfile does not list.")

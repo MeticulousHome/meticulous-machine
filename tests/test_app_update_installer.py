@@ -733,11 +733,11 @@ class Machine:
             edit(lock)
         self.bundles += 1
         mount = self.root / "bundles" / f"{self.bundles}-{release}"
-        (mount / "debs").mkdir(parents=True)
+        mount.mkdir(parents=True)
         (mount / "app-lock.json").write_text(json.dumps(lock))
         shutil.copy(TOOL, mount / "installer")
         for package in changes if payload is None else payload:
-            (mount / "debs" / deb_name(package, lock["apps"][package]["version"])).write_bytes(debs[package])
+            (mount / deb_name(package, lock["apps"][package]["version"])).write_bytes(debs[package])
         return mount
 
     bundles = 0
@@ -1078,22 +1078,22 @@ class StageTests(InstallerTest):
             (mount / "app-lock.json").write_text("[]")
 
         def other_content(mount):
-            file = mount / "debs" / deb_name(BACKEND, "1.1.0")
+            file = mount / deb_name(BACKEND, "1.1.0")
             file.write_bytes(file.read_bytes()[:-1] + b"y")
 
         def other_size(mount):
-            file = mount / "debs" / deb_name(BACKEND, "1.1.0")
+            file = mount / deb_name(BACKEND, "1.1.0")
             file.write_bytes(file.read_bytes() + b"y")
 
         def unlisted(mount):
-            (mount / "debs" / "meticulous-extra_1.0_arm64.deb").write_bytes(make_deb("meticulous-extra", "1.0"))
+            (mount / "meticulous-extra_1.0_arm64.deb").write_bytes(make_deb("meticulous-extra", "1.0"))
 
         def base_name(mount):
             # A package of the lockfile under another name than its pin gives it.
-            (mount / "debs" / deb_name(BACKEND, "1.1.0")).rename(mount / "debs" / "meticulous-backend.deb")
+            (mount / deb_name(BACKEND, "1.1.0")).rename(mount / "meticulous-backend.deb")
 
         def folder(mount):
-            (mount / "debs" / "more").mkdir()
+            (mount / "more.deb").mkdir()
 
         for spoil in (no_lock, not_json, not_an_object, other_content, other_size, unlisted, base_name, folder):
             with self.subTest(spoil.__name__):
@@ -1109,7 +1109,7 @@ class StageTests(InstallerTest):
         lock = json.loads((mount / "app-lock.json").read_text())
         lock["apps"][BACKEND]["version"] = "1.2.0"
         (mount / "app-lock.json").write_text(json.dumps(lock))
-        (mount / "debs" / deb_name(BACKEND, "1.1.0")).rename(mount / "debs" / deb_name(BACKEND, "1.2.0"))
+        (mount / deb_name(BACKEND, "1.1.0")).rename(mount / deb_name(BACKEND, "1.2.0"))
         self.assertRefused(machine.stage(mount), 22, "lock_invalid")
         self.assertIn("not the package its name says", machine.last_output())
 
