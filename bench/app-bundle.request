@@ -1,5 +1,5 @@
-release=bench-r3
-base-lock-run-id=48210783791
+release=bench-platform
+base-lock-run-id=48219132729
 debs-run-id=48219132729
-apps=backend dial watcher
+apps=backend
 db-revision=
