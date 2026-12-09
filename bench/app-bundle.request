@@ -1,5 +1,5 @@
-release=bench-r1
+release=bench-r2
 base-lock-run-id=48210783791
 debs-run-id=48219132729
-apps=backend
+apps=backend dial
 db-revision=
