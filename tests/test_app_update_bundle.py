@@ -280,10 +280,10 @@ class BundleContentTests(BundleTestCase):
             self.files(content),
             [
                 "app-lock.json",
-                "debs/meticulous-backend_1.1.0_arm64.deb",
-                "debs/meticulous-firmware_0.3.0_all.deb",
                 "installer",
                 "manifest.raucm",
+                "meticulous-backend_1.1.0_arm64.deb",
+                "meticulous-firmware_0.3.0_all.deb",
             ],
         )
 
@@ -321,7 +321,7 @@ class BundleContentTests(BundleTestCase):
         watcher = self.new_deb("meticulous-watcher", "1.4.0+g0a1b2c3d", name="some folder/watcher build.deb")
         content = self.make_content("--deb", dial, "--deb", watcher)
 
-        stored = {path.name: path for path in (content / "debs").iterdir()}
+        stored = {path.name: path for path in content.glob("*.deb")}
         self.assertEqual(
             sorted(stored), ["meticulous-dial_2.0.0_arm64.deb", "meticulous-watcher_1.4.0+g0a1b2c3d_all.deb"]
         )
@@ -336,7 +336,8 @@ class BundleContentTests(BundleTestCase):
     def test_release_without_a_payload_keeps_every_pin_of_the_platform(self):
         content = self.make_content()
         self.assertEqual(self.files(content), ["app-lock.json", "installer", "manifest.raucm"])
-        self.assertTrue((content / "debs").is_dir())
+        # RAUC refuses a bundle whose content has a folder.
+        self.assertEqual([path for path in content.iterdir() if path.is_dir()], [])
         lock = json.loads((content / "app-lock.json").read_text())
         self.assertEqual(lock["apps"], self.base()["apps"])
         self.assertEqual(lock["release"], {"version": RELEASE, "kind": "app"})
@@ -344,7 +345,7 @@ class BundleContentTests(BundleTestCase):
     def test_package_the_platform_already_has_may_be_in_the_payload(self):
         content = self.make_content("--deb", self.base_debs["meticulous-web-ui"])
         self.assertEqual(
-            (content / "debs" / "meticulous-web-ui_1.0.0_all.deb").read_bytes(),
+            (content / "meticulous-web-ui_1.0.0_all.deb").read_bytes(),
             self.base_debs["meticulous-web-ui"].read_bytes(),
         )
         self.assertEqual(json.loads((content / "app-lock.json").read_text())["apps"], self.base()["apps"])
@@ -372,13 +373,13 @@ class BundleContentTests(BundleTestCase):
             cwd=self.folder,
         )
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertTrue((self.content / "debs" / "meticulous-plotter-ui_1.2.0_all.deb").is_file())
+        self.assertTrue((self.content / "meticulous-plotter-ui_1.2.0_all.deb").is_file())
         self.assertFalse((self.tree / "content").exists())
 
     def test_earlier_output_is_replaced(self):
         self.make_content("--deb", self.new_deb("meticulous-dial", "2.0.0"))
         content = self.make_content("--deb", self.new_deb("meticulous-dial", "2.1.0"))
-        self.assertEqual([path.name for path in (content / "debs").iterdir()], ["meticulous-dial_2.1.0_arm64.deb"])
+        self.assertEqual([path.name for path in content.glob("*.deb")], ["meticulous-dial_2.1.0_arm64.deb"])
 
     def test_release_refused_at_its_payload_keeps_the_earlier_output(self):
         content = self.make_content("--deb", self.new_deb("meticulous-dial", "2.0.0"))
@@ -549,7 +550,7 @@ class BundleSigningTests(BundleTestCase):
         self.assertEqual(calls[8:], [str(bundle)])
         self.assertEqual(
             bundle.read_text().splitlines(),
-            ["app-lock.json", "debs/meticulous-dial_2.0.0_arm64.deb", "installer", "manifest.raucm"],
+            ["app-lock.json", "installer", "manifest.raucm", "meticulous-dial_2.0.0_arm64.deb"],
         )
         # The folder that was signed is not left behind.
         self.assertFalse(Path(calls[7]).exists())
