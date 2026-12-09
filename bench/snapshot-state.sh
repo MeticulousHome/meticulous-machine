@@ -264,7 +264,9 @@ item fw-printenv.txt bash -o pipefail -c 'fw_printenv | sort'
 item boot-env-files.txt boot_env_files
 item cmdline.txt cat /proc/cmdline
 item boot-id.txt cat /proc/sys/kernel/random/boot_id
-item central-raucs.txt cat /meticulous-user/rauc/central.raucs
+# Without the [system] boot-id line: RAUC writes the current boot's id there at
+# every boot. Whether the machine rebooted is boot-id.txt.
+item central-raucs.txt bash -c "grep -v '^boot-id=' /meticulous-user/rauc/central.raucs"
 item slot-filesystems.txt slot_filesystems
 item blkid.txt blkid /dev/mmcblk2p3 /dev/mmcblk2p4
 item mounts.txt bash -c 'findmnt -rn -o SOURCE,TARGET,FSTYPE,OPTIONS | sort'
