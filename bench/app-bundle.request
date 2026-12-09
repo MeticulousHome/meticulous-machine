@@ -1,5 +1,5 @@
-release=bench-platform
-base-lock-run-id=48219132729
+release=bench-dbgate
+base-lock-run-id=48210783791
 debs-run-id=48219132729
 apps=backend
-db-revision=
+db-revision=000000000000
