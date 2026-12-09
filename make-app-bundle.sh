@@ -10,7 +10,9 @@
 #
 #   installer             scripts/meticulous-app-update of this checkout
 #   app-lock.json         the lock of the release: every app with its pin
-#   debs/<package>_<version>_<architecture>.deb    the packages given with --deb
+#   <package>_<version>_<architecture>.deb    the packages given with --deb
+#
+# all at the top: RAUC refuses a bundle whose content has a folder.
 #
 # The lock is the platform image's lock with the pins of the given packages
 # replaced (generate-app-lock.py app-release). An app without a --deb keeps the
@@ -195,7 +197,7 @@ function write_content() {
     local deb name
 
     rm -rf "$folder"
-    mkdir -p "$folder/debs"
+    mkdir -p "$folder"
     # The squashfs keeps the mode, and RAUC executes the handler from the mount.
     install -m 0755 "$INSTALLER" "$folder/installer"
     install -m 0644 "$lock" "$folder/app-lock.json"
@@ -203,8 +205,8 @@ function write_content() {
         # The installer looks a package up by the name its pin gives it, not by
         # the name the build gave the file (the Dial's is meticulous-dial.deb).
         name=$(lock_query canonical "$lock" "$deb")
-        [[ ! -e $folder/debs/$name ]] || die "$name was given twice"
-        install -m 0644 "$deb" "$folder/debs/$name"
+        [[ ! -e $folder/$name ]] || die "$name was given twice"
+        install -m 0644 "$deb" "$folder/$name"
     done
     write_manifest >"$folder/manifest.raucm"
 }
