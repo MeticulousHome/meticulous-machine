@@ -27,6 +27,8 @@ BASH = shutil.which("bash")
 GET_OPERATION = "get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation"
 RECOVERY_UPDATE = "busctl --system emit /handlers/MassStorage com.Meticulous.Handler.MassStorage RecoveryUpdate"
 UPDATE_FAILED = "busctl --system emit /handlers/Updater com.Meticulous.Handler.Updater UpdateFailed s "
+UPDATE_FAILED_APP = "busctl --system emit /handlers/Updater com.Meticulous.Handler.Updater UpdateFailed ss "
+UPDATE_FAILED_EMIT = ["--system", "emit", "/handlers/Updater", "com.Meticulous.Handler.Updater", "UpdateFailed"]
 STOP_UPDATER = "systemctl stop rauc-hawkbit-updater.service"
 RESET_UPDATER = "systemctl reset-failed rauc-hawkbit-updater.service"
 RESTART_UPDATER = "systemctl restart rauc-hawkbit-updater.service"
@@ -78,9 +80,13 @@ case "$1" in
 esac
 """,
     # Reports the RAUC operations listed in the state folder, one per question;
-    # the last one is repeated. "error" makes the question itself fail.
+    # the last one is repeated. "error" makes the question itself fail. Its
+    # arguments are also written down one by one, since "$*" hides where an
+    # argument ends and busctl refuses a signal whose arguments do not match.
     "busctl": """#!/bin/sh
 echo "busctl $*" >> "$STUB_STATE/calls"
+printf '%s\\037' "$@" >> "$STUB_STATE/busctl-arguments"
+printf '\\036' >> "$STUB_STATE/busctl-arguments"
 """
     + SEES_THE_MARKER.format(name="busctl")
     + """case "$*" in
@@ -461,8 +467,12 @@ class InstallScriptTests(Scratch):
             self.assertTrue(later, f"{wanted!r} is missing or too early in {calls}")
             position = later[0]
 
-    def failures(self) -> list[str]:
-        return [call[len(UPDATE_FAILED) :] for call in self.calls(UPDATE_FAILED)]
+    def update_failed(self) -> list[list[str]]:
+        """The arguments after the member name of each UpdateFailed busctl emitted, exactly as busctl got them."""
+        log = self.state / "busctl-arguments"
+        calls = log.read_text().split("\036")[:-1] if log.exists() else []
+        emits = [call.split("\037")[:-1] for call in calls]
+        return [emit[len(UPDATE_FAILED_EMIT) :] for emit in emits if emit[: len(UPDATE_FAILED_EMIT)] == UPDATE_FAILED_EMIT]
 
     # --- an app bundle -------------------------------------------------
 
@@ -475,7 +485,7 @@ class InstallScriptTests(Scratch):
         self.assertIn("app bundle staged, no reboot needed", result.stdout)
         self.assertNotIn("restarting machine", result.stdout)
         self.assertNotIn(RECOVERY_UPDATE, self.calls())
-        self.assertEqual(self.failures(), [])
+        self.assertEqual(self.update_failed(), [])
         self.assertFalse(self.flag.exists(), "the update flag is still there")
         self.assertFalse(self.mount_point.exists())
         self.assert_in_order(
@@ -512,10 +522,17 @@ class InstallScriptTests(Scratch):
         )
         result = self.plug("update.raucb")
 
-        self.assertEqual(self.failures(), ["This update is for another system version."])
+        # The kind "app" lets the backend show the reason without a failed OS update.
+        self.assertEqual(self.update_failed(), [["ss", "This update is for another system version.", "app"]])
         self.assertNotIn(RECOVERY_UPDATE, self.calls())
         self.assertNotIn("app bundle staged", result.stdout)
-        self.assert_in_order(self.install_call, UPDATE_FAILED + self.failures()[0], RESET_UPDATER, RESTART_UPDATER)
+        self.assertIn("Error while installing, not rebooting", result.stdout)
+        self.assert_in_order(
+            self.install_call,
+            UPDATE_FAILED_APP + "This update is for another system version. app",
+            RESET_UPDATER,
+            RESTART_UPDATER,
+        )
         self.assertEqual(self.calls(RESTART_UPDATER), [RESTART_UPDATER])
         self.assertFalse(self.flag.exists())
         self.assertFalse(self.origin.exists(), "the origin marker outlived the install")
@@ -528,14 +545,16 @@ class InstallScriptTests(Scratch):
         self.rauc_install(RAUC_REFUSED.replace("Child process exited with code 21", "signature verification failed"), 1)
         self.plug("update.raucb")
 
-        self.assertEqual(self.failures(), ["LastError: Installation error: signature verification failed"])
+        self.assertEqual(
+            self.update_failed(), [["ss", "LastError: Installation error: signature verification failed", "app"]]
+        )
 
     def test_an_app_bundle_that_fails_without_a_word_still_reports_a_failure(self):
         self.rauc_info(APP_INFO)
         self.rauc_install("", exit_code=3)
         self.plug("update.raucb")
 
-        self.assertEqual(self.failures(), ["rauc install failed with exit code 3"])
+        self.assertEqual(self.update_failed(), [["ss", "rauc install failed with exit code 3", "app"]])
 
     # --- a system image, as before -------------------------------------
 
@@ -547,7 +566,7 @@ class InstallScriptTests(Scratch):
         self.assertIn("restarting machine in 5 seconds", result.stdout)
         self.assertNotIn("app bundle staged", result.stdout)
         self.assert_in_order(STOP_UPDATER, RECOVERY_UPDATE, self.install_call, "usb-origin absent")
-        self.assertEqual(self.failures(), [])
+        self.assertEqual(self.update_failed(), [])
         # The reboot that follows an image clears both.
         self.assertTrue(self.flag.exists(), "the update flag is gone before the reboot")
         self.assertEqual(self.calls(RESTART_UPDATER, RESET_UPDATER), [])
@@ -563,6 +582,16 @@ class InstallScriptTests(Scratch):
         self.assertTrue(self.flag.exists())
         self.assertEqual(self.calls(RESTART_UPDATER), [])
 
+    def test_a_failing_bundle_of_unknown_kind_is_reported_as_an_image(self):
+        self.rauc_info("", exit_code=1)
+        self.rauc_install(RAUC_REFUSED, exit_code=1)
+        self.plug("update.raucb")
+
+        # Without the kind "app" the backend ends the OS update as failed, as before.
+        self.assertEqual(self.update_failed(), [["s", "Installing `/mnt/possible_updater/update.raucb` failed"]])
+        self.assert_in_order(RECOVERY_UPDATE, self.install_call, UPDATE_FAILED, RESET_UPDATER, RESTART_UPDATER)
+        self.assertFalse(self.flag.exists())
+
     def test_a_failed_image_shows_rauc_s_last_line_and_frees_the_updater(self):
         # Even with a fresh record around, an image never shows the app update tool's text.
         self.last_stage(at=int(time.time()) + 3600, exit_code=21, reason="platform_mismatch", message="Not for images.")
@@ -570,7 +599,7 @@ class InstallScriptTests(Scratch):
         self.rauc_install(RAUC_REFUSED, exit_code=1)
         self.plug("update.raucb")
 
-        self.assertEqual(self.failures(), ["Installing `/mnt/possible_updater/update.raucb` failed"])
+        self.assertEqual(self.update_failed(), [["s", "Installing `/mnt/possible_updater/update.raucb` failed"]])
         self.assert_in_order(RECOVERY_UPDATE, self.install_call, UPDATE_FAILED, RESET_UPDATER, RESTART_UPDATER)
         self.assertFalse(self.flag.exists())
 
@@ -583,8 +612,10 @@ class InstallScriptTests(Scratch):
 
         self.assertEqual(self.calls("rauc install"), [])
         self.assertEqual(len(self.calls("busctl --system --timeout=5 get-property")), 31)
-        self.assertEqual(self.failures(), ["another update is being installed, try again in a minute"])
-        self.assert_in_order(STOP_UPDATER, UPDATE_FAILED, RESET_UPDATER, RESTART_UPDATER)
+        self.assertEqual(
+            self.update_failed(), [["ss", "another update is being installed, try again in a minute", "app"]]
+        )
+        self.assert_in_order(STOP_UPDATER, UPDATE_FAILED_APP, RESET_UPDATER, RESTART_UPDATER)
         self.assertFalse(self.flag.exists())
         self.assertFalse(self.origin.exists(), "a bundle of the updater would be taken for the stick's")
         self.assertEqual(self.marker_seen_by(), [], "the marker was there while RAUC installed another bundle")
@@ -595,7 +626,7 @@ class InstallScriptTests(Scratch):
         self.plug("update.raucb")
 
         self.assertEqual(self.calls("rauc install"), [])
-        self.assertEqual(self.failures(), ["another update is being installed, try again in a minute"])
+        self.assertEqual(self.update_failed(), [["s", "another update is being installed, try again in a minute"]])
 
     def test_the_install_starts_once_rauc_is_idle(self):
         self.rauc_info(APP_INFO)
@@ -606,7 +637,7 @@ class InstallScriptTests(Scratch):
         polls = self.calls("busctl --system --timeout=5 get-property")
         self.assertEqual(len(polls), 3)
         self.assert_in_order(STOP_UPDATER, polls[0], "sleep 2", polls[0], "sleep 2", polls[0], self.install_call)
-        self.assertEqual(self.failures(), [])
+        self.assertEqual(self.update_failed(), [])
         # The bundle RAUC was busy with is not the stick's.
         self.assertEqual(self.marker_seen_by(), [])
         self.assertRegex(self.calls("usb-origin")[0], r"^usb-origin \d+$")
@@ -617,8 +648,9 @@ class InstallScriptTests(Scratch):
         result = self.plug("one.raucb", "two.raucb")
 
         self.assertEqual(self.calls("rauc"), [])
-        self.assertEqual(len(self.failures()), 1)
-        self.assertIn("multiple RAUC bundles found", self.failures()[0])
+        ((signature, text),) = self.update_failed()
+        self.assertEqual(signature, "s")
+        self.assertIn("multiple RAUC bundles found", text)
         self.assert_in_order(STOP_UPDATER, RECOVERY_UPDATE, UPDATE_FAILED, RESET_UPDATER, RESTART_UPDATER)
         self.assertFalse(self.flag.exists())
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -628,7 +660,8 @@ class InstallScriptTests(Scratch):
         self.plug()
 
         self.assertEqual(self.calls("rauc", "systemctl"), [])
-        self.assertEqual(self.calls(RECOVERY_UPDATE, UPDATE_FAILED), [])
+        self.assertEqual(self.calls(RECOVERY_UPDATE), [])
+        self.assertEqual(self.update_failed(), [])
         self.assertIn(
             f"busctl --system emit /handlers/massStorage com.Meticulous.Handler.MassStorage NewUSB s {self.dev}/sda",
             self.calls(),
@@ -645,8 +678,17 @@ class InstallScriptTests(Scratch):
         self.assertIn("app_bundle.sh", result.stderr)
         self.assertIn("restarting machine in 5 seconds", result.stdout)
         self.assert_in_order(STOP_UPDATER, RECOVERY_UPDATE, self.install_call)
-        self.assertEqual(self.failures(), [])
+        self.assertEqual(self.update_failed(), [])
         self.assertTrue(self.flag.exists())
+
+    def test_a_failing_image_without_the_helpers_keeps_the_one_argument_signal(self):
+        (self.scripts / HELPERS.name).unlink()
+        self.rauc_install(RAUC_REFUSED, exit_code=1)
+        self.plug("update.raucb")
+
+        self.assertEqual(self.update_failed(), [["s", "Installing `/mnt/possible_updater/update.raucb` failed"]])
+        self.assert_in_order(STOP_UPDATER, RECOVERY_UPDATE, self.install_call, UPDATE_FAILED)
+        self.assertFalse(self.flag.exists())
 
 
 if __name__ == "__main__":

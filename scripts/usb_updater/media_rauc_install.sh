@@ -143,7 +143,13 @@ if [ -n "$rauc_files" ] || [ -n "$ERROR_INSTALLING" ]; then
     # restart the machine when the update finishes
     if [ -n "$ERROR_INSTALLING" ]; then
         echo "Error while installing, not rebooting"
-        busctl --system emit /handlers/Updater com.Meticulous.Handler.Updater UpdateFailed s "$ERROR_INSTALLING"
+        if [ "$kind" == "app" ]; then
+            # a refused app bundle changed nothing, so the backend shows the
+            # reason without a failed OS update
+            busctl --system emit /handlers/Updater com.Meticulous.Handler.Updater UpdateFailed ss "$ERROR_INSTALLING" app
+        else
+            busctl --system emit /handlers/Updater com.Meticulous.Handler.Updater UpdateFailed s "$ERROR_INSTALLING"
+        fi
         # sticks plugged a few times in a row must not leave the updater in its start limit
         systemctl reset-failed rauc-hawkbit-updater.service
         systemctl restart rauc-hawkbit-updater.service

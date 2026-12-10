@@ -2062,6 +2062,25 @@ class AppBundleWorkerTests(MachineStandIn):
         self.addCleanup(setattr, self.backend, "os_status", {"status": "IDLE", "progress": 0})
         self.assert_fails("expect-no-os-update-text")
 
+    def test_a_refused_app_bundle_leaves_the_os_update_status_idle(self):
+        self.assertIn("PASS the OS update status is IDLE", self.assert_passes("expect-os-update-idle"))
+        self.addCleanup(setattr, self.backend, "os_status", {"status": "IDLE", "progress": 0})
+        for status in ("FAILED", "COMPLETE", "INSTALLING"):
+            self.backend.os_status = {"status": status, "progress": 0}
+            self.assertIn(f'"status": "{status}"', self.assert_fails("expect-os-update-idle"))
+        # A body without a status is no IDLE either.
+        self.backend.os_status = {"progress": 0}
+        self.assert_fails("expect-os-update-idle")
+        environment = dict(self.environment, BENCH_APP_API=self.backend.url + "/nowhere")
+        done = run("bash", self.work / "worker.sh", "expect-os-update-idle", env=environment)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("FAIL the OS update status is: HTTP 404", done.stdout)
+        # Only the refusal by stick checks it, and only once the refusal is
+        # shown: the backend sets the final status when it posts that text.
+        scenario_5 = shell_function(APP_CHECK, "scenario_5")
+        self.assertLess(scenario_5.index("check expect-refusal-shown"), scenario_5.index("check expect-os-update-idle"))
+        self.assertNotIn("expect-os-update-idle", shell_function(APP_CHECK, "scenario_1"))
+
     def test_flashing_is_switched_and_put_back(self):
         self.backend.settings["disallow_firmware_flashing"] = False
         self.assertEqual(self.worker("flashing", "get").stdout.strip(), "false")

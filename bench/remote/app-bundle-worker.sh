@@ -886,6 +886,19 @@ function cmd_expect_no_os_update_text() {
     fi
 }
 
+# A refused app bundle changed nothing, so the OS update status must not end
+# at FAILED either. Run it once the refusal is shown: the backend sets the
+# final status when it handles UpdateFailed, which is also what posts that text.
+function cmd_expect_os_update_idle() {
+    api GET /api/v1/machine/OS_update_status
+    printf '%s' "$api_body" >"$TMP/os-update-status.json"
+    if [ "$api_code" = "200" ] && [ "$(js get "$TMP/os-update-status.json" status)" = "IDLE" ]; then
+        pass "the OS update status is IDLE: $api_body"
+    else
+        fail "the OS update status is: HTTP $api_code $api_body"
+    fi
+}
+
 # expect-usb-done <since> <staged|refused>: what the USB script has to leave
 # for an app bundle, where a full image leaves the flag and a stopped client.
 function cmd_expect_usb_done() {

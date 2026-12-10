@@ -642,6 +642,7 @@ function scenario_5() {
     check expect-usb-done "$stage_since" refused
     check expect-refusal-shown
     check expect-no-os-update-text
+    check expect-os-update-idle
     expect "no transaction was created or moved" [ "$(worker journal-summary)" = "$before" ]
     verdict INFO "the failure notification stays on the Dial; scenario 17 uses it"
     close_scenario "$BENCH_APP_REFUSED_ITEMS"

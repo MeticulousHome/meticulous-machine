@@ -111,8 +111,11 @@ bundle without an image for an app bundle, and a handler test bundle is one. It 
 `RecoveryUpdate`. After the `ok` bundle it removes the flag and restarts the updater, and
 its log says "app bundle staged, no reboot needed", although nothing is staged: the test
 handler is not the app update tool. After the `fail` bundle it reports the failure
-(`UpdateFailed`, with RAUC's `LastError` line), removes the flag and restarts the
-updater. Nothing is left to undo either way. On an older image the script takes the
+(`UpdateFailed`, with RAUC's `LastError` line and the kind `app`), removes the flag and
+restarts the updater. A backend that knows that kind ends the OS update status at `IDLE`,
+after a short `FAILED` and `COMPLETE`; an older one leaves it at `FAILED`. No check
+asserts that reset: look at `GET /api/v1/machine/OS_update_status` after the `fail`
+bundle by stick. Nothing is left to undo either way. On an older image the script takes the
 bundle for a full image: it announces a recovery update, and after the `ok` bundle it
 leaves the flag and the stopped updater until a reboot, so reboot there or run
 `systemctl start rauc-hawkbit-updater; rm /tmp/updating`.
@@ -449,7 +452,7 @@ installed from there with `rauc install`, which the handler records as origin `m
 | 2 | Approve as the Dial does (`POST /api/v1/notifications/acknowledge` with `Update`), then a second release through `POST /api/v1/update/app/apply` | `r1`, `r2` | both `applied` with trigger `dial`; dpkg at the pins; `/opt/app-lock.json` is the bundle's lockfile; the cache holds the changed package; one result notification; attributes published; the boot smoke result untouched |
 | 3 | Reboot with a bundle staged | `r1` | the boot unit finished before the backend started; `applied` with trigger `boot`; `meticulous-rauc.service` ran; no notification. Asks whether the splash screen showed "Installing update" |
 | 4 | `systemctl start meticulous-app-update@timer.service`, with a release staged and with nothing staged | `r1` | staged: `applied`, backend and Dial started once; nothing staged: backend and Dial restarted once, as every night; no notification either way |
-| 5 | Wrong platform | `platform` on the stick | handler exit 21; a notification carries the handler's sentence; no "Update Complete"; no transaction; packages, files and lockfile unchanged |
+| 5 | Wrong platform | `platform` on the stick | handler exit 21; a notification carries the handler's sentence; no "Update Complete"; the OS update status ends at `IDLE` (needs a backend that knows the kind `app` of `UpdateFailed`; an older one shows `FAILED`. The handler ran, so the status is `IDLE` already when that signal comes: this shows that the script sends the kind, not the backend's reset of a `FAILED` RAUC left); no transaction; packages, files and lockfile unchanged |
 | 6 | Database gate | `dbgate` | handler exit 26; no transaction; packages, files and lockfile unchanged |
 | 7 | Rollback: the Dial is masked (`systemctl mask`, while it keeps running), then a release that restarts it is applied | `r1`, `r2` | `rolled_back`; dpkg back at the pins of `r1`; `app_update_error=smoke:...`; `app_smoke_*` set; no crash report started |
 | 8 | Back to base: with the `base` bundle, then with `restore --base` | `r1`, `base` | both `applied`; every package the plan installs comes from `base`; the cache is empty |
