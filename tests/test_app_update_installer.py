@@ -1452,10 +1452,16 @@ class StageTests(InstallerTest):
         self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_installed")
         self.assertEqual(machine.events, ["stage_noop"])
         self.assertEqual(machine.status()["state"], "superseded")
+        # It is shown against the release committed when it was called back, not against nothing.
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"], shown["to_release"]), (waiting, "R0", "R2"))
+        self.assertEqual(shown["changes"], [{"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}])
+        self.assertEqual((shown["restarts"], shown["firmware"]["changed"]), ([BACKEND_UNIT, DIAL_UNIT], False))
         self.assertIn(["systemctl", "start", "--no-block", ATTRIBUTES_UNIT], machine.calls)
         # Nothing waits any more: the next trigger installs nothing.
         self.assertEqual(machine.run("timer"), 0)
         self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertEqual(machine.status()["transaction"], shown)
 
     def test_the_installed_release_is_not_installed_when_dpkg_disagrees(self):
         machine = self.machine
@@ -1496,6 +1502,74 @@ class StageTests(InstallerTest):
         self.assertIsNone(journal["staged"])
         self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "recalled"))
         self.assertEqual([entry.name for entry in (machine.tree / "tx").glob("*")], [active["id"]])
+
+    def test_a_release_that_waited_while_another_was_committed_is_shown_against_that_one(self):
+        machine = self.machine
+        first = machine.bundle("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.stage(first), 0)
+        self.claim()
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        self.assertEqual(machine.journal()["staged"]["over"]["release"], PLATFORM)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        # R1 is now what R2 waits to replace.
+        self.assertEqual(machine.journal()["staged"]["over"]["release"], "R1")
+        self.assertEqual(machine.stage(first, "hawkbit"), 0, machine.last_output())
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_installed")
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"]), (waiting, "recalled"))
+        self.assertEqual((shown["from_release"], shown["to_release"]), ("R1", "R2"))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ])
+
+    def test_a_release_that_waits_is_shown_against_a_commit_of_an_older_copy(self):
+        machine = self.machine
+        first = machine.bundle("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.stage(first), 0)
+        self.claim()
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        # A copy of this tool from before `over` commits R1, or this one is
+        # cut off between the commit and the end of the transaction.
+        with mock.patch.object(tool, "waits_over", lambda paths, record: None):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.journal()["staged"]["over"]["release"], PLATFORM)
+        changes = [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ]
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"], shown["changes"]), (waiting, "R1", changes))
+        # Called back in that state, it keeps R1 as what it waited to replace.
+        self.assertEqual(machine.stage(first, "hawkbit"), 0, machine.last_output())
+        self.assertEqual(machine.journal()["history"][-1]["over"]["release"], "R1")
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"]), (waiting, "recalled"))
+        self.assertEqual((shown["from_release"], shown["changes"]), ("R1", changes))
+
+    def test_a_release_refused_before_it_was_looked_at_is_shown_against_what_it_waited_for(self):
+        machine = self.machine
+        first = machine.bundle("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.stage(first), 0)
+        self.claim()
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        with mock.patch.object(tool, "waits_over", lambda paths, record: None):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        # Its lockfile spoiled meanwhile: refused before `from` is known.
+        folder = machine.tree / "tx" / waiting
+        lock = json.loads((folder / "app-lock.json").read_text())
+        lock["apps"][DIAL]["sha256"] = "0" * 64
+        (folder / "app-lock.json").write_text(json.dumps(lock))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        last = machine.last()
+        self.assertEqual(
+            (last["id"], last["state"], last["error"]["reason"], last["from"]), (waiting, "refused", "lock_invalid", None),
+        )
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["from_release"], shown["changes"]), ("R1", [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ]))
 
     def test_the_installed_release_is_staged_while_another_is_being_installed(self):
         # "Already installed" may not be true any more once that install is done.
@@ -2013,6 +2087,12 @@ class ApplyTests(InstallerTest):
                 spoil(machine)
                 self.assertEqual(machine.run(), 0, machine.last_output())
                 self.assertRefusedAtApply(tx_id, reason, code)
+                # Refused before or after it was looked at: shown against what it was staged over.
+                shown = machine.status()["transaction"]
+                self.assertEqual((shown["id"], shown["from_release"]), (tx_id, PLATFORM))
+                self.assertEqual(shown["changes"], [
+                    {"package": BACKEND, "from": "1.0.0", "to": "1.1.0"}, {"package": DIAL, "from": "1.0.0", "to": "1.1.0"},
+                ])
 
     def test_no_way_back_is_found_out_before_anything_changes(self):
         machine = self.machine
@@ -3086,6 +3166,13 @@ class DelegationTests(RecoveryTest):
                 self.assertEqual(machine.spawned, [])
                 self.assertRefusedByTheLauncher(tx_id, "damaged")
                 self.assertEqual(machine.last()["trigger"], "dial")
+                # Refused while it waited: shown against what it was staged over.
+                status = machine.status()
+                shown = status["transaction"]
+                self.assertEqual((status["state"], shown["id"], shown["from_release"]), ("refused", tx_id, PLATFORM))
+                self.assertEqual(shown["changes"], [
+                    {"package": BACKEND, "from": "1.0.0", "to": "1.1.0"}, {"package": DIAL, "from": "1.0.0", "to": "1.1.0"},
+                ])
 
     def test_a_copy_damaged_after_the_packages_changed_has_the_release_taken_back(self):
         machine = self.machine
@@ -3633,6 +3720,10 @@ class SlotTests(RecoveryTest):
         (machine.tree / "slot.json").write_text(json.dumps(marker))
         self.assertEqual(machine.run(), 0, machine.last_output())
         self.assertEqual(self.token(), token)
+        # Shown against what it waited to replace on the system that is gone.
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"], shown["from_release"]), (tx_id, "slot_rewritten", "R1"))
+        self.assertEqual(shown["changes"], [{"package": WEB_UI, "from": "1.1.0", "to": "1.2.0"}])
         self.assertReset(tx_id)
         self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
 
@@ -3669,6 +3760,57 @@ class SlotTests(RecoveryTest):
         self.assertReset(tx_id)
         self.assertEqual([call for call in machine.boot_calls if call[0] == "dpkg"], [])
         self.assertEqual(machine.versions(), BASE_VERSIONS)
+        # Shown against what it was being installed over, not the new image.
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"], shown["from_release"]), (tx_id, "slot_rewritten", "R1"))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": WEB_UI, "from": "1.1.0", "to": "1.0.0"},
+        ])
+
+    def test_a_release_called_back_is_not_shown_against_a_new_image(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                machine = self.new_machine()
+                self.install("R1", {DIAL: "1.1.0"})
+                waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+                self.assertEqual(machine.stage(machine.bundle("R1", {DIAL: "1.1.0"}), "hawkbit"), 0)
+                if legacy:
+                    # Written by a copy of this tool from before `over`: the committed lock is all it has.
+                    journal = machine.journal()
+                    del journal["history"][-1]["over"]
+                    (machine.tree / "journal.json").write_text(json.dumps(journal))
+                changes = [
+                    {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+                ]
+                shown = machine.status()["transaction"]
+                self.assertEqual((shown["id"], shown["from_release"], shown["changes"]), (waiting, "R1", changes))
+                # A full image is written over this slot, with nothing waiting.
+                machine.paths.slot_token.unlink()
+                machine.install_image()
+                self.assertEqual(machine.boot(), [0], machine.last_output())
+                shown = machine.status()["transaction"]
+                self.assertEqual((shown["id"], shown["error"]["reason"]), (waiting, "recalled"))
+                if legacy:
+                    # What it waited to replace is not known any more.
+                    self.assertEqual((shown["from_release"], shown["changes"], shown["restarts"], shown["firmware"]["changed"]),
+                                     (None, [], [], False))
+                else:
+                    self.assertEqual((shown["from_release"], shown["changes"]), ("R1", changes))
+
+    def test_a_release_that_waits_is_not_shown_against_a_new_image_before_the_boot(self):
+        machine = self.machine
+        self.install("R1", {DIAL: "1.1.0"})
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        machine.paths.slot_token.unlink()
+        machine.install_image()
+        # Nothing has looked at the slot since: the journal still has it waiting.
+        self.assertEqual(machine.journal()["staged"]["id"], waiting)
+        self.assertEqual(machine.main("status", "--json"), 0)
+        shown = json.loads(machine.last_output())["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"]), (waiting, "R1"))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ])
 
     def test_status_and_attributes_never_touch_the_token(self):
         machine = self.machine
@@ -3710,6 +3852,11 @@ class SlotTests(RecoveryTest):
         self.assertEqual(machine.versions(), BASE_VERSIONS)
         self.assertEqual(machine.events, ["superseded"])
         self.assertEqual(machine.status()["state"], "superseded")
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"]), (tx_id, PLATFORM))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.1.0"}, {"package": DIAL, "from": "1.0.0", "to": "1.1.0"},
+        ])
 
     def test_an_install_cut_short_is_recovered_whatever_ran_meanwhile(self):
         machine = self.machine
@@ -4365,6 +4512,22 @@ class ReadOnlyTests(InstallerTest):
         self.assertEqual(self.ask("api"), {"installer_api": [1], "journal_schema": 1})
         self.assertEqual(self.machine.calls, [])
 
+    def test_status_of_a_release_that_was_called_back(self):
+        machine = self.machine
+        self.install("R1", {DIAL: "1.1.0"})
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        self.assertEqual(machine.stage(machine.bundle("R1", {DIAL: "1.1.0"}), "hawkbit"), 0, machine.last_output())
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_installed")
+        changes = [{"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"}]
+        for status in (machine.status(), self.ask("status", "--json")):
+            shown = status["transaction"]
+            self.assertEqual((status["state"], shown["id"], shown["error"]["reason"]), ("superseded", waiting, "recalled"))
+            self.assertEqual((shown["from_release"], shown["to_release"], shown["changes"]), ("R1", "R2", changes))
+            self.assertEqual((shown["restarts"], shown["firmware"]["changed"]), ([BACKEND_UNIT, DIAL_UNIT], False))
+        attributes = self.ask("attributes")
+        self.assertEqual((attributes["app_update_state"], attributes["app_update_from"], attributes["app_update_target"]),
+                         ("superseded", "R1", "R2"))
+
     def test_they_wait_for_no_lock_and_write_nothing(self):
         machine = self.machine
         self.stage()
@@ -4605,6 +4768,18 @@ class RestoreTests(RecoveryTest):
         journal = machine.journal()
         self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "newer_bundle"))
         self.assertEqual(journal["staged"]["to"]["release"], PLATFORM)
+
+    def test_on_the_images_release_it_calls_back_a_release_that_waits(self):
+        machine = self.machine
+        waiting = self.stage("R2", {DIAL: "1.2.0"})
+        self.assertEqual(machine.main("restore", "--base"), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertIsNone(journal["staged"])
+        self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "recalled"))
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"], shown["to_release"]), (waiting, PLATFORM, "R2"))
+        self.assertEqual(shown["changes"], [{"package": DIAL, "from": "1.0.0", "to": "1.2.0"}])
+        self.assertEqual((shown["restarts"], shown["firmware"]["changed"]), ([DIAL_UNIT], False))
 
     def test_its_refusals(self):
         machine = self.machine

@@ -730,6 +730,15 @@ def committed_lock_id(paths):
     return lock_id_of(lock) if lock else None
 
 
+def replaced(paths):
+    """What a transaction replaces: the committed release, as the journal
+    keeps it. None when no lockfile names one."""
+    lock = read_lock(paths.committed_lock)
+    if lock is None:
+        return None
+    return {"release": lock["release"]["version"], "apps": pins_of(lock), "lock_id": lock_id_of(lock)}
+
+
 def release_version(paths):
     """The release the committed lock names. An image from before releases had
     names is its own release: the platform version."""
@@ -1306,17 +1315,38 @@ def new_transaction(tx_id, lock_id, origin, lock, installer_sha, stage_baseline)
     }
 
 
-def supersede(record, key, reason, message):
-    """Move the staged or the active transaction to history: something took its place."""
+def supersede(record, key, reason, message, paths=None):
+    """Move the staged or the active transaction to history: something took its
+    place. With paths, one that never installed keeps the committed release as
+    what it waited to replace."""
     tx = record.get(key)
     if tx is None:
         return None
+    if paths is not None:
+        stop_waiting(paths, tx)
     tx.update(state="superseded", step=None, resume=None)
     tx["error"] = make_error(reason, message, code=0)
     tx.setdefault("times", {})["finished"] = clock()
     record["history"].append(tx)
     record[key] = None
     return tx
+
+
+def stop_waiting(paths, tx):
+    """A transaction that never installed ends: what it waited to replace is
+    the release committed now, whatever copy of this tool committed it."""
+    over = replaced(paths)
+    if not isinstance(tx.get("from"), dict) and over is not None:
+        tx["over"] = over
+
+
+def waits_over(paths, record):
+    """A transaction ended: what waits now replaces the committed release as
+    that one left it. A commit, or a way back to the image, changes it."""
+    waiting = record.get("staged")
+    over = replaced(paths)
+    if waiting is not None and over is not None:
+        waiting["over"] = over
 
 
 def one_step_behind(record, paths):
@@ -1678,23 +1708,32 @@ def differs(first, second):
     return not same_file(first, second)
 
 
-def summarize(tx, committed):
-    """A transaction as status.json shows it."""
+def summarize(tx, committed, current=True):
+    """A transaction as status.json shows it. current says that the committed
+    lock is of the root filesystem the slot's journal is about."""
     to = tx.get("to") or {}
     to_apps = to.get("apps") or {}
     came_from = tx.get("from")
+    if not isinstance(came_from, dict):
+        # Never installed: one that waits replaces the release committed now,
+        # one that ended is compared with what it waited to replace. A
+        # journal from before `over` has only the committed lock to go by,
+        # until reset_slot sets `over` to None: a new image came.
+        committed = committed if current else None
+        if "over" in tx and (tx.get("state") != "staged" or committed is None):
+            came_from = tx["over"]
+        elif committed is not None:
+            came_from = {"release": committed["release"]["version"], "apps": pins_of(committed)}
     if isinstance(came_from, dict):
         from_release, from_apps = came_from.get("release"), came_from.get("apps") or {}
-    elif committed is not None and tx.get("state") == "staged":
-        from_release, from_apps = committed["release"]["version"], pins_of(committed)
+        changes = [
+            {"package": package, "from": (from_apps.get(package) or {}).get("version"),
+             "to": to_apps[package].get("version")}
+            for package in APPS
+            if isinstance(to_apps.get(package), dict) and differs(from_apps.get(package), to_apps[package])
+        ]
     else:
-        from_release, from_apps = None, {}
-    changes = [
-        {"package": package, "from": (from_apps.get(package) or {}).get("version"),
-         "to": to_apps[package].get("version")}
-        for package in APPS
-        if isinstance(to_apps.get(package), dict) and differs(from_apps.get(package), to_apps[package])
-    ]
+        from_release, changes = None, []  # not known what it would change
     services = tx.get("services")
     if not isinstance(services, dict):
         services = service_plan([change["package"] for change in changes])
@@ -1742,8 +1781,16 @@ def build_status(paths, slot, record, blocked, observed=None):
         "state": tx.get("state", "none") if tx else "none",
         "step": tx.get("step") if tx else None,
         "blocked": blocked,
-        "transaction": summarize(tx, committed) if tx else None,
+        "transaction": summarize(tx, committed, slot_current(paths, slot)) if tx else None,
     }
+
+
+def slot_current(paths, slot):
+    """Whether the slot's folder is about the root filesystem that runs: not
+    so after a full image, until slot_identity has been through it."""
+    marker = load_json(paths.slot_dir(slot) / "slot.json") if slot else None
+    token = read_text(paths.slot_token)
+    return isinstance(marker, dict) and bool(TOKEN_RE.match(token)) and marker.get("token") == token
 
 
 def attribute_text(value):
@@ -1860,10 +1907,16 @@ def reset_slot(ctx):
     history stays: it is what happened on this slot."""
     journal = ctx.journal
     record = journal.read()
+    # Without paths: the committed lock is the new image's, not what they replaced.
     gone = [
         supersede(record, key, "slot_rewritten", "The system this update was for has been replaced.")
         for key in ("staged", "active")
     ]
+    for tx in record["history"]:
+        if isinstance(tx, dict) and not isinstance(tx.get("from"), dict):
+            # Written before `over` was: the committed lock is the new image's
+            # now, not what it waited to replace.
+            tx.setdefault("over", None)
     record["bad"] = {}
     journal.write(record)
     for name in ("tx", "cache"):
@@ -1927,6 +1980,7 @@ def slot_switch(ctx, record):
     if before is not None and before != ctx.slot and record["staged"] is not None:
         gone = supersede(
             record, "staged", "slot_switched", "The machine ran its other system since this update arrived.",
+            ctx.paths,
         )
         ctx.journal.write(record)
         ctx.write_status(record, blocked=None)
@@ -2393,7 +2447,9 @@ class Stage:
                     f"Release {self.release} failed on this machine twice in a row and is not installed again.",
                 )
             if done and staged is not None and staged["lock_id"] != lock_id and not self.dry_run:
-                gone = supersede(record, "staged", "recalled", f"Release {self.release} was delivered in its place.")
+                gone = supersede(
+                    record, "staged", "recalled", f"Release {self.release} was delivered in its place.", self.paths,
+                )
                 if not journal.write(record, fallback=False):
                     raise self.write_refusal()
                 ctx.write_status(record, blocked=None)
@@ -2488,7 +2544,7 @@ class Stage:
             self.disarm()
             record = journal.read()
             superseded = supersede(
-                record, "staged", "newer_bundle", "A newer update arrived before this one was installed.",
+                record, "staged", "newer_bundle", "A newer update arrived before this one was installed.", self.paths,
             )
             record["seq"] += 1
             tx_id = f"{record['seq']}-{lock_id[:12]}"
@@ -2500,6 +2556,7 @@ class Stage:
             fsync_dir(ctx.folder / "tx")
             fsync_dir(ctx.folder / "incoming")
             tx = new_transaction(tx_id, lock_id, self.origin, lock, installer_sha, self.stage_baseline())
+            tx["over"] = replaced(self.paths)
             record["staged"] = tx
             if not journal.write(record, fallback=False):
                 fs_rmtree(target)
@@ -2612,8 +2669,11 @@ class Engine:
             record = self.journal.read()
             if (record[holder] or {}).get("id") != tx["id"]:
                 raise Gone()
+            if holder == "staged":
+                stop_waiting(self.paths, tx)
             record[holder] = None
             record["history"].append(tx)
+            waits_over(self.paths, record)
             if state == "applied":
                 record["bad"] = {}
             elif state in ("rolled_back", "failed") and tx.get("origin") != "recovery":
@@ -2652,7 +2712,9 @@ class Engine:
             record["active"] = tx
             gone = record["staged"] is not None
             if gone:
-                supersede(record, "active", "newer_bundle", "A newer update arrived before this one was installed.")
+                supersede(
+                    record, "active", "newer_bundle", "A newer update arrived before this one was installed.", self.paths,
+                )
             else:
                 record["active"], record["staged"] = None, tx
             self.journal.write(record)
@@ -2888,6 +2950,10 @@ class Engine:
                 return None
             before = copy.deepcopy(tx)
             tx.update(info)
+            if not claimed:
+                # It leaves staged: what it waited to replace is settled now,
+                # also for a refusal that came before `from` was known.
+                stop_waiting(paths, tx)
             tx.update(
                 state="applying", step="prepare", resume=None, boot_id=boot_id(), smoke=None, error=None,
                 trigger=tx.get("trigger") or ctx.trigger or "manual",
@@ -3638,6 +3704,7 @@ def file_ended(ctx):
         if record["active"] is not None and record["active"].get("state") in TERMINAL:
             record["history"].append(record["active"])
             record["active"] = None
+            waits_over(ctx.paths, record)
             journal.write(record)
             ctx.write_status(record)
     return record
