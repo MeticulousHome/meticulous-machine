@@ -122,16 +122,7 @@ STAGE_DEADLINE = 300
 DIAL_DEFER_WAIT = 30
 FLASH_GUARD = 600
 SHOT_WAIT = 600
-# What the ESP32 holds after a shot until the user clicks, for hours if nobody
-# comes; with auto-purge off every shot ends there. Nothing runs then, and only
-# a click through the Dial and the backend ends it, so nothing starts while
-# they are down. A backend stopped there loses the shot's debug record, which
-# it writes only once the machine is idle, as the 03:00 restart always did:
-# that is taken, so that a machine left so still updates and restarts at night.
-# "remove cup" is not in it: with auto-purge on, a lifted cup starts a purge on
-# the ESP32 alone, also while the backend is down or flashing it.
-AFTER_SHOT = ("click to purge",)
-AFTER_SHOT_SETTLE = 30
+IDLE_SETTLE = 30
 DPKG_LOCK_WAIT = {"run": 120, "boot": 30}
 DPKG_LOCK_RETRY = 5
 DPKG_TIMEOUT = {"run": 300, "boot": 120}
@@ -1080,56 +1071,39 @@ def backend_state():
     return body if status == 200 and isinstance(body, dict) else None
 
 
-def machine_activity():
-    """"busy" while the ESP32 runs a shot, heats or purges, "after_shot" while
-    it waits for the user after a shot, "free" otherwise. It goes by the
-    status the ESP32 last reported. A backend or an ESP32 that does not answer
-    is no reason to wait."""
-    state = backend_state()
-    if state is None or state.get("esp32_responding") is not True:
-        return "free"
-    status = state.get("machine_status")
-    status = status.strip() if isinstance(status, str) else ""
-    if status in ("", "idle"):
-        return "free"
-    return "after_shot" if status in AFTER_SHOT else "busy"
-
-
 def machine_busy():
     """Whether the machine is doing something that stopping the apps would cut
-    short: a shot, heating, a purge. Waiting for the user after a shot is
-    not: the ESP32 holds that for hours if nobody comes."""
-    return machine_activity() == "busy"
+    short: a shot, heating, a purge. It goes by the status the ESP32 last
+    reported. A backend or an ESP32 that does not answer is no reason to wait.
+    Waiting for the click to purge after a shot counts too, for as long as it
+    lasts: the backend writes the shot's debug record only once the machine
+    is idle, and a stop loses it."""
+    state = backend_state()
+    if state is None or state.get("esp32_responding") is not True:
+        return False
+    status = state.get("machine_status")
+    return isinstance(status, str) and status.strip() not in ("", "idle")
 
 
 def wait_for_idle():
-    """Wait, a while at most, for the machine to finish what it does, and for
-    a shot that ends meanwhile to be saved. False when it is still busy after
-    the wait."""
-    activity = machine_activity()
-    if activity == "free":
+    """Wait, a while at most, for the machine to finish what it does. False
+    when it is still busy after the wait. A machine that was busy has to stay
+    idle for IDLE_SETTLE: the backend writes the shot's debug record in the
+    background as the machine gets idle."""
+    if not machine_busy():
         return True
-    if activity == "busy":
-        say("the machine is busy: waiting for it")
-    else:
-        say("the machine waits for the user after a shot: waiting for the shot to be saved")
+    say("the machine is busy: waiting for it")
     deadline = monotonic() + SHOT_WAIT
-    saved = None
+    idle_since = None
     while True:
-        if activity == "after_shot":
-            # The backend writes the shot in the background as the status gets
-            # there. Not knowing since when it waits, every wait gives it time.
-            if saved is None:
-                saved = monotonic() + AFTER_SHOT_SETTLE
-            if monotonic() >= saved:
-                return True
-        else:
-            saved = None
+        sleep(POLL)
+        if machine_busy():
+            idle_since = None
             if monotonic() >= deadline:
                 return False
-        sleep(POLL)
-        activity = machine_activity()
-        if activity == "free":
+        elif idle_since is None:
+            idle_since = monotonic()
+        elif monotonic() - idle_since >= IDLE_SETTLE:
             return True
 
 

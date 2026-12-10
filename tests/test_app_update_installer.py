@@ -2115,6 +2115,42 @@ class ApplyTests(InstallerTest):
                     self.assertEqual(stops, [("applying", "idle"), ("rolling_back", "heating")])
                     self.assertIn("the backend is stopped all the same", "".join(machine.output))
 
+    def test_the_backend_is_stopped_only_once_the_machine_stayed_idle_a_while(self):
+        # The backend writes the shot's debug record as the machine gets idle.
+        for again in (None, 5):
+            with self.subTest(again=again):
+                machine = self.new_machine()
+                self.stage("R1", {BACKEND: "1.1.0", WEB_UI: "1.1.0"})
+                stops, shots = [], []
+
+                def hook(argv, machine=machine, shots=shots, stops=stops):
+                    if argv[:2] == ["systemctl", "start"] and BACKEND_UNIT in argv and not shots:
+                        machine.machine_status = "heating"
+                        shots.append([machine.mono, machine.mono + 200])
+                        machine.http_overrides[tool.WEB_UI_URL] = (502, None)
+                    if argv[:2] == ["systemctl", "stop"] and BACKEND_UNIT in argv:
+                        stops.append(machine.mono)
+
+                def nap(duration, machine=machine, shots=shots, again=again, real=machine.sleep):
+                    real(duration)
+                    if not shots:
+                        return
+                    if machine.machine_status != "idle" and machine.mono >= shots[-1][1]:
+                        machine.machine_status = "idle"
+                    elif again is not None and len(shots) == 1 and machine.mono >= shots[0][1] + again:
+                        # Another shot, a moment after the first.
+                        machine.machine_status = "heating"
+                        shots.append([machine.mono, machine.mono + 100])
+
+                machine.on_command = hook
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.last()["state"], "rolled_back")
+                self.assertEqual(len(shots), 1 if again is None else 2)
+                idle_at = shots[-1][1]
+                self.assertGreaterEqual(stops[-1] - idle_at, 10)
+                self.assertLess(stops[-1] - idle_at, tool.IDLE_SETTLE + 3 * tool.POLL)
+
     def test_a_shot_started_while_the_machine_is_looked_at_holds_the_install(self):
         machine = self.machine
         tx_id = self.stage()
@@ -2152,45 +2188,14 @@ class ApplyTests(InstallerTest):
             ({"esp32_responding": True, "machine_status": "retracting"}, True),
             ({"esp32_responding": True, "machine_status": "home"}, True),
             ({"esp32_responding": True, "machine_status": "purge"}, True),
-            # After a shot the ESP32 waits for the click, for hours if nobody comes.
-            ({"esp32_responding": True, "machine_status": "click to purge"}, False),
-            # With auto-purge on, a lifted cup starts a purge on the ESP32 alone.
+            # After a shot, for hours if nobody comes: the backend writes the
+            # shot's debug record only once the machine is idle.
+            ({"esp32_responding": True, "machine_status": "click to purge"}, True),
             ({"esp32_responding": True, "machine_status": "remove cup"}, True),
         ]
         for answer, busy in answers:
             with self.subTest(answer=answer), mock.patch.object(tool, "backend_state", return_value=answer):
                 self.assertIs(tool.machine_busy(), busy)
-
-    def test_the_dial_waits_for_a_shot_to_be_saved_but_not_for_the_purge(self):
-        machine = self.new_machine()
-        self.stage("R1", {DIAL: "1.1.0"})
-        shot = {}
-
-        def start_a_shot(argv):
-            if argv[:1] == ["dpkg"] and "-i" in argv and not shot:
-                machine.machine_status = "heating"
-                shot["ends"] = machine.mono + 100
-
-        def nap(duration, real=machine.sleep):
-            real(duration)
-            if shot and machine.mono >= shot["ends"] and machine.machine_status == "heating":
-                # Nobody clicks to purge.
-                machine.machine_status = "click to purge"
-
-        seen = []
-        machine.on_command = lambda argv: (
-            start_a_shot(argv),
-            seen.append((machine.machine_status, machine.mono)) if argv == ["systemctl", "restart", DIAL_UNIT] else None,
-        )
-        with mock.patch.object(tool, "sleep", nap):
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
-        self.assertSettled("applied", "R1")
-        [(status, at)] = seen
-        self.assertEqual(status, "click to purge")
-        # The backend writes the shot as the status gets there: it is given that time, and no more.
-        self.assertGreaterEqual(at - shot["ends"], 10)
-        self.assertLess(at - shot["ends"], tool.AFTER_SHOT_SETTLE + 2 * tool.POLL)
-        self.assertNotIn("all the same", "".join(machine.output))
 
     def test_a_silent_esp32_without_an_announced_flash_holds_nothing_up(self):
         machine = self.machine
@@ -4677,24 +4682,6 @@ class NightlyTests(RecoveryTest):
                     self.assertEqual(len(self.restarts()), before)
                     if staged:
                         self.assertSettled("applied", "R1")
-
-    def test_a_machine_left_after_a_shot_is_updated_and_restarted_at_night(self):
-        for staged in (False, True):
-            with self.subTest(staged=staged):
-                machine = self.old()
-                if staged:
-                    self.stage()
-                # The last shot of the evening, never purged: the ESP32 waits for the click.
-                machine.machine_status = "click to purge"
-                started = machine.mono
-                self.assertEqual(machine.run("timer"), 0, machine.last_output())
-                if staged:
-                    self.assertSettled("applied", "R1")
-                    self.assertEqual(self.restarts(), [], "the install restarted both a moment ago")
-                else:
-                    self.assertEqual(len(self.restarts()), 1)
-                self.assertNotIn("stayed busy", machine.last_output())
-                self.assertLess(machine.mono - started, tool.SHOT_WAIT)
 
     def test_a_shot_after_the_install_at_night_brings_no_second_restart(self):
         for seconds in (100, 590, ENDLESS):
