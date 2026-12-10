@@ -121,6 +121,17 @@ JOURNAL_LOCK_WAIT = {"run": 330, "boot": 30, "stage": 30, "status": 0}
 STAGE_DEADLINE = 300
 DIAL_DEFER_WAIT = 30
 FLASH_GUARD = 600
+SHOT_WAIT = 600
+# What the ESP32 holds after a shot until the user clicks, for hours if nobody
+# comes; with auto-purge off every shot ends there. Nothing runs then, and only
+# a click through the Dial and the backend ends it, so nothing starts while
+# they are down. A backend stopped there loses the shot's debug record, which
+# it writes only once the machine is idle, as the 03:00 restart always did:
+# that is taken, so that a machine left so still updates and restarts at night.
+# "remove cup" is not in it: with auto-purge on, a lifted cup starts a purge on
+# the ESP32 alone, also while the backend is down or flashing it.
+AFTER_SHOT = ("click to purge",)
+AFTER_SHOT_SETTLE = 30
 DPKG_LOCK_WAIT = {"run": 120, "boot": 30}
 DPKG_LOCK_RETRY = 5
 DPKG_TIMEOUT = {"run": 300, "boot": 120}
@@ -1067,6 +1078,59 @@ def backend_state():
     """What the backend says about itself and the ESP32; None when it does not answer."""
     status, body = http_json(SMOKE_URL, 5)
     return body if status == 200 and isinstance(body, dict) else None
+
+
+def machine_activity():
+    """"busy" while the ESP32 runs a shot, heats or purges, "after_shot" while
+    it waits for the user after a shot, "free" otherwise. It goes by the
+    status the ESP32 last reported. A backend or an ESP32 that does not answer
+    is no reason to wait."""
+    state = backend_state()
+    if state is None or state.get("esp32_responding") is not True:
+        return "free"
+    status = state.get("machine_status")
+    status = status.strip() if isinstance(status, str) else ""
+    if status in ("", "idle"):
+        return "free"
+    return "after_shot" if status in AFTER_SHOT else "busy"
+
+
+def machine_busy():
+    """Whether the machine is doing something that stopping the apps would cut
+    short: a shot, heating, a purge. Waiting for the user after a shot is
+    not: the ESP32 holds that for hours if nobody comes."""
+    return machine_activity() == "busy"
+
+
+def wait_for_idle():
+    """Wait, a while at most, for the machine to finish what it does, and for
+    a shot that ends meanwhile to be saved. False when it is still busy after
+    the wait."""
+    activity = machine_activity()
+    if activity == "free":
+        return True
+    if activity == "busy":
+        say("the machine is busy: waiting for it")
+    else:
+        say("the machine waits for the user after a shot: waiting for the shot to be saved")
+    deadline = monotonic() + SHOT_WAIT
+    saved = None
+    while True:
+        if activity == "after_shot":
+            # The backend writes the shot in the background as the status gets
+            # there. Not knowing since when it waits, every wait gives it time.
+            if saved is None:
+                saved = monotonic() + AFTER_SHOT_SETTLE
+            if monotonic() >= saved:
+                return True
+        else:
+            saved = None
+            if monotonic() >= deadline:
+                return False
+        sleep(POLL)
+        activity = machine_activity()
+        if activity == "free":
+            return True
 
 
 def notifications_pending():
@@ -2941,6 +3005,11 @@ class Engine:
                     say("the app units cannot be masked: the apps start first")
                     return LEAVE
             info["baseline"] = self.take_baseline()
+            touched = set(info["services"]["stop"]) | set(info["services"]["restart"])
+            if not self.boot and touched & {BACKEND_UNIT, DIAL_UNIT} and machine_busy():
+                # The last look before the claim: from here on the apps are
+                # stopped within seconds, and a shot must not be cut short.
+                return self.hold("machine_busy")
 
         with self.journal.locked():
             record = self.journal.read()
@@ -3081,10 +3150,14 @@ class Engine:
             try:
                 stop = not self.boot and service_plan(packages)["stop"] and unit_active(BACKEND_UNIT)
                 if stop:
-                    # Never stop a backend that is flashing. A transaction
-                    # that is already under way goes on after the wait. The
-                    # wait comes before the mask, which is only for dpkg: a
-                    # masked unit that fails meanwhile is not started again.
+                    # Never stop a backend that is flashing, nor one in a
+                    # shot: a way back, or an install taken up again, never
+                    # had the look before the claim. A transaction that is
+                    # already under way goes on after the waits. They come
+                    # before the mask, which is only for dpkg: a masked unit
+                    # that fails meanwhile is not started again.
+                    if not wait_for_idle():
+                        say("the machine is still busy: the backend is stopped all the same")
                     flash_guard()
                 if not self.mask():
                     if self.boot:
@@ -3179,6 +3252,11 @@ class Engine:
                 errors.append(" ".join(arguments) + ": " + (done.err.strip().splitlines() or ["failed"])[-1][-200:])
 
         if DIAL_UNIT in restart and due(DIAL_UNIT):
+            # A Dial that runs on while dpkg works can start a shot: its
+            # restart is not to cut that short. The packages are in, so it
+            # waits instead of putting the release off.
+            if not self.boot and not wait_for_idle():
+                say("the machine is still busy: the Dial is restarted all the same")
             if notifications_pending():
                 (self.tx.get("baseline") or {})["notification_pending"] = True
             # The Dial first, before the backend is back: it shows its loading
@@ -3756,11 +3834,13 @@ def launch(ctx, command):
 def nightly_duty(paths):
     """The restart of backend and Dial that every night has. It is done here,
     after the install, so that it can never land in one, and not at all when
-    an install has just restarted them."""
+    an install has just restarted them. A shot at that hour is waited for a
+    while; one that goes on keeps the apps up and that night has no restart.
+    It is never left for a run in the day: the backend may be waiting for
+    that run to end."""
     fs_unlink(paths.nightly_pending)
-    if not flash_guard():
-        say("no nightly restart: the backend is flashing the ESP32")
-        return
+    # Their age before the waits: a wait must not make an install's restart
+    # look old and bring a second one.
     now = monotonic() * 1000000
     young = 0
     for unit in (BACKEND_UNIT, DIAL_UNIT):
@@ -3770,6 +3850,12 @@ def nightly_duty(paths):
             young += 1
     if young == 2:
         say("no nightly restart: backend and Dial were started a moment ago")
+        return
+    if not wait_for_idle():
+        say("no nightly restart tonight: the machine stayed busy")
+        return
+    if not flash_guard():
+        say("no nightly restart: the backend is flashing the ESP32")
         return
     sh(["systemctl", "start", RESTART_UNIT], timeout=180)
 

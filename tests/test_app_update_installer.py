@@ -194,6 +194,7 @@ class Machine:
         self.depth, self.entered = 0, 0.0       # calls of the installer under way, and when the first began
         self.backend_log = ""
         self.esp_version, self.esp_dead = BASE_VERSIONS[FIRMWARE], False
+        self.machine_status = "idle"            # what the ESP32 last reported: "heating" in a shot
         self.flash_seconds, self.flash_until, self.flash_works = 20.0, None, True
         self.flashing_disabled = False
         self.backend_ready_at, self.backend_init_seconds = 0.0, 4.0
@@ -559,6 +560,7 @@ class Machine:
             "backend_initialized": self.mono >= self.backend_ready_at and (BACKEND, self.dpkg[BACKEND][1]) not in self.broken,
             "esp32_responding": not flashing and not self.esp_dead,
             "firmware_version": self.esp_version,
+            "machine_status": self.machine_status,
         }
 
     def http_json(self, url, timeout=5):
@@ -2021,6 +2023,174 @@ class ApplyTests(InstallerTest):
         self.assertEqual(machine.run(), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertLess(machine.mono - started, 120)
+
+    def test_a_shot_is_never_cut_short(self):
+        for status in ("heating", "closing valve", "purge"):
+            with self.subTest(status):
+                machine = self.new_machine()
+                tx_id = self.stage()
+                machine.machine_status = status
+                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertDeferred("machine_busy", tx_id)
+                self.assertEqual(machine.events, [])
+                # Once the machine is idle again the release goes in.
+                machine.machine_status = "idle"
+                self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+        # The Dial alone is restarted: it waits all the same.
+        machine = self.new_machine()
+        tx_id = self.stage("R1", {DIAL: "1.1.0"})
+        machine.machine_status = "heating"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("machine_busy", tx_id)
+        # A release that leaves backend and Dial alone does not wait.
+        machine = self.new_machine()
+        self.stage("R1", {WATCHER: "1.1.0"})
+        machine.machine_status = "heating"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+
+    def test_the_dial_is_not_restarted_in_a_shot_started_from_it_during_the_install(self):
+        for seconds, waited in ((100, True), (5000, False)):
+            with self.subTest(seconds=seconds):
+                machine = self.new_machine()
+                self.stage("R1", {DIAL: "1.1.0"})
+                shot = {}
+
+                def start_a_shot(argv, machine=machine, shot=shot, seconds=seconds):
+                    if argv[:1] == ["dpkg"] and "-i" in argv and not shot:
+                        machine.machine_status = "heating"
+                        shot["ends"] = machine.mono + seconds
+
+                def nap(duration, machine=machine, shot=shot, real=machine.sleep):
+                    real(duration)
+                    if shot and machine.mono >= shot["ends"]:
+                        machine.machine_status = "idle"
+
+                seen = []
+                machine.on_command = lambda argv, hook=start_a_shot, machine=machine: (
+                    hook(argv),
+                    seen.append(machine.machine_status) if argv == ["systemctl", "restart", DIAL_UNIT] else None,
+                )
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+                if waited:
+                    self.assertEqual(seen, ["idle"], "the Dial was restarted once the shot was over")
+                else:
+                    # A machine that stays busy holds the Dial's restart up for a while only.
+                    self.assertEqual(seen, ["heating"])
+                    self.assertTrue(tool.SHOT_WAIT <= machine.mono - (shot["ends"] - seconds) < tool.SHOT_WAIT + 200)
+                    self.assertIn("the Dial is restarted all the same", "".join(machine.output))
+
+    def test_the_way_back_waits_for_a_shot_started_while_the_release_was_checked(self):
+        for seconds, waited in ((200, True), (ENDLESS, False)):
+            with self.subTest(seconds=seconds):
+                machine = self.new_machine()
+                self.stage("R1", {BACKEND: "1.1.0", WEB_UI: "1.1.0"})
+                stops, shot = [], {}
+
+                def hook(argv, machine=machine, shot=shot, seconds=seconds, stops=stops):
+                    if argv[:2] == ["systemctl", "start"] and BACKEND_UNIT in argv and not shot:
+                        # The new backend is up: a shot starts, and the web UI turns out broken.
+                        machine.machine_status = "heating"
+                        shot["ends"] = machine.mono + seconds
+                        machine.http_overrides[tool.WEB_UI_URL] = (502, None)
+                    if argv[:2] == ["systemctl", "stop"] and BACKEND_UNIT in argv:
+                        stops.append((machine.journal()["active"]["state"], machine.machine_status))
+
+                def nap(duration, machine=machine, shot=shot, real=machine.sleep):
+                    real(duration)
+                    if shot and machine.mono >= shot["ends"]:
+                        machine.machine_status = "idle"
+
+                machine.on_command = hook
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.last()["state"], "rolled_back")
+                if waited:
+                    self.assertEqual(stops, [("applying", "idle"), ("rolling_back", "idle")])
+                else:
+                    # A machine that stays busy holds the way back up for a while only.
+                    self.assertEqual(stops, [("applying", "idle"), ("rolling_back", "heating")])
+                    self.assertIn("the backend is stopped all the same", "".join(machine.output))
+
+    def test_a_shot_started_while_the_machine_is_looked_at_holds_the_install(self):
+        machine = self.machine
+        tx_id = self.stage()
+
+        def start_a_shot(argv):
+            if argv[:2] == [tool.PYTHON, str(machine.paths.smoke_report)]:
+                machine.machine_status = "heating"
+
+        machine.on_command = start_a_shot
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("machine_busy", tx_id)
+
+    def test_a_claimed_release_goes_back_to_waiting_during_a_shot(self):
+        machine = self.machine
+        tx_id = self.stage()
+        journal = machine.journal()
+        journal["active"], journal["staged"] = journal["staged"], None
+        journal["active"].update(state="applying", step="prepare")
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+        machine.machine_status = "heating"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("machine_busy", tx_id)
+        self.assertEqual(machine.events, ["staged"])
+
+    def test_what_counts_as_a_busy_machine(self):
+        answers = [
+            (None, False),  # the backend does not answer
+            ({"esp32_responding": True}, False),  # a backend that does not say
+            ({"esp32_responding": True, "machine_status": None}, False),
+            ({"esp32_responding": True, "machine_status": ""}, False),
+            ({"esp32_responding": True, "machine_status": "idle"}, False),
+            # The ESP32 is silent: what it last said is not current.
+            ({"esp32_responding": False, "machine_status": "heating"}, False),
+            ({"esp32_responding": True, "machine_status": "heating"}, True),
+            ({"esp32_responding": True, "machine_status": "retracting"}, True),
+            ({"esp32_responding": True, "machine_status": "home"}, True),
+            ({"esp32_responding": True, "machine_status": "purge"}, True),
+            # After a shot the ESP32 waits for the click, for hours if nobody comes.
+            ({"esp32_responding": True, "machine_status": "click to purge"}, False),
+            # With auto-purge on, a lifted cup starts a purge on the ESP32 alone.
+            ({"esp32_responding": True, "machine_status": "remove cup"}, True),
+        ]
+        for answer, busy in answers:
+            with self.subTest(answer=answer), mock.patch.object(tool, "backend_state", return_value=answer):
+                self.assertIs(tool.machine_busy(), busy)
+
+    def test_the_dial_waits_for_a_shot_to_be_saved_but_not_for_the_purge(self):
+        machine = self.new_machine()
+        self.stage("R1", {DIAL: "1.1.0"})
+        shot = {}
+
+        def start_a_shot(argv):
+            if argv[:1] == ["dpkg"] and "-i" in argv and not shot:
+                machine.machine_status = "heating"
+                shot["ends"] = machine.mono + 100
+
+        def nap(duration, real=machine.sleep):
+            real(duration)
+            if shot and machine.mono >= shot["ends"] and machine.machine_status == "heating":
+                # Nobody clicks to purge.
+                machine.machine_status = "click to purge"
+
+        seen = []
+        machine.on_command = lambda argv: (
+            start_a_shot(argv),
+            seen.append((machine.machine_status, machine.mono)) if argv == ["systemctl", "restart", DIAL_UNIT] else None,
+        )
+        with mock.patch.object(tool, "sleep", nap):
+            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        [(status, at)] = seen
+        self.assertEqual(status, "click to purge")
+        # The backend writes the shot as the status gets there: it is given that time, and no more.
+        self.assertGreaterEqual(at - shot["ends"], 10)
+        self.assertLess(at - shot["ends"], tool.AFTER_SHOT_SETTLE + 2 * tool.POLL)
+        self.assertNotIn("all the same", "".join(machine.output))
 
     def test_a_silent_esp32_without_an_announced_flash_holds_nothing_up(self):
         machine = self.machine
@@ -4466,6 +4636,92 @@ class NightlyTests(RecoveryTest):
         self.assertFalse(machine.paths.nightly_pending.exists())
         self.assertEqual(machine.run("dial"), 0)
         self.assertEqual(len(self.restarts()), 1)
+
+    def test_a_shot_at_night_is_waited_for_a_while_and_never_cut_short(self):
+        for staged in (False, True):
+            for seconds, over in ((90, True), (ENDLESS, False)):
+                with self.subTest(staged=staged, seconds=seconds):
+                    machine = self.old()
+                    tx_id = self.stage() if staged else None
+                    pids = {unit: state["pid"] for unit, state in machine.units.items()}
+                    machine.machine_status = "heating"
+                    ends = machine.mono + seconds
+
+                    def nap(duration, machine=machine, ends=ends, real=machine.sleep):
+                        real(duration)
+                        if machine.mono >= ends:
+                            machine.machine_status = "idle"
+
+                    seen = []
+                    machine.on_command = lambda argv, machine=machine, seen=seen: (
+                        seen.append(machine.machine_status) if argv == ["systemctl", "start", RESTART_UNIT] else None
+                    )
+                    with mock.patch.object(tool, "sleep", nap):
+                        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                    if staged:
+                        # Busy at the look before the claim: it waits for another trigger.
+                        self.assertEqual((machine.journal()["staged"]["id"], machine.status()["state"]), (tx_id, "staged"))
+                        self.assertEqual(machine.status()["blocked"]["reason"], "machine_busy")
+                    self.assertFalse(machine.paths.nightly_pending.exists())
+                    if over:
+                        self.assertEqual(seen, ["idle"], "restarted once the shot was over")
+                    else:
+                        self.assertEqual(seen, [])
+                        self.assertEqual({unit: state["pid"] for unit, state in machine.units.items()}, pids)
+                        self.assertIn("no nightly restart tonight: the machine stayed busy", machine.last_output())
+                    # Never left for a run in the day: the backend may be waiting for that run to end.
+                    machine.machine_status = "idle"
+                    machine.tick(9 * 3600)
+                    before = len(self.restarts())
+                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                    self.assertEqual(len(self.restarts()), before)
+                    if staged:
+                        self.assertSettled("applied", "R1")
+
+    def test_a_machine_left_after_a_shot_is_updated_and_restarted_at_night(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                machine = self.old()
+                if staged:
+                    self.stage()
+                # The last shot of the evening, never purged: the ESP32 waits for the click.
+                machine.machine_status = "click to purge"
+                started = machine.mono
+                self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                if staged:
+                    self.assertSettled("applied", "R1")
+                    self.assertEqual(self.restarts(), [], "the install restarted both a moment ago")
+                else:
+                    self.assertEqual(len(self.restarts()), 1)
+                self.assertNotIn("stayed busy", machine.last_output())
+                self.assertLess(machine.mono - started, tool.SHOT_WAIT)
+
+    def test_a_shot_after_the_install_at_night_brings_no_second_restart(self):
+        for seconds in (100, 590, ENDLESS):
+            with self.subTest(seconds=seconds):
+                machine = self.old()
+                self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+                shot = {}
+
+                def start_a_shot(argv, machine=machine, shot=shot, seconds=seconds):
+                    # The install is over and published: a shot starts.
+                    if argv[:3] == ["systemctl", "start", "--no-block"] and ATTRIBUTES_UNIT in argv and not shot:
+                        machine.machine_status = "heating"
+                        shot.update(start=machine.mono, ends=machine.mono + seconds)
+
+                def nap(duration, machine=machine, shot=shot, real=machine.sleep):
+                    real(duration)
+                    if shot and machine.mono >= shot["ends"]:
+                        machine.machine_status = "idle"
+
+                machine.on_command = start_a_shot
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+                self.assertEqual(self.restarts(), [])
+                # Their age is looked at before any wait: nothing to wait for.
+                self.assertLess(machine.mono - shot["start"], 60)
+                self.assertIn("started a moment ago", machine.last_output())
 
     def test_the_restart_waits_for_a_flash_and_is_skipped_for_one_that_does_not_end(self):
         machine = self.old()
