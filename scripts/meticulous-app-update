@@ -1,0 +1,4183 @@
+#!/usr/bin/python3 -I
+"""Install app releases on a Meticulous machine: stage, apply, verify, roll back.
+
+An app release is a set of Debian packages pinned by a lockfile. A RAUC bundle
+brings it to the machine and RAUC runs this file from the bundle as its handler
+("stage"): it checks the release against the machine and copies it to the data
+partition. Nothing is installed then. A later run (from the 03:00 timer, the
+Dial's approval, or boot) installs the packages, restarts what changed, checks
+the machine, and either commits the release or puts the previous one back.
+Every step is written to a journal before it starts, so the next run picks up
+after a power cut wherever it happened.
+
+Two copies of this file take part. The one in the root filesystem is the
+launcher: it takes the locks, reads the journal, counts the attempts and
+watches over the work. The work itself is done by the copy the bundle brought,
+kept next to the release in tx/<id>/installer, so that a fix to this code
+ships with a release. When that copy cannot be used the launcher ends the
+transaction with its own code: it refuses it or puts the previous release back.
+
+    meticulous-app-update stage [--dry-run]     RAUC handler
+    meticulous-app-update boot                  before the apps start
+    meticulous-app-update run --trigger={timer,dial,boot,manual} [--no-wait]
+    meticulous-app-update status [--json]
+    meticulous-app-update attributes            for hawkBit, one JSON object
+    meticulous-app-update api
+    meticulous-app-update restore --base        stage a return to the image's own release
+
+Standard library only: it runs on the machine's own python3, in isolated mode.
+"""
+
+import argparse
+import contextlib
+import copy
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+# The protocol between a launcher and the copy it starts. A bundle is refused
+# at stage on a machine whose launcher does not list the bundle's number.
+INSTALLER_API = 1
+LAUNCHER_APIS = [1]
+JOURNAL_SCHEMA = 1
+STATUS_SCHEMA = 1
+LOCK_SCHEMA = 2
+
+BACKEND = "meticulous-backend"
+DIAL = "meticulous-dial"
+WATCHER = "meticulous-watcher"
+WEB_UI = "meticulous-web-ui"
+PLOTTER_UI = "meticulous-plotter-ui"
+CRASH_REPORTER = "meticulous-crash-reporter"
+FIRMWARE = "meticulous-firmware"
+# Debian package name of every app, in the order they are installed.
+APPS = (BACKEND, DIAL, WATCHER, WEB_UI, PLOTTER_UI, CRASH_REPORTER, FIRMWARE)
+
+BACKEND_UNIT = "meticulous-backend.service"
+DIAL_UNIT = "meticulous-dial.service"
+WATCHER_UNIT = "meticulous-watcher.service"
+APP_UNITS = (DIAL_UNIT, BACKEND_UNIT, WATCHER_UNIT)
+RAUC_UNIT = "meticulous-rauc.service"
+RESTART_UNIT = "meticulous-restart.service"
+SMOKE_UNIT = "meticulous-smoke-report.service"
+ATTRIBUTES_UNIT = "meticulous-hawkbit-attributes.service"
+BOOT_APPLY_UNIT = "meticulous-app-update@boot.service"
+
+PYTHON = "/usr/bin/python3"
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+DPKG_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+BACKEND_URL = "http://127.0.0.1:8080/api/v1"
+SMOKE_URL = BACKEND_URL + "/smoke-validation"
+FLASHING_SETTING = "disallow_firmware_flashing"
+FLASHING_URL = BACKEND_URL + "/settings/" + FLASHING_SETTING
+NOTIFICATIONS_URL = BACKEND_URL + "/notifications?acknowledged=false"
+NGINX_URL = "http://127.0.0.1/api/v1/settings"
+WATCHER_URL = "http://127.0.0.1:3000/status"
+WEB_UI_URL = "http://127.0.0.1/"
+PLOTTER_UI_URL = "http://127.0.0.1/debug/plotter-ui/"
+
+SMOKE_CHECKS = (
+    "backend_service", "dial_service", "dial_ready", "dial_home_ready",
+    "backend_initialized", "esp32_responding",
+)
+TRIGGERS = ("timer", "dial", "boot", "manual")
+TERMINAL = ("applied", "rolled_back", "failed", "refused", "superseded")
+
+# What RAUC, and through it hawkBit and the USB script, see when a stage is
+# refused: "Child process exited with code N".
+EXIT = {
+    "ok": 0, "already_installed": 0, "already_staged": 0,
+    "internal": 1, "usage": 2,
+    "not_capable": 20, "platform_mismatch": 21, "lock_invalid": 22, "source_missing": 23,
+    "no_space": 24, "depends": 25, "db_revision": 26, "rollback_impossible": 27,
+    "io_error": 28, "unsupported": 29, "known_bad": 30, "timeout": 31,
+}
+EXIT_LOCK_BUSY = 75
+EXIT_FAULT = 70
+
+# Seconds, unless the name says otherwise. Where a value differs between a run
+# and the boot unit it is keyed by "run" and "boot": the boot unit holds up the
+# start of the apps and must be short.
+APPLY_LOCK_WAIT = 120
+JOURNAL_LOCK_WAIT = {"run": 330, "boot": 30, "stage": 30, "status": 0}
+STAGE_DEADLINE = 300
+DIAL_DEFER_WAIT = 30
+FLASH_GUARD = 600
+SHOT_WAIT = 600
+IDLE_SETTLE = 30
+DPKG_LOCK_WAIT = {"run": 120, "boot": 30}
+DPKG_LOCK_RETRY = 5
+DPKG_TIMEOUT = {"run": 300, "boot": 120}
+BACKEND_WAIT = 180
+NGINX_WAIT = 60
+RESTART_UNIT_WAIT = 120
+FIRMWARE_WAIT = 600
+FLASH_GRACE = 120
+HELD_GRACE = 150
+SMOKE_WAIT = 180
+SMOKE_CALL_TIMEOUT = 120
+STABILITY_HOLD = 30
+APP_CHECK_WAIT = 60
+POLL = 3
+DELEGATE_POLL = 5
+DELEGATE_STALE = {"run": 20 * 60, "boot": 180}
+DELEGATE_CAP = {"run": 75 * 60, "boot": 180}
+DELEGATE_KILL_WAIT = 10
+BOOT_BUDGET = 480
+BOOT_PHASE_MIN = 150
+LIMITS = {"install": 2, "verify": 2, "run": 3, "rollback": 3, "delegate": 2}
+JOURNAL_RETRY = 60
+JOURNAL_RETRY_EVERY = 2
+RESERVE_BYTES = 1 << 20
+HISTORY_MAX = 20
+CORRUPT_KEPT = 3
+BAD_LIMIT = 2
+NIGHTLY_SKIP_YOUNGER = 600
+DB_TRIES = 3
+DB_TIMEOUT = 10
+ROOT_HEADROOM = 64 << 20
+USER_HEADROOM = 33 << 20
+
+RELEASE_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9.+~:-]+$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+DB_REVISION_RE = re.compile(r"^[0-9a-f]{12}$")
+TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+# A transaction's id names a folder: nothing but what this tool puts in one.
+TX_ID_RE = re.compile(r"^[0-9]+-[0-9a-f]{12}$")
+
+# "Leave `blocked` in status.json as the last run wrote it."
+KEEP = object()
+# What a step answers when this invocation must stop without having finished
+# it: the journal stays as it is and a later run goes on.
+LEAVE = object()
+
+
+class Refusal(Exception):
+    """A release this machine does not take, with a sentence for a person."""
+
+    def __init__(self, reason, message, detail=None):
+        super().__init__(message)
+        self.reason, self.message, self.detail = reason, message, detail
+
+    @property
+    def code(self):
+        return EXIT.get(self.reason, 1)
+
+    def error(self, step=None):
+        return make_error(self.reason, self.message, self.detail, self.code, step)
+
+
+class Usage(Exception):
+    """The command was called in a way it cannot work with."""
+
+
+class LockTimeout(Exception):
+    """A lock stayed held for longer than its wait."""
+
+
+class DbBusy(Exception):
+    """The history database stayed locked: its revision is not known now."""
+
+
+class Degraded(Exception):
+    """The journal cannot be written where it belongs, so nothing new is started.
+    `clean` says that the transaction had not changed anything yet."""
+
+    def __init__(self, clean=False):
+        super().__init__("the journal cannot be written")
+        self.clean = clean
+
+
+class Gone(Exception):
+    """The transaction at work is no longer in the journal."""
+
+
+class Terminated(BaseException):
+    """SIGTERM. A BaseException, so that only the ways out handle it."""
+
+
+class StageTimeout(BaseException):
+    """The handler ran past its deadline."""
+
+
+def make_error(reason, message, detail=None, code=None, step=None):
+    """Why a transaction ended the way it did. `reason` and `detail` are keys
+    for programs, `message` is one sentence for a person."""
+    if code is None:
+        code = EXIT.get(reason, 1)
+    return {"code": code, "reason": reason, "detail": detail, "message": message, "step": step}
+
+
+# ---------------------------------------------------------------------------
+# Everything that reaches outside the process goes through the functions of
+# this section, so the tests can stand in for the machine.
+# ---------------------------------------------------------------------------
+
+
+class Done:
+    """What a command left behind. The code is 124 after a timeout and 127 when
+    the command could not be started."""
+
+    def __init__(self, code, out="", err=""):
+        self.code, self.out, self.err = code, out, err
+
+    @property
+    def ok(self):
+        return self.code == 0
+
+
+def sh(argv, timeout=60, env=None):
+    """Run a command and wait for it. It never raises for a command that fails,
+    is missing or runs too long: the answer says so."""
+    merged = dict(os.environ)
+    merged.setdefault("PATH", DEFAULT_PATH)
+    if env:
+        merged.update(env)
+    try:
+        process = subprocess.Popen(
+            [str(part) for part in argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, errors="replace", env=merged,
+        )
+    except OSError as error:
+        return Done(127, "", str(error))
+    try:
+        out, err = process.communicate(timeout=timeout)
+        return Done(process.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            out, err = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""  # something it started still holds the pipes
+        return Done(124, out or "", f"{err or ''}\ntimed out after {timeout} s")
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+
+
+# 127.0.0.1 only: a proxy from the environment must never get these requests.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_json(url, timeout=5):
+    """(status, body) of a GET. Status 0 means there was no answer; the body is
+    None unless it was JSON."""
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with _DIRECT.open(request, timeout=timeout) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        status = error.code
+        try:
+            raw = error.read()
+        except Exception:
+            raw = b""
+    except Exception:
+        return 0, None
+    try:
+        return status, json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return status, None
+
+
+def clock():
+    """Seconds since the epoch. Every time this tool writes is one of these."""
+    return int(time.time())
+
+
+def monotonic():
+    """Seconds since boot, on the clock systemd stamps its units with."""
+    return time.monotonic()
+
+
+def sleep(seconds):
+    time.sleep(seconds)
+
+
+def boot_id():
+    try:
+        return Paths().proc_boot_id.read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
+def slot_name():
+    """The RAUC slot this system was booted from, None when it was not booted
+    by RAUC's boot script. Never asked of `rauc status`: that needs the service."""
+    try:
+        cmdline = Paths().proc_cmdline.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"(?:^|\s)rauc\.slot=(\S+)", cmdline)
+    if match and SLOT_RE.match(match.group(1)):
+        return match.group(1)
+    return None
+
+
+def spawn(argv, pass_fds=()):
+    """Start a command in a session of its own and return without waiting."""
+    merged = dict(os.environ)
+    merged.setdefault("PATH", DEFAULT_PATH)
+    return subprocess.Popen(
+        [str(part) for part in argv], stdin=subprocess.DEVNULL, pass_fds=tuple(pass_fds),
+        start_new_session=True, env=merged,
+    )
+
+
+def kill_group(pid, signum):
+    """Signal a command started with spawn() and everything it started."""
+    try:
+        os.killpg(pid, signum)
+    except OSError:
+        pass
+
+
+def disk_free(path):
+    """Free bytes of the filesystem that holds the path or its nearest parent."""
+    path = Path(path)
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return shutil.disk_usage(path).free
+
+
+def checkpoint(what):
+    """Called before every change this tool makes to a file. It does nothing
+    here: the tests replace it to cut the power at any one of them."""
+
+
+def crash(code):
+    """Die without any of the cleanup an exception would run."""
+    os._exit(code)
+
+
+def hang():
+    while True:
+        time.sleep(3600)
+
+
+_OUTPUT = None
+
+
+def say(message):
+    """Every line of output starts with the same prefix. RAUC reads the lines of
+    its handler and takes one that starts with "<< " for a command."""
+    stream = _OUTPUT or sys.stdout
+    for line in str(message).splitlines() or [""]:
+        print(f"app-update: {line}", file=stream, flush=True)
+
+
+@contextlib.contextmanager
+def output_to(stream):
+    """Send what say() prints elsewhere: a command whose standard output is one
+    JSON document keeps it free of anything else."""
+    global _OUTPUT
+    before, _OUTPUT = _OUTPUT, stream
+    try:
+        yield
+    finally:
+        _OUTPUT = before
+
+
+class Paths:
+    """Every path the tool reads or writes, under one root."""
+
+    def __init__(self, root=None):
+        self.root = Path(root or os.environ.get("METICULOUS_APP_UPDATE_ROOT") or "/")
+        at = self.at
+        self.image_version = at("/opt/image-build-version")
+        self.build_date = at("/opt/ROOTFS_BUILD_DATE")
+        self.committed_lock = at("/opt/app-lock.json")
+        self.base_dir = at("/opt/meticulous-base-debs")
+        self.base_lock = self.base_dir / "app-lock.json"
+        self.firmware_bin = at("/opt/meticulous-firmware/esp32-s3/firmware.bin")
+        self.crash_reporter = at("/opt/meticulous-crash-reporter")
+        self.dial_binary = at("/usr/bin/meticulous-dial-qt")
+        self.tool = at("/usr/local/bin/meticulous-app-update")
+        self.smoke_report = at("/usr/local/bin/meticulous-smoke-report")
+        # On the root filesystem: what must not outlive the image it belongs to.
+        self.state_dir = at("/var/lib/meticulous-app-update")
+        self.slot_token = self.state_dir / "slot-token"
+        self.journal_fallback = self.state_dir / "journal.fallback.json"
+        # On the data partition both slots share. Hidden: a factory reset
+        # removes every entry there whose name does not start with a dot.
+        self.user = at("/meticulous-user")
+        self.tree = self.user / ".app-update"
+        self.booted = self.tree / "booted.json"
+        self.hawkbit_bundle = self.user / "bundleVerify.raucb"
+        self.history_db = self.user / "history" / "history.sqlite"
+        self.run_dir = at("/run/meticulous-app-update")
+        self.apply_lock = self.run_dir / "apply.lock"
+        self.journal_lock = self.run_dir / "journal.lock"
+        self.status = self.run_dir / "status.json"
+        self.last_stage = self.run_dir / "last-stage.json"
+        self.baseline = self.run_dir / "baseline.json"
+        self.smoke = self.run_dir / "smoke.json"
+        self.usb_origin = self.run_dir / "usb-origin"
+        self.nightly_pending = self.run_dir / "nightly-pending"
+        self.run_fault = self.run_dir / "fault"
+        self.boot_smoke = at("/run/meticulous-boot-smoke-attributes.json")
+        self.dial_ready = at("/run/meticulous-dial-ready")
+        self.dial_home_ready = at("/run/meticulous-dial-home-ready")
+        self.shutdown_scheduled = at("/run/systemd/shutdown/scheduled")
+        self.runtime_units = at("/run/systemd/system")
+        self.usb_updating = at("/tmp/updating")
+        self.proc_cmdline = at("/proc/cmdline")
+        self.proc_boot_id = at("/proc/sys/kernel/random/boot_id")
+
+    def at(self, absolute):
+        return self.root / str(absolute).lstrip("/")
+
+    def slot_dir(self, slot):
+        return self.tree / slot
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+
+
+def write_new(path, data, sync=True, mode=0o644):
+    """Write a file in place. Not atomic: see write_atomic."""
+    checkpoint(f"write {path}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        view = memoryview(data)
+        half = len(view) // 2
+        for index, part in enumerate((view[:half], view[half:])):
+            if index:
+                checkpoint(f"finish {path}")  # a power cut here leaves half a file
+            while part:
+                part = part[os.write(fd, part):]
+        if sync:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def fs_replace(source, target):
+    checkpoint(f"replace {target}")
+    os.replace(source, target)
+
+
+def fs_link(source, target):
+    checkpoint(f"link {target}")
+    os.link(source, target)
+
+
+def fs_mkdir(path, mode=0o700):
+    """Make a folder and those above it; a folder that is there stays as it is."""
+    path = Path(path)
+    if path.is_dir():
+        return
+    checkpoint(f"mkdir {path}")
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+
+
+def fs_unlink(path):
+    if not os.path.lexists(path):
+        return
+    checkpoint(f"unlink {path}")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def fs_rmtree(path):
+    if not os.path.lexists(path):
+        return
+    checkpoint(f"rmtree {path}")
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def fs_copy(source, target, mode=0o644):
+    """Copy a file and have it on the disk before returning."""
+    checkpoint(f"copy {target}")
+    with open(source, "rb") as reader, open(target, "wb") as writer:
+        shutil.copyfileobj(reader, writer, 1 << 20)
+        writer.flush()
+        os.fsync(writer.fileno())
+    os.chmod(target, mode)
+
+
+def write_atomic(path, data, mode=0o644, sync=False):
+    """Replace a file so that a reader sees the old content or the new."""
+    path = Path(path)
+    temporary = path.with_name(path.name + ".tmp")
+    write_new(temporary, data, sync=sync, mode=mode)
+    os.chmod(temporary, mode)
+    fs_replace(temporary, path)
+    if sync:
+        fsync_dir(path.parent)
+
+
+def dump(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def read_json(path):
+    return json.loads(Path(path).read_bytes().decode("utf-8"))
+
+
+def load_json(path, default=None):
+    """A JSON file, or the default when it is missing or not JSON."""
+    try:
+        return read_json(path)
+    except (OSError, ValueError):
+        return default
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verified(path, pin):
+    """Whether a file is the very package a lock entry pins."""
+    try:
+        return os.path.getsize(path) == pin["size"] and sha256_file(path) == pin["sha256"]
+    except OSError:
+        return False
+
+
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        fs_rmtree(path)
+    else:
+        fs_unlink(path)
+
+
+def entries(folder):
+    try:
+        return sorted(Path(folder).iterdir())
+    except OSError:
+        return []
+
+
+def number(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return 0
+
+
+class FileLock:
+    """An flock, taken by polling so that the wait has an end. The code that
+    holds it can take it again."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.fd = None
+        self.depth = 0
+
+    def acquire(self, timeout):
+        if self.depth:
+            self.depth += 1
+            return True
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EAGAIN, errno.EACCES):
+                    os.close(fd)
+                    raise
+            if monotonic() >= deadline:
+                os.close(fd)
+                return False
+            sleep(0.5)
+        self.fd, self.depth = fd, 1
+        return True
+
+    def release(self):
+        if not self.depth:
+            return
+        self.depth -= 1
+        if self.depth == 0:
+            os.close(self.fd)
+            self.fd = None
+
+
+# ---------------------------------------------------------------------------
+# Lockfiles and package files
+# ---------------------------------------------------------------------------
+
+
+def canonical(package, pin):
+    """The one name a package file has everywhere. The lock's own `filename`
+    is not it: the Dial's says meticulous-dial.deb."""
+    return f"{package}_{pin['version']}_{pin['architecture']}.deb"
+
+
+def lock_problem(lock, kinds=("app", "platform")):
+    """Why a lockfile cannot be used, as (reason, text), or None when it can."""
+    if not isinstance(lock, dict):
+        return "lock_invalid", "it is not a JSON object"
+    schema = lock.get("schema")
+    if isinstance(schema, int) and not isinstance(schema, bool) and schema > LOCK_SCHEMA:
+        return "unsupported", f"its schema {schema} is newer than {LOCK_SCHEMA}"
+    if schema != LOCK_SCHEMA or isinstance(schema, bool):
+        return "lock_invalid", f"its schema is {schema!r}, not {LOCK_SCHEMA}"
+    release = lock.get("release")
+    if not isinstance(release, dict) or release.get("kind") not in kinds:
+        return "lock_invalid", f"its release is not of kind {' or '.join(kinds)}"
+    if not isinstance(release.get("version"), str) or not RELEASE_RE.match(release["version"]):
+        return "lock_invalid", "its release version is not a valid name"
+    image = lock.get("image")
+    if not isinstance(image, dict) or not isinstance(image.get("version"), str) or not image["version"].strip():
+        return "lock_invalid", "it names no platform version"
+    apps = lock.get("apps")
+    if not isinstance(apps, dict) or set(apps) != set(APPS):
+        return "lock_invalid", "it does not list exactly the seven apps"
+    for package in APPS:
+        entry = apps[package]
+        if not isinstance(entry, dict) or entry.get("packaged") is not True or entry.get("installed") is not True:
+            return "lock_invalid", f"{package} is not a packaged, installed app in it"
+        if entry.get("package", package) != package:
+            return "lock_invalid", f"the entry of {package} names another package"
+        if not isinstance(entry.get("version"), str) or not VERSION_RE.match(entry["version"]):
+            return "lock_invalid", f"{package} has no valid version"
+        if entry.get("architecture") not in ("arm64", "all"):
+            return "lock_invalid", f"{package} has architecture {entry.get('architecture')!r}"
+        if not isinstance(entry.get("sha256"), str) or not SHA256_RE.match(entry["sha256"]):
+            return "lock_invalid", f"{package} has no sha256"
+        size = entry.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            return "lock_invalid", f"{package} has no size"
+    revision = apps[BACKEND].get("db_revision")
+    if revision is not None and not (isinstance(revision, str) and DB_REVISION_RE.match(revision)):
+        return "lock_invalid", "the backend's database revision is not 12 hex digits"
+    return None
+
+
+def read_lock(path):
+    """A lockfile that can be worked with, else None."""
+    lock = load_json(path)
+    return None if lock_problem(lock) else lock
+
+
+def pins_of(lock):
+    """{package: pin}: what the journal keeps of a lockfile's entries."""
+    pins = {}
+    for package in APPS:
+        entry = lock["apps"][package]
+        pins[package] = {
+            "version": entry["version"], "architecture": entry["architecture"],
+            "sha256": entry["sha256"], "size": entry["size"],
+        }
+        if package == BACKEND:
+            pins[package]["db_revision"] = entry.get("db_revision")
+    return pins
+
+
+def lock_id_of(lock):
+    """One name for "this release on this platform with exactly these package
+    files". Two bundles with the same id install the same thing."""
+    material = {
+        "release": {"version": lock["release"]["version"], "kind": lock["release"]["kind"]},
+        "image": lock["image"]["version"].strip(),
+        "apps": {package: [entry["version"], entry["sha256"]] for package, entry in lock["apps"].items()},
+    }
+    canonical_json = json.dumps(material, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def committed_lock_id(paths):
+    lock = read_lock(paths.committed_lock)
+    return lock_id_of(lock) if lock else None
+
+
+def replaced(paths):
+    """What a transaction replaces: the committed release, as the journal
+    keeps it. None when no lockfile names one."""
+    lock = read_lock(paths.committed_lock)
+    if lock is None:
+        return None
+    return {"release": lock["release"]["version"], "apps": pins_of(lock), "lock_id": lock_id_of(lock)}
+
+
+def release_version(paths):
+    """The release the committed lock names. An image from before releases had
+    names is its own release: the platform version."""
+    lock = load_json(paths.committed_lock)
+    if isinstance(lock, dict):
+        for key in ("release", "image"):
+            version = lock[key].get("version") if isinstance(lock.get(key), dict) else None
+            if isinstance(version, str) and version.strip():
+                return version.strip()
+    return read_text(paths.image_version) or None
+
+
+def same_file(first, second):
+    """Whether two pins name the very same package file."""
+    return bool(first) and bool(second) and first.get("version") == second.get("version") \
+        and first.get("sha256") == second.get("sha256")
+
+
+def capability(paths):
+    """(capable, why not, base lock): whether this image can take app releases.
+    It can when it kept the packages it was built with, which is what a
+    release that fails is replaced with when nothing better is left."""
+    base = load_json(paths.base_lock)
+    if base is None:
+        return False, "the image keeps no lockfile of its own packages", None
+    problem = lock_problem(base)
+    if problem:
+        return False, f"the image's own lockfile cannot be used: {problem[1]}", None
+    if base["image"]["version"].strip() != read_text(paths.image_version):
+        return False, "the image's own lockfile is for another platform version", None
+    if not base["apps"][BACKEND].get("db_revision"):
+        return False, "the image's backend does not state its database revision", None
+    for package, pin in pins_of(base).items():
+        deb = paths.base_dir / canonical(package, pin)
+        try:
+            size = deb.stat().st_size
+        except OSError:
+            return False, f"the image does not keep {deb.name}", None
+        if size != pin["size"]:
+            return False, f"{deb.name} is not the size the image's lockfile says", None
+    return True, "", base
+
+
+def dpkg_observed(packages=APPS):
+    """{package: {"status", "version"}} as dpkg has it. The status is dpkg's
+    three letters, "ii " for installed and sound; "un " stands for a package
+    dpkg does not know."""
+    observed = {package: {"status": "un ", "version": ""} for package in packages}
+    done = sh(
+        ["dpkg-query", "-W", "-f=${Package}\\t${db:Status-Abbrev}\\t${Version}\\n", *packages],
+        timeout=60,
+    )  # exits 1 when it does not know one of them, and still lists the others
+    for line in done.out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0] in observed and observed[parts[0]]["status"] != "ii ":
+            observed[parts[0]] = {"status": parts[1], "version": parts[2]}
+    return observed
+
+
+def at_pin(observed, package, pin):
+    seen = observed.get(package) or {}
+    return seen.get("status") == "ii " and seen.get("version") == pin.get("version")
+
+
+def firmware_bin_version(path):
+    """The version stamped in an ESP32 application image, found the way the
+    backend finds it: in the first 256 bytes of the last DROM segment. None
+    when there is none to read."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < 24 or data[0] != 0xE9:
+        return None
+    offset, descriptor = 24, None
+    for _ in range(data[1]):
+        if offset + 8 > len(data):
+            return None
+        address, size = struct.unpack_from("<II", data, offset)
+        offset += 8
+        if 0x3C000000 <= address < 0x3D000000:
+            descriptor = data[offset:offset + min(size, 256)]
+        offset += size
+        if offset > len(data):
+            return None
+    if descriptor is None or len(descriptor) < 256:
+        return None
+    if struct.unpack_from("<I", descriptor)[0] != 0xABCD5432:
+        return None
+    try:
+        return descriptor[16:48].split(b"\0", 1)[0].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+
+def fw_parts(text):
+    parts = text.split("-")
+    release = parts[0].lower()
+    release = release[1:] if release.startswith("v") else release
+    numbers = release.split(".")
+    if numbers and all(part.isdigit() for part in numbers):
+        key = [int(part) for part in numbers]
+        while len(key) > 1 and key[-1] == 0:
+            key.pop()
+        release = tuple(key)
+    return (
+        release,
+        parts[1] if len(parts) > 1 else None,  # no commit count is not the same as "0"
+        parts[2] if len(parts) > 2 else "",
+        parts[3] if len(parts) > 3 else "",
+    )
+
+
+def fw_equal(reported, stamped):
+    """Whether the backend takes two firmware versions for the same one, and so
+    does not flash: it compares release, extra commits, sha and modifier."""
+    first = str(reported or "").strip(" \t\r\n\v\f\0")
+    second = str(stamped or "").strip(" \t\r\n\v\f\0")
+    if not first or not second:
+        return False
+    return first == second or fw_parts(first) == fw_parts(second)
+
+
+def set_matches(paths, pins, observed=None):
+    """Whether dpkg and the firmware file are at the given pins."""
+    observed = dpkg_observed() if observed is None else observed
+    for package, pin in pins.items():
+        if not at_pin(observed, package, pin):
+            return False
+    if FIRMWARE in pins and firmware_bin_version(paths.firmware_bin) != pins[FIRMWARE]["version"]:
+        return False
+    return True
+
+
+def lock_matches(paths, lock, observed):
+    """Whether the machine runs what a lockfile says, for any lockfile: one
+    from before the apps were packaged pins nothing for an app."""
+    if not isinstance(lock, dict) or not isinstance(lock.get("apps"), dict):
+        return False
+    for package in APPS:
+        entry = lock["apps"].get(package)
+        if not isinstance(entry, dict):
+            return False
+        if not entry.get("packaged"):
+            continue
+        if not at_pin(observed, package, entry):
+            return False
+        if package == FIRMWARE and firmware_bin_version(paths.firmware_bin) != entry.get("version"):
+            return False
+    return True
+
+
+def deb_fields(deb, fields):
+    """Control fields of a package file, as dpkg-deb reads them. A field the
+    package does not have is not in the answer."""
+    done = sh(["dpkg-deb", "-f", str(deb), *fields], timeout=60)
+    if not done.ok:
+        raise OSError(f"dpkg-deb cannot read {Path(deb).name}: {done.err.strip()[-200:]}")
+    if len(fields) == 1:  # dpkg-deb then prints the value alone
+        return {fields[0]: done.out.strip()} if done.out.strip() else {}
+    found, last = {}, None
+    for line in done.out.splitlines():
+        if line[:1] in (" ", "\t") and last:
+            found[last] += " " + line.strip()
+            continue
+        key, separator, value = line.partition(":")
+        last = None
+        if separator and key in fields:
+            found[key], last = value.strip(), key
+    return found
+
+
+# name[:arch] [(op version)]
+_RELATION = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9+.\-]*)(?::[A-Za-z0-9\-]+)?\s*(?:\(\s*(<<|<=|=|>=|>>)\s*([^\s()]+)\s*\))?$"
+)
+
+
+def parse_relations(text):
+    """A dependency field as a list of groups: all groups must hold, one
+    alternative of a group is enough. An alternative is (name, operator,
+    version), or None for syntax this parser does not know."""
+    groups = []
+    for group in str(text or "").split(","):
+        if not group.strip():
+            continue
+        alternatives = []
+        for alternative in group.split("|"):
+            match = _RELATION.match(alternative.strip())
+            alternatives.append(match.groups() if match else None)
+        groups.append(alternatives)
+    return groups
+
+
+def compare_versions(first, operator, second):
+    """dpkg's own comparison. None when it could not say."""
+    done = sh(["dpkg", "--compare-versions", first, operator, second], timeout=20)
+    return {0: True, 1: False}.get(done.code)
+
+
+def installed_world():
+    """What dpkg has installed: ({package: version}, {virtual name: [(provider, version or None)]})."""
+    done = sh(
+        ["dpkg-query", "-W", "-f=${Package}\\t${db:Status-Abbrev}\\t${Version}\\t${Provides}\\n"],
+        timeout=60,
+    )
+    installed, provided = {}, {}
+    for line in done.out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4 or parts[1] != "ii ":
+            continue
+        installed[parts[0]] = parts[2]
+        for group in parse_relations(parts[3]):
+            for alternative in group:
+                if alternative:
+                    provided.setdefault(alternative[0], []).append((parts[0], alternative[2]))
+    return installed, provided
+
+
+def dependency_problems(installs, to_apps):
+    """What dpkg would refuse about the packages to install, as far as it can
+    be told beforehand. `installs` is [(package, file)]. Anything unclear
+    counts as fine: dpkg has the last word, and its refusal rolls back."""
+    if not installs:
+        return []
+    installed, provided = installed_world()
+
+    def holds(relation):
+        if relation is None:
+            return True
+        name, operator, version = relation
+        if name in to_apps:  # one of the apps: it will be at its target version
+            return operator is None or compare_versions(to_apps[name]["version"], operator, version) is not False
+        if name in installed:
+            if operator is None or compare_versions(installed[name], operator, version) is not False:
+                return True
+        for _provider, has in provided.get(name, ()):
+            if operator is None or (has and compare_versions(has, operator, version) is not False):
+                return True
+        return False
+
+    def hit(relation, own):
+        if relation is None:
+            return None
+        name, operator, version = relation
+        if name in installed and name not in to_apps and name != own:
+            if operator is None or compare_versions(installed[name], operator, version) is True:
+                return name
+        if operator is None:
+            for provider, _has in provided.get(name, ()):
+                if provider not in to_apps and provider != own:
+                    return provider
+        return None
+
+    problems = []
+    for package, deb in installs:
+        fields = deb_fields(deb, ["Pre-Depends", "Depends", "Conflicts", "Breaks"])
+        for field in ("Pre-Depends", "Depends"):
+            for group in parse_relations(fields.get(field)):
+                if not any(holds(alternative) for alternative in group):
+                    wanted = " | ".join(a[0] + (f" ({a[1]} {a[2]})" if a[1] else "") for a in group if a)
+                    problems.append(f"{package} needs {wanted}")
+        for field in ("Conflicts", "Breaks"):
+            for group in parse_relations(fields.get(field)):
+                for alternative in group:
+                    other = hit(alternative, package)
+                    if other:
+                        problems.append(f"{package} cannot be installed next to {other}")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# The running system: units, the backend, the database
+# ---------------------------------------------------------------------------
+
+
+def unit_props(unit, names):
+    """Properties of a systemd unit as {name: text}; empty when systemd does not answer."""
+    argv = ["systemctl", "show", unit]
+    for name in names:
+        argv += ["-p", name]
+    props = {}
+    for line in sh(argv, timeout=30).out.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            props[key] = value
+    return props
+
+
+def unit_active(unit):
+    return sh(["systemctl", "is-active", "-q", unit], timeout=30).ok
+
+
+def runtime_masked(paths, unit):
+    try:
+        return os.readlink(paths.runtime_units / unit) == "/dev/null"
+    except OSError:
+        return False
+
+
+def units_up(paths, boot):
+    """Leave the three app units unmasked and started, whatever happened
+    before. Nothing is stopped or restarted here: a unit that runs is left
+    alone. The failsafe script does the same when this process is gone."""
+    changed = False
+    for unit in APP_UNITS:
+        if runtime_masked(paths, unit) and sh(["systemctl", "unmask", "--runtime", unit], timeout=30).ok:
+            changed = True
+    if changed:
+        sh(["systemctl", "daemon-reload"], timeout=60)
+    units = list(APP_UNITS)
+    if boot:
+        # The only unit that requires the masked ones: without it the boot is
+        # never marked good. The nightly restart unit runs at every boot and
+        # fails when it meets a masked unit.
+        units.append(RAUC_UNIT)
+        sh(["systemctl", "reset-failed", RESTART_UNIT], timeout=30)
+    for unit in units:
+        if unit_active(unit):
+            continue
+        sh(["systemctl", "reset-failed", unit], timeout=30)
+        sh(["systemctl", "start", "--no-block", unit], timeout=30)
+
+
+def backend_state():
+    """What the backend says about itself and the ESP32; None when it does not answer."""
+    status, body = http_json(SMOKE_URL, 5)
+    return body if status == 200 and isinstance(body, dict) else None
+
+
+def machine_busy():
+    """Whether the machine is doing something that stopping the apps would cut
+    short: a shot, heating, a purge. It goes by the status the ESP32 last
+    reported. A backend or an ESP32 that does not answer is no reason to wait.
+    Waiting for the click to purge after a shot counts too, for as long as it
+    lasts: the backend writes the shot's debug record only once the machine
+    is idle, and a stop loses it."""
+    state = backend_state()
+    if state is None or state.get("esp32_responding") is not True:
+        return False
+    status = state.get("machine_status")
+    return isinstance(status, str) and status.strip() not in ("", "idle")
+
+
+def wait_for_idle():
+    """Wait, a while at most, for the machine to finish what it does. False
+    when it is still busy after the wait. A machine that was busy has to stay
+    idle for IDLE_SETTLE: the backend writes the shot's debug record in the
+    background as the machine gets idle."""
+    if not machine_busy():
+        return True
+    say("the machine is busy: waiting for it")
+    deadline = monotonic() + SHOT_WAIT
+    idle_since = None
+    while True:
+        sleep(POLL)
+        if machine_busy():
+            idle_since = None
+            if monotonic() >= deadline:
+                return False
+        elif idle_since is None:
+            idle_since = monotonic()
+        elif monotonic() - idle_since >= IDLE_SETTLE:
+            return True
+
+
+def notifications_pending():
+    """Whether the Dial has, or would have, a notification on its screen."""
+    status, body = http_json(NOTIFICATIONS_URL, 5)
+    if status != 200:
+        return False
+    if isinstance(body, dict):
+        body = body.get("notifications")
+    return isinstance(body, list) and len(body) > 0
+
+
+def flashing_disabled():
+    """The user's setting that keeps the backend from flashing; None when unknown."""
+    status, body = http_json(FLASHING_URL, 5)
+    if status != 200:
+        return None
+    if isinstance(body, dict):
+        return body.get(FLASHING_SETTING) is True
+    return body is True
+
+
+def rauc_idle():
+    """Whether RAUC is installing nothing. A RAUC that does not answer is not installing."""
+    done = sh(
+        ["busctl", "--system", "--timeout=5", "get-property", "de.pengutronix.rauc", "/",
+         "de.pengutronix.rauc.Installer", "Operation"],
+        timeout=15,
+    )
+    return not done.ok or '"idle"' in done.out
+
+
+def flash_logged():
+    """Whether the backend said in the last ten minutes that it flashes the ESP32."""
+    done = sh(
+        ["journalctl", "-u", BACKEND_UNIT, "--since", f"@{clock() - FLASH_GUARD}", "-o", "cat"],
+        timeout=30,
+    )
+    return done.ok and "outdated, upgrading" in done.out
+
+
+def flashing_now():
+    """Whether a firmware flash looks to be running. A backend that reports
+    `firmware_flashing` is taken at its word: it keeps the ESP32 answering
+    with the old firmware while it writes the new one. Otherwise the ESP32
+    is silent and the backend announced a flash not long ago: an older
+    backend's flash, or the ESP32's boot right after one."""
+    state = backend_state()
+    if state is None:
+        return False
+    if state.get("firmware_flashing") is True:
+        return True
+    return state.get("esp32_responding") is False and flash_logged()
+
+
+def flash_guard():
+    """Wait for a firmware flash to end before the backend is stopped or
+    restarted: a flash that is cut short leaves the ESP32 without firmware.
+    False when one is still running after the wait."""
+    if not flashing_now():
+        return True
+    say("the backend is flashing the ESP32: waiting for it")
+    deadline = monotonic() + FLASH_GUARD
+    booted_by = None
+    while monotonic() < deadline:
+        sleep(POLL)
+        state = backend_state()
+        if state is None:
+            return True
+        if state.get("firmware_flashing") is True:
+            booted_by = None
+            continue
+        if "firmware_flashing" in state:
+            # The flash is over and the ESP32 boots the new firmware: silent a
+            # few seconds, then its boot purge. What is done next would read
+            # the first as broken and the second as busy.
+            if state.get("esp32_responding") is not False and state.get("machine_status") != "boot":
+                return True
+            booted_by = booted_by or monotonic() + FLASH_GRACE
+            if monotonic() >= booted_by:
+                return True
+            continue
+        if state.get("esp32_responding") is not False:
+            return True
+        if not flash_logged():
+            break  # the announcement is older than any flash takes
+    return False
+
+
+def wait_for_boot_restart():
+    """At every boot one unit restarts the backend and the Dial once. Wait
+    until that is over, so it does not land in what is done next."""
+    deadline = monotonic() + RESTART_UNIT_WAIT
+    while True:
+        props = unit_props(RESTART_UNIT, ["ActiveState", "Job"])
+        queued = props.get("Job", "") not in ("", "0")
+        if props.get("ActiveState") != "activating" and not queued:
+            return True
+        if monotonic() >= deadline:
+            return False
+        sleep(POLL)
+
+
+def db_revision(paths):
+    """The revision the shot history database is at. None when there is no
+    database to speak of: the backend then creates one at its own revision.
+    DbBusy when it stays locked, a Refusal when it cannot be read."""
+    path = paths.history_db
+    if not path.is_file():
+        return None
+    import sqlite3  # here, so that a system without it can still report its status
+
+    def query(uri):
+        connection = sqlite3.connect(uri, uri=True, timeout=DB_TIMEOUT)
+        try:
+            row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+        finally:
+            connection.close()
+        return None if row is None or row[0] is None else str(row[0])
+
+    def kind_of(error):
+        text = str(error).lower()
+        if "locked" in text or "busy" in text:
+            return "busy"
+        if "no such table" in text or "not a database" in text or "malformed" in text:
+            return "none"
+        if "unable to open" in text or "readonly" in text or "read-only" in text:
+            return "open"
+        return "error"
+
+    uri = "file:" + urllib.parse.quote(str(path)) + "?mode=ro"
+    for _ in range(DB_TRIES):
+        try:
+            return query(uri)
+        except sqlite3.Error as error:
+            kind = kind_of(error)
+            if kind == "open":
+                # A database in WAL mode that nobody has open cannot be read
+                # read-only; it can as a file nobody writes.
+                try:
+                    return query(uri + "&immutable=1")
+                except sqlite3.Error as second:
+                    kind = kind_of(second)
+                    if kind == "open" and not path.is_file():
+                        return None
+            if kind == "none":
+                return None
+            if kind != "busy":
+                raise Refusal(
+                    "db_revision", "The shot database cannot be read, so the update is not installed.",
+                    detail="db_unreadable",
+                ) from error
+    raise DbBusy()
+
+
+def smoke_run(paths, result_file):
+    """One evaluation of the machine's smoke checks, published nowhere and
+    reported to nobody. None when the report did not give a result."""
+    fs_unlink(result_file)
+    done = sh(
+        [PYTHON, str(paths.smoke_report), "--boot", "--no-publish", "--timeout", "0",
+         "--result-file", str(result_file)],
+        timeout=SMOKE_CALL_TIMEOUT, env={"METICULOUS_SMOKE_SENTRY_DSN": ""},
+    )
+    result = load_json(result_file) if done.ok else None
+    if not isinstance(result, dict) or not isinstance(result.get("checks"), dict):
+        return None
+    version = result.get("firmware_version")
+    return {
+        "checks": {name: result["checks"].get(name) is True for name in SMOKE_CHECKS},
+        "firmware_version": version if isinstance(version, str) and version else None,
+    }
+
+
+def service_plan(packages):
+    """Which services installing these packages stops before dpkg and starts
+    or restarts after it."""
+    stop, restart = set(), set()
+    for package in packages:
+        if package in (BACKEND, FIRMWARE):
+            # New firmware files only land while the backend is down: it flashes
+            # what it finds when it starts, and exactly one start follows.
+            stop.add(BACKEND_UNIT)
+            restart.update((DIAL_UNIT, BACKEND_UNIT))
+        elif package == DIAL:
+            restart.add(DIAL_UNIT)  # dpkg does not stop it: the old process keeps the screen
+        elif package == WATCHER:
+            restart.add(WATCHER_UNIT)
+    return {
+        "stop": [unit for unit in (BACKEND_UNIT,) if unit in stop],
+        "restart": [unit for unit in (DIAL_UNIT, WATCHER_UNIT, BACKEND_UNIT) if unit in restart],
+    }
+
+
+def no_baseline():
+    """What to compare against when the machine could not be looked at before
+    the change: everything counts as having worked."""
+    return {
+        "source": "none", "checks": {name: True for name in SMOKE_CHECKS},
+        "units": {unit: True for unit in APP_UNITS}, "firmware_version": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Journal
+# ---------------------------------------------------------------------------
+
+
+def empty_record(slot, seq=0):
+    return {
+        "schema": JOURNAL_SCHEMA, "rev": 0, "slot": slot, "seq": seq,
+        "active": None, "staged": None, "history": [], "bad": {},
+    }
+
+
+def tx_sound(tx):
+    """Whether a transaction has what every reader of it relies on. More may
+    be in it: copies of this tool from other releases add fields."""
+    if not isinstance(tx, dict):
+        return False
+    if not isinstance(tx.get("id"), str) or not TX_ID_RE.match(tx["id"]):
+        return False
+    if not isinstance(tx.get("lock_id"), str) or not SHA256_RE.match(tx["lock_id"]):
+        return False
+    if not isinstance(tx.get("state"), str) or not isinstance(tx.get("step"), (str, type(None))):
+        return False
+    to = tx.get("to")
+    if not isinstance(to, dict) or not isinstance(to.get("release"), str) or not isinstance(to.get("apps"), dict):
+        return False
+    for package in APPS:
+        pin = to["apps"].get(package)
+        if not isinstance(pin, dict) or pin.get("architecture") not in ("arm64", "all"):
+            return False
+        if not isinstance(pin.get("version"), str) or not VERSION_RE.match(pin["version"]):
+            return False
+        if not isinstance(pin.get("sha256"), str) or not isinstance(pin.get("size"), int):
+            return False
+    return all(isinstance(tx.get(key), dict) for key in ("attempts", "times", "installer"))
+
+
+def sound(record):
+    """Whether what a journal file holds can be worked with."""
+    if not isinstance(record, dict) or record.get("schema") != JOURNAL_SCHEMA:
+        return False
+    for key in ("rev", "seq"):
+        if not isinstance(record.get(key), int) or isinstance(record[key], bool):
+            return False
+    if not isinstance(record.get("history"), list) or not isinstance(record.get("bad"), dict):
+        return False
+    return all(record.get(key) is None or tx_sound(record[key]) for key in ("active", "staged"))
+
+
+def new_transaction(tx_id, lock_id, origin, lock, installer_sha, stage_baseline):
+    return {
+        "id": tx_id, "lock_id": lock_id, "origin": origin, "trigger": None,
+        "state": "staged", "step": None, "resume": None,
+        "installer": {"api": INSTALLER_API, "sha256": installer_sha},
+        "to": {
+            "release": lock["release"]["version"], "platform": lock["image"]["version"].strip(),
+            "apps": pins_of(lock),
+        },
+        "stage_baseline": stage_baseline,
+        "from": None, "observed": None, "plan": None, "rollback": None, "db": None,
+        "firmware": None, "services": None, "baseline": None, "smoke": None,
+        "attempts": {"install": 0, "verify": 0, "run": 0, "rollback": 0, "delegate": 0},
+        "boot_id": None, "installed_mono": None,
+        "times": {"staged": clock(), "started": None, "installed": None, "finished": None},
+        "error": None,
+    }
+
+
+def supersede(record, key, reason, message, paths=None):
+    """Move the staged or the active transaction to history: something took its
+    place. With paths, one that never installed keeps the committed release as
+    what it waited to replace."""
+    tx = record.get(key)
+    if tx is None:
+        return None
+    if paths is not None:
+        stop_waiting(paths, tx)
+    tx.update(state="superseded", step=None, resume=None)
+    tx["error"] = make_error(reason, message, code=0)
+    tx.setdefault("times", {})["finished"] = clock()
+    record["history"].append(tx)
+    record[key] = None
+    return tx
+
+
+def stop_waiting(paths, tx):
+    """A transaction that never installed ends: what it waited to replace is
+    the release committed now, whatever copy of this tool committed it."""
+    over = replaced(paths)
+    if not isinstance(tx.get("from"), dict) and over is not None:
+        tx["over"] = over
+
+
+def waits_over(paths, record):
+    """A transaction ended: what waits now replaces the committed release as
+    that one left it. A commit, or a way back to the image, changes it."""
+    waiting = record.get("staged")
+    over = replaced(paths)
+    if waiting is not None and over is not None:
+        waiting["over"] = over
+
+
+def one_step_behind(record, paths):
+    """Make a record of the previous generation safe to go on from. One write
+    was lost, so the transaction may be one step further than it says."""
+    record["seq"] += 1  # the lost write may have given an id away
+    tx = record.get("active")
+    if tx is None:
+        return record
+    state, step = tx.get("state"), tx.get("step")
+    tx["resume"] = None
+    if state == "applying" and step == "prepare":
+        pass  # whatever came next, no package was touched: preparing again finds out
+    elif state in ("applying", "verifying"):
+        came_from = (tx.get("from") or {}).get("lock_id")
+        if came_from != tx.get("lock_id") and committed_lock_id(paths) == tx.get("lock_id"):
+            # Only the commit writes the release's lock: the verdict had passed.
+            tx["state"], tx["step"] = "committing", None
+        else:
+            tx["state"], tx["step"] = "applying", "install"
+    elif state == "rolling_back":
+        tx["step"] = "install"
+    return record
+
+
+class Journal:
+    """The record of this slot's transactions and the only truth about them.
+    A power cut leaves the record of before a write or the one after, never
+    half of one."""
+
+    def __init__(self, paths, slot, wait):
+        self.paths, self.slot, self.wait = paths, slot, wait
+        self.folder = paths.slot_dir(slot)
+        self.main = self.folder / "journal.json"
+        self.prev = self.folder / "journal.json.prev"
+        self.reserve = self.folder / "reserve.bin"
+        self.fallback = paths.journal_fallback
+        self.lock = FileLock(paths.journal_lock)
+        self.main_good = False  # the file in place is worth keeping as the previous generation
+        self.degraded = False   # journal.json cannot be written: records go to the root filesystem
+        self.memory = None      # nor can that: the newest record only lives here
+        self.restored = False   # a lost journal was replaced by a transaction that puts a release back
+        self.last_errno = None
+
+    @contextlib.contextmanager
+    def locked(self, timeout=None):
+        if not self.lock.acquire(self.wait if timeout is None else timeout):
+            raise LockTimeout("journal.lock stayed held")
+        try:
+            yield
+        finally:
+            self.lock.release()
+
+    @staticmethod
+    def load(path):
+        """(record, state) of one file; the state is "ok", "missing" or "bad"."""
+        try:
+            raw = Path(path).read_bytes()
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "bad"
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return None, "bad"
+        return (record, "ok") if sound(record) else (None, "bad")
+
+    def peek(self):
+        """The best record there is, for readers that must not change a thing."""
+        if self.memory is not None:
+            return copy.deepcopy(self.memory)
+        found = [record for record in (self.load(self.main)[0], self.load(self.fallback)[0]) if record is not None]
+        if found:
+            return max(found, key=lambda record: record["rev"])
+        prev, _ = self.load(self.prev)
+        if prev is not None:
+            return one_step_behind(prev, self.paths)
+        return empty_record(self.slot)
+
+    def read(self):
+        """The record to work on, repaired where it has to be. The caller holds
+        the journal lock."""
+        if self.memory is not None:
+            return copy.deepcopy(self.memory)
+        main, main_state = self.load(self.main)
+        other, other_state = self.load(self.fallback)
+        if other_state == "bad":
+            fs_unlink(self.fallback)
+        self.main_good = main is not None
+        if other is not None:
+            if main is not None and main["rev"] >= other["rev"]:
+                fs_unlink(self.fallback)
+                self.degraded = False
+                return main
+            # The newer record is the one on the root filesystem: bring it home.
+            if main_state == "bad":
+                self.set_aside(prev=False)
+            if self.write_main(other, retry=False):
+                fs_unlink(self.fallback)
+                self.degraded = False
+            else:
+                self.degraded = True
+            return other
+        self.degraded = False
+        if main is not None:
+            return main
+
+        prev, prev_state = self.load(self.prev)
+        if prev is not None:
+            say("journal.json is gone or unreadable: going on from the generation before it")
+            if main_state == "bad":
+                self.set_aside(prev=False)
+            record = one_step_behind(prev, self.paths)
+            self.write(record)
+            return record
+        if "bad" in (main_state, prev_state) or self.used_before():
+            say("the journal is lost: starting a new one")
+            self.set_aside()
+            # Ids must never come again: the backend remembers the ones it asked about.
+            record = empty_record(self.slot, seq=clock())
+            restore_after_loss(self.paths, self.slot, record)
+            self.restored = record["active"] is not None
+        else:
+            record = empty_record(self.slot)
+        self.write(record)
+        return record
+
+    def used_before(self):
+        """Whether this slot's folder ever had a journal: staging leaves these."""
+        if self.reserve.exists() or any(self.folder.glob("journal.json*.corrupt.*")):
+            return True
+        return any(entries(self.folder / name) for name in ("tx", "cache"))
+
+    def set_aside(self, prev=True):
+        """Keep unreadable journal files for whoever looks into it, the newest few."""
+        stamp = clock()
+        for path in (self.main, self.prev) if prev else (self.main,):
+            if os.path.lexists(path):
+                fs_replace(path, path.with_name(f"{path.name}.corrupt.{stamp}"))
+        self.main_good = False
+        for family in ("journal.json.corrupt.*", "journal.json.prev.corrupt.*"):
+            kept = sorted(self.folder.glob(family), key=lambda path: number(path.name.rsplit(".", 1)[-1]))
+            for old in kept[:-CORRUPT_KEPT]:
+                fs_unlink(old)
+
+    def write(self, record, fallback=True):
+        """Store the record as the next generation. True when it is on a disk.
+        Without `fallback` a write that cannot go where it belongs is given
+        up, and the record on disk stays the one of before."""
+        record["schema"], record["slot"] = JOURNAL_SCHEMA, self.slot
+        record["rev"] = int(record.get("rev") or 0) + 1
+        del record["history"][:-HISTORY_MAX]
+        if not self.degraded and self.memory is None:
+            if self.write_main(record):
+                return True
+            if fallback:
+                say("journal.json cannot be written: recording on the root filesystem instead")
+        if not fallback:
+            record["rev"] -= 1
+            return False
+        self.degraded = True
+        try:
+            self.fallback.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_atomic(self.fallback, dump(record), mode=0o600, sync=True)
+            self.memory = None
+            return True
+        except OSError as error:
+            say(f"the root filesystem does not take the record either ({error}): going on from memory")
+            self.memory = copy.deepcopy(record)
+            return False
+
+    def write_main(self, record, retry=True):
+        data = dump(record)
+        deadline = monotonic() + (JOURNAL_RETRY if retry else 0)
+        reserve_spent = False
+        while True:
+            try:
+                self.put(data)
+                self.main_good = True
+                return True
+            except OSError as error:
+                self.last_errno = error.errno
+                if error.errno == errno.ENOSPC and not reserve_spent:
+                    reserve_spent = True
+                    if self.reserve.exists():
+                        with contextlib.suppress(OSError):
+                            fs_unlink(self.reserve)
+                        continue
+                if monotonic() >= deadline:
+                    say(f"journal.json could not be written: {error}")
+                    return False
+                sleep(JOURNAL_RETRY_EVERY)
+
+    def put(self, data):
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        new = self.main.with_name("journal.json.new")
+        write_new(new, data, sync=True, mode=0o600)
+        if self.main_good and self.main.exists():
+            # The file in place becomes the previous generation: a hardlink, so
+            # that there is no instant without a journal.json.
+            link = self.prev.with_name("journal.json.prev.new")
+            fs_unlink(link)
+            fs_link(self.main, link)
+            fs_replace(link, self.prev)
+            # A rename onto another name of the same file does nothing: that
+            # is what it finds when an earlier try of this write got this far.
+            fs_unlink(link)
+        fs_replace(new, self.main)
+        fsync_dir(self.folder)
+
+    def ensure_reserve(self):
+        """Keep a megabyte aside that a journal write can free on a full disk."""
+        try:
+            if self.reserve.stat().st_size == RESERVE_BYTES:
+                return
+        except OSError:
+            pass
+        try:
+            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_new(self.reserve, b"\0" * RESERVE_BYTES, sync=False, mode=0o600)
+        except OSError:
+            with contextlib.suppress(OSError):
+                fs_unlink(self.reserve)
+
+
+def restore_after_loss(paths, slot, record):
+    """The journal is gone, and with it what was being installed. When the
+    packages are no longer the committed release, record a transaction that
+    puts a release back; whoever reads the record next carries it out."""
+    observed = dpkg_observed()
+    committed = read_lock(paths.committed_lock)
+    cache = paths.slot_dir(slot) / "cache"
+    kept = cache_names(paths, committed) if committed is not None else set()
+    for entry in entries(cache):
+        if entry.name not in kept:
+            remove(entry)
+    if committed is not None and set_matches(paths, pins_of(committed), observed):
+        return
+    capable, _why, base = capability(paths)
+    if not capable:
+        return  # nothing here to put a release back from
+    stamped = firmware_bin_version(paths.firmware_bin)
+    target = lock = pins = plan = None
+    if committed is not None:
+        pins = pins_of(committed)
+        wrong = [
+            package for package in APPS
+            if not at_pin(observed, package, pins[package])
+            or (package == FIRMWARE and stamped != pins[package]["version"])
+        ]
+        plan = rollback_entries(paths, [cache], wrong, pins)
+        target, lock = "from", committed
+    if plan is None:
+        pins = pins_of(base)
+        plan = rollback_entries(paths, [], APPS, pins)
+        target, lock = "base", base
+    if plan is None:
+        return
+    record["seq"] += 1
+    lock_id = lock_id_of(lock)
+    tx = new_transaction(f"{record['seq']}-{lock_id[:12]}", lock_id, "recovery", lock, None, None)
+    release = lock["release"]["version"]
+    tx.update(
+        state="rolling_back", step="install", plan=[],
+        observed=dict(observed, firmware_file=stamped),
+        rollback={
+            "target": target, "fallback": "base" if target == "from" else None, "tried": [],
+            "release": release, "plan": plan,
+        },
+        db={"current": None, "target": None, "migration": "none"},
+        firmware={
+            "changed": False, "pinned": pins[FIRMWARE]["version"], "flashing_disabled": None,
+            "reported": None, "result": None,
+        },
+        services=service_plan([]),
+        baseline=no_baseline(),
+        boot_id=boot_id(),
+        error=make_error("journal_lost", "The update journal was lost, so the installed release is put back."),
+    )
+    tx["from"] = {"release": release, "apps": pins, "lock_id": lock_id}
+    tx["times"]["started"] = clock()
+    record["active"] = tx
+    say(f"the installed packages are not release {release}: putting it back")
+
+
+# ---------------------------------------------------------------------------
+# Status, events, the slot's folder
+# ---------------------------------------------------------------------------
+
+
+class Context:
+    """What one invocation works with: the paths, the slot, its journal."""
+
+    def __init__(self, paths, slot, kind, trigger=None, budget=None):
+        self.paths = paths
+        self.slot = slot
+        self.kind = kind  # "stage", "boot", "run" or "status": picks the waits
+        self.trigger = trigger
+        self.journal = Journal(paths, slot, JOURNAL_LOCK_WAIT[kind]) if slot else None
+        self.folder = paths.slot_dir(slot) if slot else None
+        # The boot unit holds up the start of the apps: it has this long.
+        self.deadline = monotonic() + budget if budget is not None else None
+        self.apply_fd = None    # the apply lock this invocation runs under
+        self.changed = False    # a state changed: hawkBit's copy of it is out of date
+        self.bus_down = False
+        self.handoff = False    # True on the @boot run taking over a boot unit's resume="verify"
+
+    def tx_dir(self, tx_id):
+        return self.folder / "tx" / tx_id
+
+    def write_status(self, record, blocked=KEEP):
+        """Rewrite status.json, the copy of the journal other programs read."""
+        try:
+            if blocked is KEEP:
+                # What kept the waiting release from being installed stays
+                # true until a run says otherwise.
+                blocked, before = None, load_json(self.paths.status)
+                waiting = record["staged"] if record["active"] is None else None
+                if waiting is not None and isinstance(before, dict) and isinstance(before.get("transaction"), dict):
+                    if before["transaction"].get("id") == waiting["id"]:
+                        blocked = before.get("blocked")
+            status = build_status(self.paths, self.slot, record, blocked)
+            self.paths.run_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            write_atomic(self.paths.status, dump(status), mode=0o644)
+            return status
+        except OSError as error:
+            say(f"status.json could not be written: {error}")
+            return None
+
+    def event(self, name):
+        """Tell whoever listens that the state changed. They read status.json;
+        the signal only says when."""
+        self.changed = True
+        if self.bus_down:
+            return
+        done = sh(
+            ["busctl", "--system", "emit", "/handlers/AppUpdate", "com.Meticulous.Handler.AppUpdate",
+             "StateChanged", "s", name],
+            timeout=5 if self.kind == "boot" else 10,
+        )
+        if not done.ok and self.kind == "boot":
+            self.bus_down = True  # no bus this early: the boot's time is not spent asking again
+
+    def publish(self):
+        """Have the machine's attributes sent to hawkBit now, not at the next hour."""
+        self.changed = False
+        sh(["systemctl", "start", "--no-block", ATTRIBUTES_UNIT], timeout=30)
+
+
+def announce_restore(ctx):
+    """Tell whoever listens when repairing the journal has made a transaction."""
+    if ctx.journal.restored:
+        ctx.journal.restored = False
+        ctx.event("rolling_back")
+
+
+def differs(first, second):
+    return not same_file(first, second)
+
+
+def summarize(tx, committed, current=True):
+    """A transaction as status.json shows it. current says that the committed
+    lock is of the root filesystem the slot's journal is about."""
+    to = tx.get("to") or {}
+    to_apps = to.get("apps") or {}
+    came_from = tx.get("from")
+    if not isinstance(came_from, dict):
+        # Never installed: one that waits replaces the release committed now,
+        # one that ended is compared with what it waited to replace. A
+        # journal from before `over` has only the committed lock to go by,
+        # until reset_slot sets `over` to None: a new image came.
+        committed = committed if current else None
+        if "over" in tx and (tx.get("state") != "staged" or committed is None):
+            came_from = tx["over"]
+        elif committed is not None:
+            came_from = {"release": committed["release"]["version"], "apps": pins_of(committed)}
+    if isinstance(came_from, dict):
+        from_release, from_apps = came_from.get("release"), came_from.get("apps") or {}
+        changes = [
+            {"package": package, "from": (from_apps.get(package) or {}).get("version"),
+             "to": to_apps[package].get("version")}
+            for package in APPS
+            if isinstance(to_apps.get(package), dict) and differs(from_apps.get(package), to_apps[package])
+        ]
+    else:
+        from_release, changes = None, []  # not known what it would change
+    services = tx.get("services")
+    if not isinstance(services, dict):
+        services = service_plan([change["package"] for change in changes])
+    touched = list(services.get("stop") or []) + list(services.get("restart") or [])
+    firmware = tx.get("firmware") if isinstance(tx.get("firmware"), dict) else {}
+    smoke = tx.get("smoke") if isinstance(tx.get("smoke"), dict) else {}
+    times = tx.get("times") if isinstance(tx.get("times"), dict) else {}
+    changed = firmware.get("changed")
+    if changed is None:
+        changed = any(change["package"] == FIRMWARE for change in changes)
+    return {
+        "id": tx.get("id"), "origin": tx.get("origin"), "trigger": tx.get("trigger"),
+        "from_release": from_release, "to_release": to.get("release"),
+        "changes": changes,
+        "restarts": [unit for unit in (BACKEND_UNIT, DIAL_UNIT, WATCHER_UNIT) if unit in touched],
+        "firmware": {"changed": bool(changed), "result": firmware.get("result")},
+        "smoke": {"status": smoke.get("status"), "failed_checks": list(smoke.get("failed_checks") or [])},
+        "staged_at": times.get("staged"), "started_at": times.get("started"),
+        "finished_at": times.get("finished"),
+        "error": tx.get("error"),
+    }
+
+
+def shown_transaction(record):
+    """The transaction a reader cares about: the one at work, else the one
+    waiting, else the last one that ended."""
+    if record is None:
+        return None
+    return record["active"] or record["staged"] or (record["history"][-1] if record["history"] else None)
+
+
+def build_status(paths, slot, record, blocked, observed=None):
+    observed = dpkg_observed() if observed is None else observed
+    committed = read_lock(paths.committed_lock)
+    tx = shown_transaction(record)
+    if not isinstance(tx, dict):
+        tx = None
+    return {
+        "schema": STATUS_SCHEMA, "updated_at": clock(), "slot": slot,
+        # Without a slot there is nowhere to keep a journal.
+        "capable": bool(slot) and capability(paths)[0],
+        "platform": read_text(paths.image_version) or None,
+        "release": release_version(paths),
+        "release_match": lock_matches(paths, load_json(paths.committed_lock), observed),
+        "state": tx.get("state", "none") if tx else "none",
+        "step": tx.get("step") if tx else None,
+        "blocked": blocked,
+        "transaction": summarize(tx, committed, slot_current(paths, slot)) if tx else None,
+    }
+
+
+def slot_current(paths, slot):
+    """Whether the slot's folder is about the root filesystem that runs: not
+    so after a full image, until slot_identity has been through it."""
+    marker = load_json(paths.slot_dir(slot) / "slot.json") if slot else None
+    token = read_text(paths.slot_token)
+    return isinstance(marker, dict) and bool(TOKEN_RE.match(token)) and marker.get("token") == token
+
+
+def attribute_text(value):
+    """A value hawkBit keeps: never empty, never longer than it allows."""
+    text = re.sub(r"[^A-Za-z0-9_.,:@+~-]", "_", str(value if value is not None else ""))[:128]
+    return text or "none"
+
+
+def version_attribute(seen):
+    status = (seen or {}).get("status", "un ")
+    if status == "ii ":
+        return attribute_text((seen or {}).get("version"))
+    # Nothing of it is unpacked: dpkg never had it, or only its configuration is left.
+    return "missing" if status[1:2] in ("n", "c") else "broken"
+
+
+def error_attribute(error):
+    """`reason` or `reason:detail`, made of keys only: no sentence, no path."""
+    if not isinstance(error, dict) or not error.get("reason"):
+        return "none"
+    detail = error.get("detail")
+    if isinstance(detail, (list, tuple)):
+        detail = ",".join(str(part) for part in detail)
+    return attribute_text(f"{error['reason']}:{detail}" if detail else error["reason"])
+
+
+def last_verification(record):
+    """(status, failed checks) of the last check of the packages that are
+    installed now: the one of the last release that was installed, or of what
+    was put back when the last one failed."""
+    for tx in reversed(record["history"] if record else []):
+        if not isinstance(tx, dict):
+            continue
+        state = tx.get("state")
+        if state == "applied":
+            verdict = tx.get("smoke")
+        elif state == "rolled_back":
+            verdict = (tx.get("rollback") or {}).get("verify")
+        elif state == "failed":
+            return None, []  # nobody checked what is installed now
+        else:
+            continue  # refused or superseded: the packages were not touched
+        if not isinstance(verdict, dict) or verdict.get("status") not in ("pass", "fail"):
+            return None, []
+        return verdict["status"], list(verdict.get("failed_checks") or [])
+    return None, []
+
+
+def build_attributes(paths, slot, record):
+    """What hawkBit is told about the release this machine runs and its last update."""
+    observed = dpkg_observed()
+    status = build_status(paths, slot, record, None, observed)
+    tx = shown_transaction(record)
+    tx = tx if isinstance(tx, dict) else {}
+    shown = status["transaction"] or {}
+    times = [value for value in (tx.get("times") or {}).values() if isinstance(value, int)]
+    changed_at = "none"
+    if times:
+        changed_at = datetime.fromtimestamp(max(times), timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    smoke_status, smoke_failed = last_verification(record)
+    truth = {True: "true", False: "false"}
+    attributes = {
+        "release_version": attribute_text(status["release"] or "unknown"),
+        "release_match": truth[bool(status["release_match"])],
+        "app_update_capable": truth[bool(status["capable"])],
+        "app_update_state": attribute_text(status["state"]),
+        "app_update_target": attribute_text(shown.get("to_release")),
+        "app_update_from": attribute_text(shown.get("from_release")),
+        "app_update_at": changed_at,
+        "app_update_trigger": tx.get("trigger") if tx.get("trigger") in TRIGGERS else "none",
+        "app_update_origin": attribute_text(tx.get("origin")),
+        "app_update_firmware": attribute_text((tx.get("firmware") or {}).get("result")),
+        "app_update_error": error_attribute(tx.get("error")),
+        "app_smoke_status": smoke_status or "none",
+        "app_smoke_failed_checks": attribute_text(",".join(smoke_failed)),
+    }
+    for package in APPS:
+        key = "app_" + package[len("meticulous-"):].replace("-", "_") + "_version"
+        attributes[key] = version_attribute(observed.get(package))
+    return attributes
+
+
+def clear_incoming(folder):
+    """Remove what a handler that died left behind. One that is still at work
+    holds a lock on its folder."""
+    for entry in entries(Path(folder) / "incoming"):
+        try:
+            fd = os.open(entry / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            remove(entry)
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            remove(entry)
+        finally:
+            os.close(fd)
+
+
+def cleanup(ctx, record):
+    """Remove the release folders the journal does not name. The caller holds
+    the journal lock: a handler names its folder under the same lock."""
+    named = {tx["id"] for tx in (record["active"], record["staged"]) if tx}
+    for entry in entries(ctx.folder / "tx"):
+        if entry.name not in named:
+            remove(entry)
+    clear_incoming(ctx.folder)
+
+
+def reset_slot(ctx):
+    """Forget what the folder says about a root filesystem that is gone. The
+    history stays: it is what happened on this slot."""
+    journal = ctx.journal
+    record = journal.read()
+    # Without paths: the committed lock is the new image's, not what they replaced.
+    gone = [
+        supersede(record, key, "slot_rewritten", "The system this update was for has been replaced.")
+        for key in ("staged", "active")
+    ]
+    for tx in record["history"]:
+        if isinstance(tx, dict) and not isinstance(tx.get("from"), dict):
+            # Written before `over` was: the committed lock is the new image's
+            # now, not what it waited to replace.
+            tx.setdefault("over", None)
+    record["bad"] = {}
+    journal.write(record)
+    for name in ("tx", "cache"):
+        fs_rmtree(journal.folder / name)
+    clear_incoming(journal.folder)
+    if any(gone):
+        ctx.event("superseded")
+    say("this slot holds a new system: what was kept for the previous one is dropped")
+
+
+def slot_identity(ctx):
+    """Make sure this slot's folder on the shared partition is about the root
+    filesystem that runs. A full image writes a new one under the same slot
+    name, and with it other packages than the folder's journal and cache
+    describe. The root filesystem carries a token the folder mirrors. The
+    caller holds the journal lock."""
+    paths = ctx.paths
+    folder = ctx.folder
+    token = read_text(paths.slot_token)
+    marker = load_json(folder / "slot.json")
+    mirrored = marker.get("token") if isinstance(marker, dict) else None
+    known = bool(TOKEN_RE.match(token))
+    if known and mirrored == token:
+        return "same"
+    if not known:
+        # No token: this root filesystem has never been here before.
+        token = secrets.token_hex(16)
+        fs_mkdir(paths.state_dir)
+        write_atomic(paths.slot_token, (token + "\n").encode("ascii"), mode=0o600, sync=True)
+    existed = folder.is_dir()
+    fs_mkdir(paths.tree)
+    fs_mkdir(folder)
+    outcome = "marker"
+    if existed and (not known or mirrored is not None):
+        reset_slot(ctx)
+        outcome = "reset"
+    elif not existed:
+        outcome = "first"
+    slot_json = {
+        "schema": 1, "token": token, "platform": read_text(paths.image_version),
+        "build_date": read_text(paths.build_date),
+    }
+    write_atomic(folder / "slot.json", dump(slot_json), mode=0o600, sync=True)
+    return outcome
+
+
+def note_booted(ctx, booted=None):
+    current = {"slot": ctx.slot, "boot_id": boot_id()}
+    if isinstance(booted, dict) and all(booted.get(key) == value for key, value in current.items()):
+        return
+    fs_mkdir(ctx.paths.tree)
+    write_atomic(ctx.paths.booted, dump(dict(current, schema=1, at=clock())), mode=0o600, sync=True)
+
+
+def slot_switch(ctx, record):
+    """At boot: a release that waited while the machine ran its other system
+    is stale. One that was being installed is still recovered: dpkg may be
+    half done."""
+    booted = load_json(ctx.paths.booted)
+    before = booted.get("slot") if isinstance(booted, dict) else None
+    if before is not None and before != ctx.slot and record["staged"] is not None:
+        gone = supersede(
+            record, "staged", "slot_switched", "The machine ran its other system since this update arrived.",
+            ctx.paths,
+        )
+        ctx.journal.write(record)
+        ctx.write_status(record, blocked=None)
+        fs_rmtree(ctx.tx_dir(gone["id"]))
+        ctx.event("superseded")
+        say("the machine ran its other system meanwhile: the waiting release is dropped")
+    note_booted(ctx, booted)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# What a release needs from the machine: sources, database, a way back, room
+# ---------------------------------------------------------------------------
+
+
+def cache_names(paths, lock):
+    """The package files the cache holds for a lockfile: the pinned ones the
+    image does not keep itself."""
+    base = read_lock(paths.base_lock)
+    kept = pins_of(base) if base else {}
+    return {
+        canonical(package, pin) for package, pin in pins_of(lock).items()
+        if pin["sha256"] != (kept.get(package) or {}).get("sha256")
+    }
+
+
+def resolve_source(paths, cache, payload, package, pin, held, observed, stamped):
+    """Where a pinned package comes from, as (action, source, file), or None
+    when the machine cannot get it. `held` is the committed lock's pin."""
+    # Installed counts only when the committed lock names this very file: dpkg
+    # knows a version, not which build of it, and the firmware files can be
+    # rewritten behind its back.
+    if same_file(held, pin) and at_pin(observed, package, pin) \
+            and (package != FIRMWARE or stamped == pin["version"]):
+        return "skip", "installed", None
+    name = canonical(package, pin)
+    if payload is not None:
+        candidate = Path(payload) / name
+        if candidate.is_file() and verified(candidate, pin):
+            return "install", "payload", candidate
+    candidate = Path(cache) / name
+    if candidate.is_file():
+        if verified(candidate, pin):
+            return "install", "cache", candidate
+        if not (held and canonical(package, held) == name):
+            fs_unlink(candidate)  # not what its name says, and nothing installed goes back to it
+    candidate = paths.base_dir / name
+    if candidate.is_file() and verified(candidate, pin):
+        return "install", "base", candidate
+    return None
+
+
+def build_plan(paths, cache, payload, to_apps, held, observed, stamped):
+    plan = []
+    for package in APPS:
+        pin = to_apps[package]
+        found = resolve_source(paths, cache, payload, package, pin, (held or {}).get(package), observed, stamped)
+        if found is None:
+            raise Refusal(
+                "source_missing",
+                f"The update does not bring {package} {pin['version']} and the machine does not have it.",
+                detail=package,
+            )
+        action, source, file = found
+        plan.append({"package": package, "action": action, "source": source, "file": str(file) if file else None})
+    return plan
+
+
+def install_names(plan):
+    return [entry["package"] for entry in plan or [] if entry.get("action") == "install"]
+
+
+def rollback_entries(paths, folders, packages, pins):
+    """The plan that puts packages back at the given pins, from the given
+    folders or the image's own packages. None when one has no source."""
+    plan = []
+    for package in APPS:
+        if package not in packages:
+            continue
+        pin = pins[package]
+        name = canonical(package, pin)
+        for source, folder in [("cache", folder) for folder in folders] + [("base", paths.base_dir)]:
+            candidate = Path(folder) / name
+            if candidate.is_file() and verified(candidate, pin):
+                plan.append({"package": package, "action": "install", "source": source, "file": str(candidate)})
+                break
+        else:
+            return None
+    return plan
+
+
+def rollback_choice(paths, folders, installs, to_apps, committed, base, db_current, db_known):
+    """What to put back when the release fails, decided before anything
+    changes: the committed release first, the image's own release second.
+    `db_known` is None when nobody could ask the database and the question
+    comes again before the install."""
+
+    def allowed(pins):
+        # A backend only runs on the database revision it was built for, and
+        # nothing here can take the database to another one.
+        if same_file(pins[BACKEND], to_apps[BACKEND]) or db_known is None:
+            return True
+        return db_known and (db_current is None or pins[BACKEND].get("db_revision") == db_current)
+
+    options = []
+    if committed is not None:
+        pins = pins_of(committed)
+        plan = rollback_entries(paths, folders, installs, pins) if allowed(pins) else None
+        if plan is not None:
+            options.append(("from", committed["release"]["version"], plan))
+    pins = pins_of(base)
+    plan = rollback_entries(paths, [], APPS, pins) if allowed(pins) else None
+    if plan is not None:
+        options.append(("base", base["release"]["version"], plan))
+    if not options:
+        raise Refusal(
+            "rollback_impossible",
+            "The machine could not return to a working version if this update failed, so it is not installed.",
+        )
+    target, release, plan = options[0]
+    return {
+        "target": target, "fallback": "base" if target == "from" and len(options) > 1 else None,
+        "tried": [], "release": release, "plan": plan,
+    }
+
+
+def check_space(paths, copy_bytes, install_bytes):
+    if disk_free(paths.user) < copy_bytes + USER_HEADROOM:
+        raise Refusal("no_space", "There is not enough free space on the data partition for the update.", detail="data")
+    # dpkg unpacks next to what it replaces, and a package is smaller than its files.
+    if disk_free(paths.root) < 3 * install_bytes + ROOT_HEADROOM:
+        raise Refusal("no_space", "There is not enough free space on the system partition for the update.", detail="system")
+
+
+def assess(paths, slot, to_apps, payload, rollback_dir, info, db_wait=True, copy_bytes=0):
+    """Work out, without changing anything, how a release would be installed on
+    the machine as it is now, and refuse it when it could not be. What was
+    found goes into `info` as far as the work got. It runs when a release
+    arrives and again right before it is installed: the machine changes in
+    between."""
+    cache = paths.slot_dir(slot) / "cache"
+    capable, why, base = capability(paths)
+    if not capable:
+        raise Refusal("not_capable", f"This machine's system cannot take app updates: {why}.")
+    observed = dpkg_observed()
+    stamped = firmware_bin_version(paths.firmware_bin)
+    committed = read_lock(paths.committed_lock)
+    held = pins_of(committed) if committed else None
+    info["observed"] = dict(observed, firmware_file=stamped)
+    info["from"] = None
+    if committed:
+        info["from"] = {
+            "release": committed["release"]["version"], "apps": held, "lock_id": lock_id_of(committed),
+        }
+    plan = info["plan"] = build_plan(paths, cache, payload, to_apps, held, observed, stamped)
+    installs = install_names(plan)
+    info["services"] = service_plan(installs)
+    info["firmware"] = {
+        "changed": FIRMWARE in installs, "pinned": to_apps[FIRMWARE]["version"],
+        "flashing_disabled": None, "reported": None, "result": None,
+    }
+
+    target = to_apps[BACKEND].get("db_revision")
+    try:
+        current, known = db_revision(paths), True
+    except DbBusy:
+        if BACKEND in installs and db_wait:
+            raise
+        current, known = None, False
+    info["db"] = {"current": current, "target": target, "migration": "none"}
+    if not known:
+        info["db"]["busy"] = True
+    if BACKEND in installs and known and current is not None and target != current:
+        raise Refusal(
+            "db_revision",
+            "This update needs another version of the shot database than the machine has, and cannot be installed yet.",
+            detail="db_mismatch",
+        )
+
+    folders = [folder for folder in (rollback_dir, cache) if folder is not None]
+    info["rollback"] = rollback_choice(
+        paths, folders, installs, to_apps, committed, base, current, known or (None if not db_wait else False),
+    )
+
+    try:
+        problems = dependency_problems(
+            [(entry["package"], entry["file"]) for entry in plan if entry["action"] == "install"], to_apps,
+        )
+    except OSError as error:
+        say(f"the dependencies could not be read, dpkg will check them: {error}")
+        problems = []
+    if problems:
+        raise Refusal("depends", "The update needs software this system does not have: " + "; ".join(problems[:3]) + ".")
+    check_space(paths, copy_bytes, sum(to_apps[package]["size"] for package in installs))
+    return plan
+
+
+def emit(name, timeout=10):
+    """Send the one signal this tool has. Best effort: whoever listens reads
+    status.json, and reads it again without being told."""
+    return sh(
+        ["busctl", "--system", "emit", "/handlers/AppUpdate", "com.Meticulous.Handler.AppUpdate",
+         "StateChanged", "s", name],
+        timeout=timeout,
+    ).ok
+
+
+# ---------------------------------------------------------------------------
+# Stage: the half that runs inside RAUC
+# ---------------------------------------------------------------------------
+
+
+class Stage:
+    """Check a release against the machine and keep it for a later install.
+    Nothing is installed and no service is touched here: RAUC, and with it
+    hawkBit or the USB script, wait for this to return."""
+
+    def __init__(self, paths, dry_run=False, restore=False):
+        self.paths = paths
+        self.dry_run = dry_run
+        self.restore = restore  # no bundle: the release is the image's own
+        self.ctx = None
+        self.release = None
+        self.origin = None
+        self.scratch = None
+        self.scratch_fd = None
+        self.armed = False
+        self.recalled = False
+
+    def main(self):
+        previous = None
+        try:
+            previous = signal.signal(signal.SIGALRM, self.on_alarm)
+            signal.alarm(STAGE_DEADLINE)
+            self.armed = True
+        except ValueError:
+            pass  # only the main thread can be given a deadline
+        try:
+            try:
+                try:
+                    reason, message = self.run()
+                finally:
+                    self.disarm()
+                    if previous is not None:
+                        signal.signal(signal.SIGALRM, previous)
+            except Refusal as refusal:
+                reason, message = refusal.reason, refusal.message
+            except Usage as error:
+                reason, message = "usage", str(error)
+            except LockTimeout:
+                reason, message = "timeout", "Another update is being recorded on the machine; try again in a minute."
+            except StageTimeout:
+                reason, message = "timeout", "Checking the update took too long; try again."
+            except Exception as error:
+                for line in traceback.format_exc().splitlines():
+                    say(line)
+                reason, message = "internal", f"The update could not be checked: {error!r}"
+            self.drop_scratch()
+        finally:
+            self.unlock_scratch()
+        return self.finish(reason, message)
+
+    def on_alarm(self, _signum, _frame):
+        raise StageTimeout()
+
+    def disarm(self):
+        if self.armed:
+            signal.alarm(0)
+            self.armed = False
+
+    def drop_scratch(self):
+        """Remove what was copied when the release did not get staged."""
+        if self.scratch is not None:
+            with contextlib.suppress(OSError):
+                fs_rmtree(self.scratch)
+            self.scratch = None
+        self.unlock_scratch()
+
+    def unlock_scratch(self):
+        if self.scratch_fd is not None:
+            os.close(self.scratch_fd)
+            self.scratch_fd = None
+
+    def finish(self, reason, message):
+        code = EXIT.get(reason, 1)
+        say(f"REFUSED {reason}: {message}" if code else message)
+        if self.dry_run:
+            return code
+        paths = self.paths
+        event = "staged" if reason == "ok" else "superseded" if self.recalled else None
+        if not self.restore:
+            # RAUC only passes on the exit code: the sentence is left here for
+            # whoever shows the outcome to a person.
+            outcome = {
+                "at": clock(), "exit_code": code, "reason": reason, "message": message,
+                "release": self.release, "origin": self.origin,
+            }
+            try:
+                paths.run_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+                write_atomic(paths.last_stage, dump(outcome), mode=0o644)
+            except OSError as error:
+                say(f"last-stage.json could not be written: {error}")
+            event = "staged" if reason == "ok" else "stage_noop" if code == 0 else "stage_refused"
+        if event:
+            emit(event)
+        if reason == "ok" or self.recalled:
+            sh(["systemctl", "start", "--no-block", ATTRIBUTES_UNIT], timeout=30)
+        return code
+
+    def run(self):
+        paths = self.paths
+        mount = None
+        if self.restore:
+            slot = slot_name()
+            self.origin = "manual"
+            if not slot:
+                raise Refusal("not_capable", "This system was not started from an update slot, so it takes no app updates.")
+        else:
+            mount = os.environ.get("RAUC_BUNDLE_MOUNT_POINT")
+            slot = os.environ.get("RAUC_CURRENT_BOOTNAME")
+            if not mount or not slot or not SLOT_RE.match(slot) or not Path(mount).is_dir():
+                raise Usage(
+                    "stage runs as the handler of a RAUC bundle: "
+                    "RAUC_BUNDLE_MOUNT_POINT and RAUC_CURRENT_BOOTNAME must be set"
+                )
+            mount = Path(mount)
+            # Where the bundle came from: the USB script says so, and hawkBit's
+            # client keeps its download in a file of its own while RAUC runs.
+            if paths.usb_origin.exists():
+                self.origin = "usb"
+            elif paths.hawkbit_bundle.exists():
+                self.origin = "hawkbit"
+            else:
+                self.origin = "manual"
+        ctx = self.ctx = Context(paths, slot, "stage")
+        journal = ctx.journal
+
+        capable, why, base = capability(paths)
+        if not capable:
+            raise Refusal("not_capable", f"This machine's system cannot take app updates: {why}.")
+        for tool in ("dpkg", "dpkg-deb", "dpkg-query"):
+            if not sh([tool, "--version"], timeout=20).ok:
+                raise Refusal("not_capable", f"This machine's system cannot take app updates: it has no {tool}.")
+        if not self.restore:
+            self.check_launcher()
+        with journal.locked():
+            slot_identity(ctx)
+            journal.read()
+            if load_json(paths.booted) is None:
+                note_booted(ctx)
+        announce_restore(ctx)
+
+        if self.restore:
+            lock_bytes, kinds = paths.base_lock.read_bytes(), ("platform", "app")
+        else:
+            try:
+                lock_bytes, kinds = (mount / "app-lock.json").read_bytes(), ("app",)
+            except OSError:
+                raise Refusal("lock_invalid", "The update has no lockfile.") from None
+        try:
+            lock = json.loads(lock_bytes.decode("utf-8"))
+        except ValueError:
+            raise Refusal("lock_invalid", "The update's lockfile cannot be read.") from None
+        problem = lock_problem(lock, kinds)
+        if problem:
+            raise Refusal(problem[0], f"The update's lockfile cannot be used: {problem[1]}.")
+        self.release = lock["release"]["version"]
+        platform = read_text(paths.image_version)
+        if lock["image"]["version"].strip() != platform:
+            raise Refusal(
+                "platform_mismatch",
+                f"This update is for system {lock['image']['version'].strip()}, this machine runs {platform}.",
+            )
+        to_apps = pins_of(lock)
+        payload = self.check_payload(mount, to_apps) if mount else {}
+
+        lock_id = lock_id_of(lock)
+        done = self.short_circuit(lock_id, to_apps)
+        if done:
+            return done
+
+        kept = pins_of(base)
+        source = self.installer_source(mount)
+        clear_incoming(ctx.folder)
+        copy_bytes = len(lock_bytes) + source.stat().st_size + sum(
+            to_apps[package]["size"] for package in payload if to_apps[package]["sha256"] != kept[package]["sha256"]
+        )
+        info = {}
+        plan = assess(
+            paths, slot, to_apps, mount, None, info,
+            db_wait=False, copy_bytes=copy_bytes,
+        )
+        if self.dry_run:
+            for entry in plan:
+                where = f" ({entry['file']})" if entry["file"] else ""
+                say(f"plan: {entry['package']} {entry['action']} from {entry['source']}{where}")
+            say(f"plan: on failure back to {info['rollback']['target']} ({info['rollback']['release']})")
+            return "ok", f"Release {self.release} can be staged. Nothing was changed."
+
+        installer_sha = self.fill_scratch(source, lock_bytes, lock_id, to_apps, kept, payload)
+        tx = self.record(lock, lock_id, installer_sha)
+        return "ok", f"Release {self.release} is staged as {tx['id']}."
+
+    def check_launcher(self):
+        """The installed copy of this tool starts this one later, and must speak
+        the same protocol."""
+        done = sh([PYTHON, "-I", str(self.paths.tool), "api"], timeout=30)
+        try:
+            speaks = json.loads(done.out)["installer_api"] if done.ok else []
+        except (ValueError, KeyError, TypeError):
+            speaks = []
+        if not isinstance(speaks, list) or INSTALLER_API not in speaks:
+            raise Refusal(
+                "not_capable",
+                "This machine's system is too old for this update: it cannot start the update's installer.",
+            )
+
+    def check_payload(self, mount, to_apps):
+        """{package: file} of the packages the bundle brings. Each must be the
+        very file the lockfile pins. They sit at the top of the bundle, next to
+        the installer and the lockfile: RAUC builds no bundle with a folder in
+        it."""
+        payload = {}
+        names = {canonical(package, pin): package for package, pin in to_apps.items()}
+        for entry in entries(mount):
+            if not entry.name.endswith(".deb"):
+                continue
+            package = names.get(entry.name)
+            if package is None or entry.is_symlink() or not entry.is_file():
+                raise Refusal("lock_invalid", f"The update brings {entry.name}, which its lockfile does not list.")
+            pin = to_apps[package]
+            if not verified(entry, pin):
+                raise Refusal("lock_invalid", f"{entry.name} in the update is not the file its lockfile lists.")
+            try:
+                fields = deb_fields(entry, ["Package", "Version", "Architecture"])
+            except OSError:
+                raise Refusal("lock_invalid", f"{entry.name} in the update is not a Debian package.") from None
+            if (fields.get("Package"), fields.get("Version"), fields.get("Architecture")) != \
+                    (package, pin["version"], pin["architecture"]):
+                raise Refusal("lock_invalid", f"{entry.name} in the update is not the package its name says.")
+            payload[package] = entry
+        return payload
+
+    def short_circuit(self, lock_id, to_apps):
+        """The cases in which there is nothing to stage. Delivering a release
+        again is also how it is called back: what waited in its place is
+        dropped."""
+        ctx, journal = self.ctx, self.ctx.journal
+        with journal.locked():
+            record = journal.read()
+            active, staged = record["active"], record["staged"]
+            done = None
+            if active is None and lock_id == committed_lock_id(self.paths) and set_matches(self.paths, to_apps):
+                done = "already_installed", f"Release {self.release} is already installed."
+            elif active is not None and active["lock_id"] == lock_id:
+                done = "already_staged", f"Release {self.release} is already being installed."
+            elif staged is not None and staged["lock_id"] == lock_id:
+                return "already_staged", f"Release {self.release} is already waiting to be installed."
+            elif self.origin == "hawkbit" and number((record["bad"].get(lock_id) or {}).get("count")) >= BAD_LIMIT:
+                # Only hawkBit delivers again on its own; a person with a USB
+                # stick may try as often as they like.
+                raise Refusal(
+                    "known_bad",
+                    f"Release {self.release} failed on this machine twice in a row and is not installed again.",
+                )
+            if done and staged is not None and staged["lock_id"] != lock_id and not self.dry_run:
+                gone = supersede(
+                    record, "staged", "recalled", f"Release {self.release} was delivered in its place.", self.paths,
+                )
+                if not journal.write(record, fallback=False):
+                    raise self.write_refusal()
+                ctx.write_status(record, blocked=None)
+                fs_rmtree(ctx.tx_dir(gone["id"]))
+                self.recalled = True
+            return done
+
+    def write_refusal(self):
+        full = self.ctx.journal.last_errno == errno.ENOSPC
+        return Refusal("no_space" if full else "io_error", "The update could not be recorded on the machine.")
+
+    def installer_source(self, mount):
+        if self.restore:
+            return self.paths.tool
+        bundled = mount / "installer"
+        return bundled if bundled.is_file() else Path(__file__)
+
+    def copy_verified(self, source, target, pin):
+        for _ in range(2):  # a second try for a read error on the stick
+            fs_copy(source, target)
+            if verified(target, pin):
+                return
+        raise OSError(errno.EIO, f"{target.name} did not arrive as the lockfile lists it")
+
+    def fill_scratch(self, source, lock_bytes, lock_id, to_apps, kept, payload):
+        """Copy the release to a folder of its own. It holds every pinned
+        package the image does not keep, so that installing it later depends
+        on nothing a commit in between could take away."""
+        ctx = self.ctx
+        try:
+            fs_mkdir(ctx.folder / "incoming")
+            scratch = ctx.folder / "incoming" / secrets.token_hex(8)
+            # A run clears this folder up with the journal locked, and takes
+            # every entry whose lock is free: so is this one's until it is held.
+            with ctx.journal.locked():
+                fs_mkdir(scratch)
+                self.scratch = scratch
+                self.scratch_fd = os.open(scratch / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(self.scratch_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            write_new(scratch / "app-lock.json", lock_bytes, sync=True)
+            fs_copy(source, scratch / "installer", mode=0o755)
+            fs_mkdir(scratch / "debs")
+            for package in APPS:
+                pin = to_apps[package]
+                if pin["sha256"] == kept[package]["sha256"]:
+                    continue  # the image keeps this very file
+                name = canonical(package, pin)
+                target = scratch / "debs" / name
+                if package in payload:
+                    self.copy_verified(payload[package], target, pin)
+                    continue
+                cached = ctx.folder / "cache" / name
+                if cached.is_file() and verified(cached, pin):
+                    try:
+                        fs_link(cached, target)
+                    except OSError:
+                        self.copy_verified(cached, target, pin)
+                else:
+                    say(f"{name} is installed, but the machine keeps no copy of it")
+            if lock_id_of(read_json(scratch / "app-lock.json")) != lock_id:
+                raise OSError(errno.EIO, "the lockfile did not arrive as it was read")
+            fsync_dir(scratch / "debs")
+            fsync_dir(scratch)
+            ctx.journal.ensure_reserve()
+            return sha256_file(scratch / "installer")
+        except (OSError, ValueError) as error:
+            full = isinstance(error, OSError) and error.errno == errno.ENOSPC
+            raise Refusal(
+                "no_space" if full else "io_error", f"The update could not be copied to the machine: {error}",
+            ) from error
+
+    def stage_baseline(self):
+        """Which checks already failed when this boot started, for an install
+        that happens before the apps run and has nothing else to compare with."""
+        cached = load_json(self.paths.boot_smoke)
+        if not isinstance(cached, dict) or not isinstance(cached.get("boot_smoke_failed_checks"), str):
+            return None
+        try:
+            at = int(datetime.fromisoformat(cached.get("boot_smoke_at")).timestamp())
+        except (TypeError, ValueError):
+            at = clock()
+        failed = [name for name in cached["boot_smoke_failed_checks"].split(",") if name in SMOKE_CHECKS]
+        return {"failed_checks": failed, "at": at}
+
+    def record(self, lock, lock_id, installer_sha):
+        """Make the copied release the one that waits to be installed."""
+        ctx, journal = self.ctx, self.ctx.journal
+        with journal.locked():
+            # From here on the stage ends within the bounds of its own waits: a
+            # deadline that fired between the rename and the journal would
+            # report a staged release as refused.
+            self.disarm()
+            record = journal.read()
+            superseded = supersede(
+                record, "staged", "newer_bundle", "A newer update arrived before this one was installed.", self.paths,
+            )
+            record["seq"] += 1
+            tx_id = f"{record['seq']}-{lock_id[:12]}"
+            target = ctx.tx_dir(tx_id)
+            fs_mkdir(ctx.folder / "tx")
+            fs_rmtree(target)
+            fs_replace(self.scratch, target)
+            self.scratch = None
+            fsync_dir(ctx.folder / "tx")
+            fsync_dir(ctx.folder / "incoming")
+            tx = new_transaction(tx_id, lock_id, self.origin, lock, installer_sha, self.stage_baseline())
+            tx["over"] = replaced(self.paths)
+            record["staged"] = tx
+            if not journal.write(record, fallback=False):
+                fs_rmtree(target)
+                raise self.write_refusal()
+            if superseded is not None:
+                fs_rmtree(ctx.tx_dir(superseded["id"]))
+            fs_unlink(target / ".lock")
+            ctx.write_status(record, blocked=None)
+        return tx
+
+
+# ---------------------------------------------------------------------------
+# Apply: the half that changes the machine
+# ---------------------------------------------------------------------------
+
+
+def migrate_database(tx, direction):
+    """Where a later version takes the shot database to the revision the other
+    backend needs: forward before the outgoing backend is replaced, back before
+    the incoming one is. This version installs no release that needs it."""
+    migration = (tx.get("db") or {}).get("migration", "none")
+    if migration != "none":
+        raise RuntimeError(f"this installer cannot migrate the database ({direction}: {migration})")
+
+
+_FAULT = re.compile(r"^(exit|hang)@([a-z_]+):([a-z_]+)$")
+
+
+def fault_hook(ctx, state, step):
+    """For the bench: die or hang at a chosen step, right after it was written
+    to the journal, so that every way back from it can be tried on a machine.
+    The file that asks for it is used up by it."""
+    for path in (ctx.paths.run_fault, ctx.folder / "fault"):
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid()):
+                continue
+            lines = Path(path).read_text(encoding="ascii", errors="replace").splitlines()
+        except OSError:
+            continue
+        match = _FAULT.match(lines[0].strip()) if len(lines) == 1 else None
+        if not match or (match.group(2), match.group(3)) != (state, step):
+            continue
+        fs_unlink(path)
+        say(f"bench fault {lines[0].strip()}")
+        if match.group(1) == "exit":
+            crash(EXIT_FAULT)
+        hang()
+
+
+class Engine:
+    """The work on one transaction, a step at a time. Each step is written to
+    the journal before its first action, so whoever finds the journal after a
+    crash knows that every earlier step is complete and the one it names may
+    be half done."""
+
+    def __init__(self, ctx):
+        self.ctx, self.paths, self.journal = ctx, ctx.paths, ctx.journal
+        self.boot = ctx.kind == "boot"
+        self.mode = "boot" if self.boot else "run"
+        self.cache = ctx.folder / "cache"
+        self.tx = None
+        self.tx_dir = None
+        self.masked = False
+        self.problem = None
+        self.installed_at = None
+
+    def adopt(self, tx):
+        self.tx = tx
+        self.tx_dir = self.ctx.tx_dir(tx["id"])
+
+    def remaining(self):
+        return float("inf") if self.ctx.deadline is None else self.ctx.deadline - monotonic()
+
+    # -- the journal ---------------------------------------------------------
+
+    def save(self):
+        """Write the transaction as it is now. Only `active` is this run's to
+        write: a handler may have changed the rest meanwhile."""
+        with self.journal.locked():
+            record = self.journal.read()
+            if (record["active"] or {}).get("id") != self.tx["id"]:
+                raise Gone()
+            record["active"] = self.tx
+            self.journal.write(record)
+            self.ctx.write_status(record, blocked=None)
+
+    def enter(self, state, step):
+        tx = self.tx
+        before = (tx.get("state"), tx.get("step"))
+        tx["state"], tx["step"] = state, step
+        self.save()
+        if before[0] != state:
+            self.ctx.event(state)
+        fault_hook(self.ctx, state, step)
+        if state != "rolling_back" and before != (state, step) and self.journal.degraded:
+            # The step is on record, on the root filesystem, and not begun.
+            raise Degraded(clean=before in (("applying", "prepare"), ("applying", "migrate")))
+
+    def finish(self, state, error=None, holder="active"):
+        """End the transaction: it goes to the history, its folder goes away."""
+        tx, ctx = self.tx, self.ctx
+        if error is not None and not tx.get("error"):
+            tx["error"] = error
+        tx.update(state=state, step=None, resume=None)
+        tx.setdefault("times", {})["finished"] = clock()
+        if state == "failed":
+            tx["observed_final"] = dict(dpkg_observed(), firmware_file=firmware_bin_version(self.paths.firmware_bin))
+        with self.journal.locked():
+            record = self.journal.read()
+            if (record[holder] or {}).get("id") != tx["id"]:
+                raise Gone()
+            if holder == "staged":
+                stop_waiting(self.paths, tx)
+            record[holder] = None
+            record["history"].append(tx)
+            waits_over(self.paths, record)
+            if state == "applied":
+                record["bad"] = {}
+            elif state in ("rolled_back", "failed") and tx.get("origin") != "recovery":
+                bad = record["bad"].setdefault(tx["lock_id"], {"count": 0})
+                bad.update(count=number(bad.get("count")) + 1, last=clock(), release=tx["to"]["release"])
+            self.journal.write(record)
+            ctx.write_status(record, blocked=None)
+            fs_rmtree(self.tx_dir)
+            if not self.journal.degraded:
+                self.journal.ensure_reserve()
+        error = tx.get("error") or {}
+        say(f"release {tx['to']['release']} ({tx['id']}): {state}" + (f" ({error.get('reason')})" if error else ""))
+        ctx.event(state)
+        ctx.publish()
+        if "boot" in (tx.get("trigger"), ctx.trigger):
+            # The result of the boot's checks should describe what runs in the end.
+            sh(["systemctl", "restart", "--no-block", SMOKE_UNIT], timeout=30)
+        return state
+
+    def defer(self, reason):
+        """Leave the release waiting and say why; a later run tries again."""
+        say(f"release {self.tx['to']['release']} stays staged: {reason}")
+        with self.journal.locked():
+            record = self.journal.read()
+            self.ctx.write_status(record, blocked={"reason": reason, "at": clock()})
+        return None
+
+    def unclaim(self, reason):
+        """Give back a transaction this run had claimed and not begun."""
+        tx = self.tx
+        with self.journal.locked():
+            record = self.journal.read()
+            if (record["active"] or {}).get("id") != tx["id"]:
+                return None
+            tx.update(state="staged", step=None, trigger=None, resume=None)
+            record["active"] = tx
+            gone = record["staged"] is not None
+            if gone:
+                supersede(
+                    record, "active", "newer_bundle", "A newer update arrived before this one was installed.", self.paths,
+                )
+            else:
+                record["active"], record["staged"] = None, tx
+            self.journal.write(record)
+            self.ctx.write_status(record, blocked={"reason": reason, "at": clock()})
+            if gone:
+                fs_rmtree(self.tx_dir)
+        say(f"release {tx['to']['release']} goes back to waiting: {reason}")
+        self.ctx.event("superseded" if gone else "staged")
+        return None
+
+    def hold(self, reason):
+        if self.tx.get("state") == "staged":
+            return self.defer(reason)
+        return self.unclaim(reason)
+
+    # -- entry points --------------------------------------------------------
+
+    def guarded(self, action, *arguments):
+        try:
+            try:
+                return action(*arguments)
+            except Degraded as degraded:
+                # No step forward without a journal to record it in. What was
+                # changed is taken back; the way back is recorded wherever it can be.
+                if degraded.clean:
+                    return self.unclaim("journal_unwritable")
+                return self.rollback(make_error(
+                    "journal_unwritable", "The update could not be recorded on the machine, so it was taken back.",
+                ))
+        except Gone:
+            say("the transaction is no longer in the journal: nothing more to do")
+            return None
+        finally:
+            if self.masked:
+                self.unmask()
+
+    def work(self, record):
+        """Take the slot's transaction as far as this invocation can."""
+        if record["active"] is not None:
+            self.adopt(record["active"])
+            return self.guarded(self.resume)
+        if record["staged"] is not None:
+            self.adopt(record["staged"])
+            return self.guarded(self.begin)
+        return None
+
+    def conclude(self, error):
+        """End the transaction without taking it any further: what is left to
+        do when the copy of this tool that came with the release cannot."""
+        return self.guarded(self._conclude, error)
+
+    def _conclude(self, error):
+        tx = self.tx
+        state, step = tx.get("state"), tx.get("step")
+        if state == "staged":
+            tx["trigger"] = tx.get("trigger") or self.ctx.trigger
+            return self.finish("refused", error, holder="staged")
+        if state == "applying" and step in ("prepare", "migrate"):
+            return self.finish("refused", error)
+        if state == "committing":
+            # The verdict was passed; what is left is bookkeeping.
+            try:
+                return self.commit()
+            except (OSError, ValueError) as failure:
+                return self.finish("failed", make_error(
+                    "commit_failed", f"The update is installed but could not be recorded: {failure}",
+                ))
+        if state == "rolling_back":
+            return self.resume_rollback()
+        return self.rollback(error)
+
+    def give_up(self, counter):
+        """The step the transaction is at was tried as often as it may be."""
+        return self.guarded(self._give_up, counter)
+
+    def _give_up(self, counter):
+        tx = self.tx
+        state, step = tx.get("state"), tx.get("step")
+        say(f"{tx['id']} was at {state}:{step} once too often ({counter})")
+        if counter == "rollback":
+            if self.rollback_ready() and self.next_target():
+                return self.rollback_install(recovering=False)
+            return self.finish("failed", self.rollback_failed())
+        if state == "applying" and step in ("prepare", "migrate"):
+            return self.finish("refused", make_error(
+                "installer_error", "The update's installer failed, so the update was not installed.",
+                detail="attempts",
+            ))
+        if state == "committing":
+            return self.finish("failed", make_error(
+                "commit_failed", "The update is installed but could not be recorded.", detail="attempts",
+            ))
+        return self.rollback(make_error(
+            "attempts", "The update did not get through its installation, so it was taken back.", detail=counter,
+        ))
+
+    def resume(self):
+        """Go on from wherever the journal says an earlier run stopped."""
+        tx = self.tx
+        state, step = tx.get("state"), tx.get("step")
+        forward = state in ("applying", "verifying")
+        if forward and self.journal.degraded:
+            raise Degraded(clean=step in ("prepare", "migrate") and state == "applying")
+        if state == "applying" and step in ("prepare", "migrate"):
+            return self.prepare(claimed=True)  # nothing was changed: look at the machine again
+        if state == "applying" and step == "install":
+            return self.install(recovering=True)
+        if forward and isinstance(tx.get("plan"), list) and (step == "start" or state == "verifying"):
+            pins = {package: tx["to"]["apps"][package] for package in install_names(tx["plan"])}
+            if not set_matches(self.paths, pins):
+                return self.install(recovering=True)
+            if self.boot:
+                return self.hand_off("verifying", "firmware")
+            if step == "start":
+                return self.start_and_verify()
+            if self.ctx.handoff:
+                if self.ctx.trigger == "boot":
+                    wait_for_boot_restart()
+                if tx["firmware"].get("backend_started"):
+                    self.wait_backend()
+                return self.verify()
+            self.start(tx["services"], tx, tx["firmware"])
+            return self.verify()
+        if state == "committing":
+            return self.commit()
+        if state != "rolling_back" and not tx.get("error"):
+            # Written by a copy of this tool that knows more states than this one.
+            tx["error"] = make_error(
+                "unknown_state", "The update was left in a state this system cannot continue from, so it was taken back.",
+                detail=attribute_text(f"{state}:{step}"),
+            )
+        return self.resume_rollback()
+
+    # -- prepare -------------------------------------------------------------
+
+    def begin(self):
+        """A release waits: install it now, unless something stands in the way."""
+        if self.journal.degraded:
+            return self.defer("journal_unwritable")
+        if not self.boot:
+            reason = self.deferral()
+            if reason:
+                return self.defer(reason)
+        return self.prepare(claimed=False)
+
+    def blocked_now(self):
+        paths = self.paths
+        if paths.shutdown_scheduled.exists():
+            return "reboot_scheduled"  # a new system waits for its reboot
+        if paths.usb_updating.exists():
+            return "usb_update"
+        if not rauc_idle():
+            return "rauc_busy"
+        return None
+
+    def deferral(self):
+        # The Dial's prompt can be answered while RAUC still closes the
+        # install that brought the release: that passes in seconds.
+        deadline = monotonic() + (DIAL_DEFER_WAIT if self.ctx.trigger == "dial" else 0)
+        while True:
+            reason = self.blocked_now()
+            if reason not in ("usb_update", "rauc_busy") or monotonic() >= deadline:
+                return reason
+            sleep(POLL)
+
+    def check_staged(self):
+        """The release in its folder is still the one that was staged, and still
+        for this system."""
+        tx, paths = self.tx, self.paths
+        platform = read_text(paths.image_version)
+        if tx["to"].get("platform") != platform:
+            raise Refusal(
+                "platform_mismatch",
+                f"This update is for system {tx['to'].get('platform')}, this machine runs {platform}.",
+            )
+        lock = load_json(self.tx_dir / "app-lock.json")
+        problem = lock_problem(lock)
+        if problem:
+            raise Refusal(problem[0], f"The staged update's lockfile cannot be used: {problem[1]}.")
+        if lock_id_of(lock) != tx["lock_id"]:
+            raise Refusal("lock_invalid", "The staged update's lockfile is not the one that was checked.")
+
+    def take_baseline(self):
+        """What worked before the change: the checks afterwards only count
+        what the update broke."""
+        baseline = no_baseline()
+        staged = self.tx.get("stage_baseline")
+        if isinstance(staged, dict) and isinstance(staged.get("failed_checks"), list):
+            baseline["source"] = "stage"
+            for name in staged["failed_checks"]:
+                if name in baseline["checks"]:
+                    baseline["checks"][name] = False
+        if self.boot:
+            return baseline  # the apps are not up: there is nothing to look at
+        result = smoke_run(self.paths, self.paths.baseline)
+        if result is not None:
+            baseline.update(source="live", checks=result["checks"], firmware_version=result["firmware_version"])
+        baseline["units"] = {unit: unit_active(unit) for unit in APP_UNITS}
+        return baseline
+
+    def prepare(self, claimed):
+        """Look at the machine, decide everything, and only then claim the
+        transaction. Nothing is changed here."""
+        tx, ctx, paths = self.tx, self.ctx, self.paths
+        info, refusal = {}, None
+        try:
+            self.check_staged()
+            assess(paths, ctx.slot, tx["to"]["apps"], self.tx_dir / "debs", self.tx_dir / "rollback", info)
+        except Refusal as error:
+            refusal = error
+        except DbBusy:
+            return self.hold("db_busy")
+        installs = install_names(info.get("plan"))
+        if refusal is None:
+            if not self.boot and info["services"]["stop"] and unit_active(BACKEND_UNIT) and not flash_guard():
+                return self.hold("firmware_flash")
+            if self.boot and installs:
+                if self.remaining() < BOOT_PHASE_MIN:
+                    say("not enough of the boot's time is left to install: the apps start first")
+                    return LEAVE
+                # Without the mask the Dial's package would restart the Dial
+                # from inside dpkg, and that restart would wait for this boot.
+                if not self.mask():
+                    say("the app units cannot be masked: the apps start first")
+                    return LEAVE
+            info["baseline"] = self.take_baseline()
+            touched = set(info["services"]["stop"]) | set(info["services"]["restart"])
+            if not self.boot and touched & {BACKEND_UNIT, DIAL_UNIT} and machine_busy():
+                # The last look before the claim: from here on the apps are
+                # stopped within seconds, and a shot must not be cut short.
+                return self.hold("machine_busy")
+
+        with self.journal.locked():
+            record = self.journal.read()
+            holder = "active" if claimed else "staged"
+            if (record[holder] or {}).get("id") != tx["id"] or (not claimed and record["active"] is not None):
+                say(f"{tx['id']} was replaced meanwhile")
+                return None
+            before = copy.deepcopy(tx)
+            tx.update(info)
+            if not claimed:
+                # It leaves staged: what it waited to replace is settled now,
+                # also for a refusal that came before `from` was known.
+                stop_waiting(paths, tx)
+            tx.update(
+                state="applying", step="prepare", resume=None, boot_id=boot_id(), smoke=None, error=None,
+                trigger=tx.get("trigger") or ctx.trigger or "manual",
+            )
+            tx["times"]["started"] = tx["times"].get("started") or clock()
+            record[holder] = None
+            record["active"] = tx
+            if not self.journal.write(record, fallback=False):
+                # Not on record, so not begun.
+                tx.clear()
+                tx.update(before)
+                record = self.journal.read()
+                ctx.write_status(record, blocked={"reason": "journal_unwritable", "at": clock()})
+                return None
+            ctx.write_status(record, blocked=None)
+        if not claimed:
+            say(f"installing release {tx['to']['release']} ({tx['id']}), trigger {tx['trigger']}")
+            ctx.event("applying")
+        fault_hook(ctx, "applying", "prepare")
+        if refusal is not None:
+            return self.finish("refused", refusal.error("applying:prepare"))
+        self.link_rollback()
+        if not installs:
+            return self.commit()  # the same packages under another release name
+        self.enter("applying", "migrate")
+        migrate_database(tx, "forward")
+        return self.install(recovering=False)
+
+    def link_rollback(self):
+        """Keep the packages of the way back next to the release: a commit of
+        another release must not be able to take them from the cache."""
+        folder = self.tx_dir / "rollback"
+        for entry in self.tx["rollback"]["plan"]:
+            source = Path(entry["file"])
+            if entry.get("source") != "cache" or source.parent == folder:
+                continue
+            target = folder / source.name
+            try:
+                fs_mkdir(folder)
+                if not target.exists():
+                    try:
+                        fs_link(source, target)
+                    except OSError:
+                        fs_copy(source, target)
+                entry["file"] = str(target)
+            except OSError as error:
+                say(f"{source.name} stays in the cache only: {error}")
+
+    # -- dpkg ----------------------------------------------------------------
+
+    def mask(self):
+        """Keep the app units from being started while dpkg runs: the Dial's
+        package restarts the Dial from its own script. True when it holds."""
+        self.masked = True
+        sh(["systemctl", "mask", "--runtime", *APP_UNITS], timeout=60)
+        for unit in APP_UNITS:
+            if sh(["systemctl", "show", "-p", "LoadState", "--value", unit], timeout=30).out.strip() != "masked":
+                return False
+        return True
+
+    def unmask(self):
+        self.masked = False
+        sh(["systemctl", "unmask", "--runtime", *APP_UNITS], timeout=60)
+        sh(["systemctl", "daemon-reload"], timeout=60)
+
+    def locate(self, entry, pin, folders):
+        """The file of a plan entry, checked: the one the plan names, or the
+        same package from wherever else it is kept."""
+        name = canonical(entry["package"], pin)
+        candidates = [Path(entry["file"])] if entry.get("file") else []
+        candidates += [Path(folder) / name for folder in folders]
+        for candidate in candidates:
+            if candidate.is_file() and verified(candidate, pin):
+                return candidate
+        return None
+
+    def dpkg(self, files):
+        deadline = monotonic() + DPKG_LOCK_WAIT[self.mode]
+        while True:
+            done = sh(
+                ["dpkg", "--force-confold", "--force-confdef", "-i", *files],
+                timeout=DPKG_TIMEOUT[self.mode], env={"DEBIAN_FRONTEND": "noninteractive", "PATH": DPKG_PATH},
+            )
+            # Another dpkg (apt's timers run one) holds the database: nothing
+            # was changed, and it will be free soon.
+            if done.ok or "locked by another process" not in done.err or monotonic() >= deadline:
+                return done
+            sleep(DPKG_LOCK_RETRY)
+
+    def install_set(self, plan, pins, folders, proof, recovering):
+        """Have dpkg bring the planned packages to their pins. True when they
+        all are, False when not (`problem` says why), LEAVE when this is not
+        the moment. `proof(package)` says whether finding a package at its
+        pin shows that an earlier run of this very step put it there."""
+        paths = self.paths
+        packages = install_names(plan)
+        by_package = {entry["package"]: entry for entry in plan}
+        self.problem = None
+        self.installed_at = None
+        if not packages:
+            return True
+        if self.boot and self.remaining() < BOOT_PHASE_MIN:
+            say("not enough of the boot's time is left for dpkg: the apps start first")
+            return LEAVE
+        observed, stamped = dpkg_observed(packages), firmware_bin_version(paths.firmware_bin)
+        todo, files = [], []
+        for package in packages:
+            pin = pins[package]
+            there = at_pin(observed, package, pin) and (package != FIRMWARE or stamped == pin["version"])
+            if there and recovering and proof(package):
+                continue
+            file = self.locate(by_package[package], pin, folders)
+            if file is None:
+                self.problem = make_error(
+                    "source_missing", f"The package of {package} {pin['version']} is gone from the machine.",
+                    detail=package,
+                )
+                return False
+            todo.append(package)
+            files.append(str(file))
+        failure = None
+        if todo:
+            if self.boot:
+                sh(["psplash-write", "MSG Installing update"], timeout=2)  # nobody may be listening
+            try:
+                stop = not self.boot and service_plan(packages)["stop"] and unit_active(BACKEND_UNIT)
+                if stop:
+                    # Never stop a backend that is flashing, nor one in a
+                    # shot: a way back, or an install taken up again, never
+                    # had the look before the claim. A transaction that is
+                    # already under way goes on after the waits. They come
+                    # before the mask, which is only for dpkg: a masked unit
+                    # that fails meanwhile is not started again.
+                    if not wait_for_idle():
+                        say("the machine is still busy: the backend is stopped all the same")
+                    flash_guard()
+                if not self.mask():
+                    if self.boot:
+                        say("the app units cannot be masked: the apps start first")
+                        return LEAVE
+                    say("the app units could not be masked: the Dial may restart early")
+                if stop:
+                    sh(["systemctl", "stop", BACKEND_UNIT], timeout=120)
+                say("dpkg installs " + ", ".join(f"{package} {pins[package]['version']}" for package in todo))
+                done = self.dpkg(files)
+                if not done.ok:
+                    failure = (done.err.strip().splitlines() or [f"exit code {done.code}"])[-1][-300:]
+            finally:
+                self.unmask()
+                if self.boot:
+                    # Capture monotonic time before units_up queues the apps so
+                    # any start timestamp comparison sees them as started after.
+                    self.installed_at = monotonic()
+                    units_up(paths, boot=True)  # the mask may have dropped the boot's start jobs
+        observed, stamped = dpkg_observed(packages), firmware_bin_version(paths.firmware_bin)
+        wrong = [
+            package for package in packages
+            if not at_pin(observed, package, pins[package])
+            or (package == FIRMWARE and stamped != pins[package]["version"])
+        ]
+        if failure or wrong:
+            say(f"dpkg did not install the packages: {failure or 'not at their pins: ' + ', '.join(wrong)}")
+            self.problem = make_error(
+                "dpkg", "The update's packages could not be installed.", detail=",".join(wrong) or None,
+                step=f"{self.tx['state']}:{self.tx['step']}",
+            )
+            return False
+        return True
+
+    def install(self, recovering):
+        tx = self.tx
+        self.enter("applying", "install")
+        before = tx.get("observed") or {}
+        outcome = self.install_set(
+            tx["plan"], tx["to"]["apps"], [self.tx_dir / "debs", self.cache, self.paths.base_dir],
+            lambda package: (before.get(package) or {}).get("version") != tx["to"]["apps"][package]["version"],
+            recovering,
+        )
+        if outcome is LEAVE:
+            return LEAVE
+        if not outcome:
+            return self.rollback(self.problem)
+        tx["installed_mono"] = self.installed_at if self.installed_at is not None else monotonic()
+        tx["installed_boot"] = boot_id()
+        tx["times"]["installed"] = clock()
+        if self.boot:
+            return self.hand_off("verifying", "firmware")
+        return self.start_and_verify()
+
+    def hand_off(self, state, step):
+        """At boot the apps are not up, so nothing can be checked yet: leave
+        the rest to the run that follows them."""
+        tx = self.tx
+        marks = tx if state == "verifying" else tx["rollback"]
+        marks["installed_mono"] = self.installed_at if self.installed_at is not None else monotonic()
+        marks["installed_boot"] = boot_id()
+        (tx["firmware"] if state == "verifying" else tx["rollback"])["backend_started"] = True
+        tx["resume"] = "verify"
+        self.enter(state, step)
+        say(f"{tx['id']}: the packages are in place, the checks follow once the apps run")
+        return LEAVE
+
+    # -- start ---------------------------------------------------------------
+
+    def start(self, services, marks, flags):
+        """Restart what the packages changed. Whatever has started since the
+        packages were installed is left alone, so that coming here a second
+        time restarts nothing twice."""
+        paths = self.paths
+        if self.ctx.trigger == "boot":
+            wait_for_boot_restart()
+        restart = list((services or {}).get("restart") or [])
+        since = marks.get("installed_mono")
+        # A later boot started everything after the packages were installed.
+        same_boot = isinstance(since, (int, float)) and marks.get("installed_boot") == boot_id()
+        errors = []
+
+        def due(unit):
+            if not same_boot:
+                return False
+            stamp = unit_props(unit, ["ExecMainStartTimestampMonotonic"]).get("ExecMainStartTimestampMonotonic")
+            return number(stamp) <= since * 1000000
+
+        def systemctl(*arguments):
+            done = sh(["systemctl", *arguments], timeout=120)
+            if not done.ok:  # the checks decide what this means
+                errors.append(" ".join(arguments) + ": " + (done.err.strip().splitlines() or ["failed"])[-1][-200:])
+
+        if DIAL_UNIT in restart and due(DIAL_UNIT):
+            # A Dial that runs on while dpkg works can start a shot: its
+            # restart is not to cut that short. The packages are in, so it
+            # waits instead of putting the release off.
+            if not self.boot and not wait_for_idle():
+                say("the machine is still busy: the Dial is restarted all the same")
+            if notifications_pending():
+                (self.tx.get("baseline") or {})["notification_pending"] = True
+            # The Dial first, before the backend is back: it shows its loading
+            # screen meanwhile instead of the old process over new files.
+            fs_unlink(paths.dial_ready)
+            fs_unlink(paths.dial_home_ready)
+            systemctl("restart", DIAL_UNIT)
+        # Restarting backend or watcher stops the unit that marks the boot
+        # good; its failure counter is not to trip over that.
+        sh(["systemctl", "reset-failed", RAUC_UNIT], timeout=30)
+        if WATCHER_UNIT in restart and due(WATCHER_UNIT):
+            systemctl("restart", WATCHER_UNIT)
+        if BACKEND_UNIT in restart:
+            if due(BACKEND_UNIT):
+                sh(["systemctl", "reset-failed", BACKEND_UNIT], timeout=30)
+                systemctl("start", BACKEND_UNIT)
+            flags["backend_started"] = True
+            self.wait_backend()
+        if errors:
+            flags["start_errors"] = errors
+
+    def wait_backend(self):
+        deadline = monotonic() + BACKEND_WAIT
+        while True:
+            state = backend_state()
+            if state is not None and state.get("backend_initialized") is True:
+                break
+            if monotonic() >= deadline:
+                say("the backend did not come up in time")
+                return False
+            sleep(POLL)
+        deadline = monotonic() + NGINX_WAIT  # nginx takes a moment longer to pass requests on
+        while True:
+            if http_json(NGINX_URL, 5)[0] == 200:
+                return True
+            if monotonic() >= deadline:
+                say("nginx does not pass requests on to the backend")
+                return False
+            sleep(POLL)
+
+    def start_and_verify(self):
+        tx = self.tx
+        self.enter("applying", "start")
+        self.start(tx["services"], tx, tx["firmware"])
+        return self.verify()
+
+    # -- verify --------------------------------------------------------------
+
+    def firmware_wait(self, changed, started, baseline):
+        """Wait until the ESP32 runs the firmware the files hold. The backend
+        flashes on any start where the two differ, whether or not this
+        release changed the files, so the wait is the same either way; only
+        a firmware this release brought can fail it.
+
+        A newer backend holds the flash until the machine rests, and says
+        when it holds and when it flashes. A flash that runs moves the end of
+        the wait, and so does, once, a held flash on an idle machine: it
+        starts once the machine has rested a while. A flash that is still
+        held at the end is "held": the machine is in use, which is no fault
+        of the release. The result is one of applied, unchanged, not_applied,
+        held, timeout and mismatch."""
+        outcome = {"result": "unchanged", "reported": None, "flashing_disabled": None}
+        if not started:
+            return outcome  # no backend start, no flash
+        if not changed and (baseline.get("checks") or {}).get("esp32_responding") is False:
+            return outcome  # it was silent before: nothing to wait for
+        start = monotonic()
+        deadline, cap = start + FIRMWARE_WAIT, start + FIRMWARE_WAIT + FLASH_GUARD
+        rest_waited = saved = told = held = False
+        while True:
+            stamped = firmware_bin_version(self.paths.firmware_bin)
+            answer = backend_state()
+            state = answer or {}
+            reported = state.get("firmware_version") if state.get("esp32_responding") is True else None
+            outcome["reported"] = reported if isinstance(reported, str) else None
+            if outcome["reported"] and fw_equal(outcome["reported"], stamped):
+                outcome["result"] = "applied" if changed else "unchanged"
+                return outcome
+            outcome["flashing_disabled"] = flashing_disabled()
+            if outcome["flashing_disabled"] is True:
+                # The user's setting: the files are in place and not flashed.
+                outcome["result"] = "not_applied" if changed else "unchanged"
+                return outcome
+            if answer is not None:
+                # A look without an answer (a restart, a slow reply) keeps
+                # what the backend said last.
+                held = answer.get("firmware_flash_held") is True
+            if held and not told:
+                told = True
+                say("the backend holds the firmware flash until the machine rests")
+            if state.get("firmware_flashing") is True:
+                # Counted from the last look that saw it: the flash, then the
+                # ESP32's boot, during which the backend reports neither.
+                deadline = min(cap, max(deadline, monotonic() + FLASH_GRACE))
+            if monotonic() >= deadline and held and not rest_waited and state.get("machine_status") == "idle":
+                # The backend starts it once the machine has rested a while.
+                rest_waited = True
+                deadline = min(cap, monotonic() + HELD_GRACE)
+            if deadline > start + FIRMWARE_WAIT and not saved:
+                # The launcher stops a delegate that leaves the journal alone
+                # for DELEGATE_STALE: the wait now runs past its usual end.
+                saved = True
+                self.save()
+            if monotonic() >= deadline:
+                if held:
+                    outcome["result"] = "held"
+                else:
+                    outcome["result"] = "timeout" if changed else "mismatch"
+                return outcome
+            sleep(POLL)
+
+    def smoke_verdict(self, baseline):
+        """The machine's smoke checks against what worked before: a check that
+        failed before the change is not the change's fault."""
+        before = baseline.get("checks") or {}
+        deadline = monotonic() + SMOKE_WAIT
+        while True:
+            result = smoke_run(self.paths, self.paths.smoke)
+            checks = result["checks"] if result else {name: False for name in SMOKE_CHECKS}
+            regressions = [name for name in SMOKE_CHECKS if before.get(name, True) and not checks[name]]
+            ignored = [name for name in SMOKE_CHECKS if not before.get(name, True) and not checks[name]]
+            waived = []
+            if regressions == ["dial_home_ready"] and (baseline.get("notification_pending") or notifications_pending()):
+                # A Dial that starts with a notification pending shows it
+                # instead of its home screen, and never reports the home.
+                waived, regressions = regressions, []
+            if not regressions or monotonic() >= deadline:
+                return {
+                    "status": "fail" if regressions else "pass", "failed_checks": regressions,
+                    "ignored": ignored, "waived": waived,
+                }
+            sleep(POLL)
+
+    def unstable_units(self, baseline):
+        """The units that did not simply keep running for a while: one that
+        crashes and comes back can pass a check at the right instant."""
+        names = ["MainPID", "NRestarts", "ActiveState"]
+        before = {unit: unit_props(unit, names) for unit in APP_UNITS}
+        sleep(STABILITY_HOLD)
+        unstable = []
+        for unit in APP_UNITS:
+            if not (baseline.get("units") or {}).get(unit, True):
+                continue
+            after = unit_props(unit, names)
+            if after.get("ActiveState") != "active" or any(after.get(name) != before[unit].get(name) for name in names):
+                unstable.append(unit)
+        return unstable
+
+    def app_checks(self, packages):
+        """What the smoke checks do not cover, for the packages just installed."""
+        paths = self.paths
+
+        def answers(url):
+            return lambda: http_json(url, 5)[0] == 200
+
+        def crash_reporter_mode():
+            # Never run here: it reports to Sentry.
+            try:
+                return stat.S_IMODE(os.stat(paths.crash_reporter).st_mode) == 0o744
+            except OSError:
+                return False
+
+        checks = {
+            WATCHER: answers(WATCHER_URL), WEB_UI: answers(WEB_UI_URL), PLOTTER_UI: answers(PLOTTER_UI_URL),
+            CRASH_REPORTER: crash_reporter_mode,
+            DIAL: lambda: paths.dial_binary.is_file() and os.access(paths.dial_binary, os.X_OK),
+        }
+        results = {}
+        for package in packages:
+            check = checks.get(package)
+            if check is None:
+                continue
+            deadline = monotonic() + APP_CHECK_WAIT
+            while True:
+                results[package] = bool(check())
+                if results[package] or monotonic() >= deadline:
+                    break
+                sleep(POLL)
+        return results
+
+    def verify(self):
+        tx = self.tx
+        self.enter("verifying", "firmware")
+        firmware = tx["firmware"]
+        baseline = tx.get("baseline") or no_baseline()
+        firmware.update(self.firmware_wait(bool(firmware.get("changed")), bool(firmware.get("backend_started")), baseline))
+        # A "held" flash goes on to the checks: it waits for the machine.
+        if firmware["result"] == "timeout":
+            return self.rollback(make_error(
+                "firmware", "The machine's controller did not take the new firmware.", detail="timeout",
+                step="verifying:firmware",
+            ))
+        self.enter("verifying", "smoke")
+        smoke = self.smoke_verdict(baseline)
+        smoke.update(unstable=[], app_checks={})
+        error = None
+        if smoke["failed_checks"]:
+            error = make_error(
+                "smoke", "The machine did not work as before with the update.",
+                detail=",".join(smoke["failed_checks"]),
+            )
+        if error is None:
+            smoke["unstable"] = self.unstable_units(baseline)
+            if smoke["unstable"]:
+                error = make_error(
+                    "unstable", "An app kept restarting with the update.", detail=",".join(smoke["unstable"]),
+                )
+        if error is None:
+            smoke["app_checks"] = self.app_checks(install_names(tx["plan"]))
+            failed = [package for package, passed in smoke["app_checks"].items() if not passed]
+            if failed:
+                error = make_error("app_check", "An app did not work with the update.", detail=",".join(failed))
+        smoke["status"] = "fail" if error else "pass"
+        tx["smoke"] = smoke
+        if error is not None:
+            error["step"] = "verifying:smoke"
+            return self.rollback(error)
+        return self.commit()
+
+    # -- commit --------------------------------------------------------------
+
+    def commit(self):
+        """Make the release the one this slot runs. Every part can be done
+        again: a run that finds the journal here simply does."""
+        tx, paths = self.tx, self.paths
+        self.enter("committing", None)
+        if committed_lock_id(paths) != tx["lock_id"]:
+            data = (self.tx_dir / "app-lock.json").read_bytes()
+            if lock_id_of(json.loads(data.decode("utf-8"))) != tx["lock_id"]:
+                raise ValueError("the staged lockfile is not the one that was checked")
+            write_atomic(paths.committed_lock, data, mode=0o644, sync=True)
+        # The cache holds what the committed release pins and the image does
+        # not keep: what a later release goes back to when it fails.
+        base = read_lock(paths.base_lock)
+        kept = pins_of(base) if base else {}
+        wanted = set()
+        for package, pin in tx["to"]["apps"].items():
+            if pin["sha256"] == (kept.get(package) or {}).get("sha256"):
+                continue
+            name = canonical(package, pin)
+            wanted.add(name)
+            target, source = self.cache / name, self.tx_dir / "debs" / name
+            if verified(target, pin):
+                continue
+            if not verified(source, pin):
+                say(f"the machine keeps no copy of {name}")
+                continue
+            fs_mkdir(self.cache)
+            temporary = self.cache / (name + ".new")
+            fs_unlink(temporary)
+            try:
+                fs_link(source, temporary)
+            except OSError:
+                fs_copy(source, temporary)
+            fs_replace(temporary, target)
+        for entry in entries(self.cache):
+            if entry.name not in wanted:
+                remove(entry)
+        fsync_dir(self.cache)
+        return self.finish("applied")
+
+    # -- rollback ------------------------------------------------------------
+
+    def rollback_failed(self):
+        return make_error(
+            "rollback_failed", "The update failed and the previous version could not be put back.",
+            detail=((self.tx.get("rollback") or {}).get("error") or {}).get("reason"),
+        )
+
+    def rollback_ready(self):
+        """Make sure there is a way back on record. A journal this version
+        cannot make sense of gets the one that always exists: the image's own
+        release."""
+        tx, paths = self.tx, self.paths
+        rollback = tx.get("rollback")
+        if isinstance(rollback, dict) and isinstance(rollback.get("plan"), list):
+            if rollback.get("target") == "base":
+                return True
+            if rollback.get("target") == "from" and isinstance((tx.get("from") or {}).get("apps"), dict):
+                return True
+        base = read_lock(paths.base_lock)
+        plan = rollback_entries(paths, [], APPS, pins_of(base)) if base else None
+        if plan is None:
+            return False
+        tx["rollback"] = {
+            "target": "base", "fallback": None, "tried": [], "release": base["release"]["version"], "plan": plan,
+        }
+        return True
+
+    def rollback_pins(self):
+        if self.tx["rollback"].get("target") == "base":
+            base = read_lock(self.paths.base_lock)
+            return pins_of(base) if base else None
+        return self.tx["from"]["apps"]
+
+    def next_target(self):
+        """Switch to the second way back, the image's own release. False when
+        there is none left."""
+        tx, paths = self.tx, self.paths
+        rollback = tx["rollback"]
+        rollback.setdefault("tried", []).append(rollback.get("target"))
+        if rollback.get("fallback") != "base" or "base" in rollback["tried"]:
+            return False
+        base = read_lock(paths.base_lock)
+        plan = rollback_entries(paths, [], APPS, pins_of(base)) if base else None
+        if plan is None:
+            return False
+        say(f"{tx['id']}: release {rollback.get('release')} cannot be put back, trying the image's own")
+        rollback.update(target="base", fallback=None, release=base["release"]["version"], plan=plan)
+        tx.setdefault("attempts", {})["rollback"] = 0
+        return True
+
+    def rollback(self, error=None):
+        """Put back what ran before. The first reason on record stays: it is
+        why the release failed."""
+        tx = self.tx
+        if error is not None and not tx.get("error"):
+            tx["error"] = error
+        if not self.rollback_ready():
+            return self.finish("failed", self.rollback_failed())
+        say(f"{tx['id']}: taking the release back ({(tx.get('error') or {}).get('reason')})")
+        self.enter("rolling_back", "migrate")
+        migrate_database(tx, "back")
+        return self.rollback_install(recovering=False)
+
+    def resume_rollback(self):
+        tx = self.tx
+        if not self.rollback_ready():
+            return self.finish("failed", self.rollback_failed())
+        rollback = tx["rollback"]
+        pins = self.rollback_pins()
+        if tx.get("state") == "rolling_back" and tx.get("step") in ("start", "verify", "commit") and pins:
+            if set_matches(self.paths, {package: pins[package] for package in install_names(rollback["plan"])}):
+                if self.boot:
+                    return self.hand_off("rolling_back", "verify")
+                return self.rollback_finish(skip_start=self.ctx.handoff and tx.get("step") == "verify")
+        return self.rollback_install(recovering=True)
+
+    def rollback_install(self, recovering):
+        tx = self.tx
+        while True:
+            rollback = tx["rollback"]
+            self.enter("rolling_back", "install")
+            pins = self.rollback_pins()
+            outcome = False
+            if pins is not None:
+                outcome = self.install_set(
+                    rollback["plan"], pins, [self.tx_dir / "rollback", self.cache, self.paths.base_dir],
+                    lambda package: tx["to"]["apps"][package]["version"] != pins[package]["version"],
+                    recovering,
+                )
+            if outcome is LEAVE:
+                return LEAVE
+            if outcome:
+                break
+            rollback["error"] = self.problem
+            if not self.next_target():
+                return self.finish("failed", self.rollback_failed())
+            recovering = False
+        rollback["installed_mono"] = self.installed_at if self.installed_at is not None else monotonic()
+        rollback["installed_boot"] = boot_id()
+        if self.boot:
+            return self.hand_off("rolling_back", "verify")
+        return self.rollback_finish()
+
+    def rollback_finish(self, skip_start=False):
+        tx, paths = self.tx, self.paths
+        rollback = tx["rollback"]
+        packages = install_names(rollback["plan"])
+        if skip_start:
+            if self.ctx.trigger == "boot":
+                wait_for_boot_restart()
+            if rollback.get("backend_started"):
+                self.wait_backend()
+        else:
+            self.enter("rolling_back", "start")
+            self.start(service_plan(packages), rollback, rollback)
+        self.enter("rolling_back", "verify")
+        # Recorded, and nothing more: there is no further way back from here.
+        baseline = tx.get("baseline") or no_baseline()
+        verify = {}
+        if FIRMWARE in packages:
+            verify["firmware"] = self.firmware_wait(True, bool(rollback.get("backend_started")), baseline)["result"]
+        verify.update(self.smoke_verdict(baseline))
+        rollback["verify"] = verify
+        self.enter("rolling_back", "commit")
+        if rollback.get("target") == "base":
+            # The slot is back on the image's own release, whatever it ran before.
+            write_atomic(paths.committed_lock, paths.base_lock.read_bytes(), mode=0o644, sync=True)
+            for entry in entries(self.cache):
+                remove(entry)
+        return self.finish("rolled_back")
+
+
+# ---------------------------------------------------------------------------
+# The launcher: what the root filesystem's copy does whatever a release brings
+# ---------------------------------------------------------------------------
+
+
+def count_attempt(ctx):
+    """Count this entry against the step the transaction was left at, before
+    anything else is done with it. Every way of coming back to a step is
+    counted, so no transaction can be retried for ever. Returns (counter,
+    whether that was once too often). The counter is None when no transaction
+    is under way, and "resume" when the boot unit left the checks to this run:
+    that entry was planned and counts as nothing."""
+    journal = ctx.journal
+    with journal.locked():
+        record = journal.read()
+        tx = record["active"]
+        if tx is None:
+            return None, False
+        if tx.get("resume"):
+            # The boot unit left the checks to this run on purpose.
+            tx["resume"] = None
+            journal.write(record)
+            ctx.write_status(record)
+            return "resume", False
+        state, step = tx.get("state"), tx.get("step")
+        if state == "applying" and step == "install":
+            counter = "install"
+        elif (state == "applying" and step == "start") or state == "verifying":
+            # A power cut while the release was being checked, or a run that died.
+            counter = "verify" if tx.get("boot_id") != boot_id() else "run"
+        elif (state == "applying" and step in ("prepare", "migrate")) or state == "committing":
+            counter = "run"
+        else:
+            counter = "rollback"
+        attempts = tx.setdefault("attempts", {})
+        attempts[counter] = number(attempts.get(counter)) + 1
+        tx["boot_id"] = boot_id()
+        journal.write(record)
+        ctx.write_status(record)
+        say(f"{tx['id']} was left at {state}:{step}: attempt {attempts[counter]} ({counter})")
+        return counter, attempts[counter] > LIMITS[counter]
+
+
+def stop_delegate(process):
+    kill_group(process.pid, signal.SIGTERM)
+    deadline = monotonic() + DELEGATE_KILL_WAIT
+    while process.poll() is None and monotonic() < deadline:
+        sleep(0.5)
+    if process.poll() is None:
+        kill_group(process.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            process.wait(timeout=DELEGATE_KILL_WAIT)
+
+
+def watch(ctx, process, cap, stale):
+    """Wait for the release's installer and stop it when it does not get on:
+    it shows that it is alive by writing the journal."""
+    journal = ctx.journal
+
+    def signature():
+        found = []
+        for path in (journal.main, journal.fallback):
+            try:
+                info = os.stat(path)
+                found.append((info.st_ino, info.st_mtime_ns, info.st_size))
+            except OSError:
+                found.append(None)
+        return found
+
+    started = changed = monotonic()
+    seen = signature()
+    try:
+        while True:
+            code = process.poll()
+            if code is not None:
+                if code != 0:
+                    say(f"the release's installer ended with exit code {code}")
+                return "ok" if code == 0 else "exit"
+            now, current = monotonic(), signature()
+            if current != seen:
+                seen, changed = current, now
+            if now - changed >= stale or now - started >= cap:
+                say("the release's installer does not get on: stopping it")
+                return "stalled"
+            sleep(DELEGATE_POLL)
+    finally:
+        if process.poll() is None:
+            stop_delegate(process)
+
+
+def delegate(ctx, command):
+    """Have the copy of this tool that came with the release do the work on its
+    transaction. "ok" when it did, otherwise why this copy has to; and the id
+    of the transaction that was meant."""
+    if os.environ.get("METICULOUS_APP_UPDATE_NO_DELEGATE") == "1":
+        return "disabled", None
+    journal = ctx.journal
+    with journal.locked():
+        record = journal.read()
+        tx = record["active"] or record["staged"]
+        if tx is None:
+            return "ok", None
+        tx_id = tx["id"]
+        installer = ctx.tx_dir(tx_id) / "installer"
+        wanted = (tx.get("installer") or {}).get("sha256")
+        try:
+            intact = bool(wanted) and sha256_file(installer) == wanted
+        except OSError:
+            intact = False
+        if not intact:
+            return "damaged", tx_id
+        attempts = tx.setdefault("attempts", {})
+        if number(attempts.get("delegate")) >= LIMITS["delegate"]:
+            return "exhausted", tx_id
+        # Counted before the start: an installer that takes the whole system
+        # down with it is not started a third time.
+        attempts["delegate"] = number(attempts.get("delegate")) + 1
+        journal.write(record)
+        ctx.write_status(record)
+    mode = "boot" if ctx.kind == "boot" else "run"
+    cap = DELEGATE_CAP[mode]
+    if ctx.deadline is not None:
+        cap = max(0, min(cap, ctx.deadline - monotonic()))
+    argv = [
+        PYTHON, "-I", str(installer), command, "--delegated", f"--trigger={ctx.trigger}",
+        f"--lock-fd={ctx.apply_fd}", f"--budget={int(cap)}",
+    ]
+    say(f"{tx_id}: starting the release's own installer")
+    previous = os.environ.get("METICULOUS_APP_UPDATE_HANDOFF")
+    if ctx.handoff:
+        os.environ["METICULOUS_APP_UPDATE_HANDOFF"] = "1"
+    else:
+        os.environ.pop("METICULOUS_APP_UPDATE_HANDOFF", None)
+    try:
+        process = spawn(argv, pass_fds=[ctx.apply_fd])
+    except OSError as error:
+        say(f"the release's installer cannot be started: {error}")
+        return "damaged", tx_id
+    finally:
+        if previous is None:
+            os.environ.pop("METICULOUS_APP_UPDATE_HANDOFF", None)
+        else:
+            os.environ["METICULOUS_APP_UPDATE_HANDOFF"] = previous
+    outcome = watch(ctx, process, cap, DELEGATE_STALE[mode])
+    if outcome == "ok":
+        with journal.locked():
+            record = journal.read()
+            for key in ("active", "staged"):
+                tx = record[key]
+                if tx is not None and tx["id"] == tx_id and number((tx.get("attempts") or {}).get("delegate")):
+                    tx["attempts"]["delegate"] = 0
+                    journal.write(record)
+                    ctx.write_status(record)
+    return outcome, tx_id
+
+
+def file_ended(ctx):
+    """The slot's record, once a transaction that ended and was only not filed
+    is in the history: a copy of this tool from another release may leave
+    one so."""
+    journal = ctx.journal
+    with journal.locked():
+        record = journal.read()
+        if record["active"] is not None and record["active"].get("state") in TERMINAL:
+            record["history"].append(record["active"])
+            record["active"] = None
+            waits_over(ctx.paths, record)
+            journal.write(record)
+            ctx.write_status(record)
+    return record
+
+
+def launch(ctx, command):
+    """What a boot or a run does with the transaction it finds: count the
+    attempt, then let the release's installer work, and end the transaction
+    with this copy's own code when that one cannot."""
+    journal = ctx.journal
+    record = file_ended(ctx)
+    if record["active"] is None and record["staged"] is None:
+        return
+    if record["active"] is not None:
+        counter, over = count_attempt(ctx)
+        if over:
+            with journal.locked():
+                record = journal.read()
+            engine = Engine(ctx)
+            engine.adopt(record["active"])
+            engine.give_up(counter)
+            return
+        ctx.handoff = counter == "resume"
+    outcome, handed = delegate(ctx, command)
+    if outcome == "ok":
+        return
+    # An installer that failed after it had ended its transaction left
+    # nothing to take back.
+    record = file_ended(ctx)
+    engine = Engine(ctx)
+    if outcome == "disabled":
+        engine.work(record)
+        return
+    tx = record["active"] or record["staged"]
+    if tx is None:
+        return
+    if tx["id"] != handed:
+        # A release that was staged meanwhile: its own installer has not had
+        # its turn, so what the other one did is no reason to end it.
+        say(f"{handed}: its installer cannot be used ({outcome}); {tx['id']} took its place and waits for the next run")
+        return
+    say(f"{tx['id']}: the release's own installer cannot be used ({outcome}): this one ends the transaction")
+    engine.adopt(tx)
+    engine.conclude(make_error(
+        "installer_error", "The update's installer failed, so the update was not installed.", detail=outcome,
+    ))
+
+
+def nightly_duty(paths):
+    """The restart of backend and Dial that every night has. It is done here,
+    after the install, so that it can never land in one, and not at all when
+    an install has just restarted them. A shot at that hour is waited for a
+    while; one that goes on keeps the apps up and that night has no restart.
+    It is never left for a run in the day: the backend may be waiting for
+    that run to end."""
+    fs_unlink(paths.nightly_pending)
+    # Their age before the waits: a wait must not make an install's restart
+    # look old and bring a second one.
+    now = monotonic() * 1000000
+    young = 0
+    for unit in (BACKEND_UNIT, DIAL_UNIT):
+        props = unit_props(unit, ["ActiveState", "ActiveEnterTimestampMonotonic"])
+        entered = number(props.get("ActiveEnterTimestampMonotonic"))
+        if props.get("ActiveState") == "active" and 0 < entered and now - entered < NIGHTLY_SKIP_YOUNGER * 1000000:
+            young += 1
+    if young == 2:
+        say("no nightly restart: backend and Dial were started a moment ago")
+        return
+    if not wait_for_idle():
+        say("no nightly restart tonight: the machine stayed busy")
+        return
+    if not flash_guard():
+        say("no nightly restart: the backend is flashing the ESP32")
+        return
+    sh(["systemctl", "start", RESTART_UNIT], timeout=180)
+
+
+def catch_sigterm():
+    def on_term(_signum, _frame):
+        raise Terminated()
+
+    try:
+        return signal.signal(signal.SIGTERM, on_term)
+    except ValueError:
+        return None  # not the main thread: nobody sends it a signal
+
+
+def set_sigterm(handler):
+    if handler is not None:
+        with contextlib.suppress(ValueError):
+            signal.signal(signal.SIGTERM, handler)
+
+
+def closing_status(ctx):
+    """Rewrite status.json from the journal as this invocation leaves it."""
+    journal = ctx.journal
+    try:
+        with journal.locked(timeout=min(journal.wait, 30)):
+            record = journal.read()
+    except LockTimeout:
+        record = journal.peek()
+    ctx.write_status(record)
+    return record
+
+
+def report(error):
+    for line in traceback.format_exc().splitlines():
+        say(line)
+    say(f"internal error: {error!r}")
+
+
+def run_delegated(paths, kind, trigger, options):
+    """Started by the root filesystem's copy, which holds the lock, has counted
+    the attempt and watches: do the work on the transaction and nothing else."""
+    slot = slot_name()
+    try:
+        os.fstat(options.lock_fd)
+    except (OSError, TypeError):
+        raise Usage("--delegated needs the lock its launcher holds (--lock-fd)") from None
+    if not slot:
+        raise Usage("--delegated needs a system started from an update slot")
+    ctx = Context(paths, slot, kind, trigger, budget=options.budget)
+    ctx.apply_fd = options.lock_fd
+    ctx.handoff = os.environ.pop("METICULOUS_APP_UPDATE_HANDOFF", None) == "1"
+    with ctx.journal.locked():
+        record = ctx.journal.read()
+    tx = record["active"] or record["staged"]
+    home = Path(__file__).parent
+    if tx is not None and home.parent == ctx.folder / "tx" and home.name != tx["id"]:
+        # Another release was staged while this copy was being started. The
+        # work on it is for the copy that came with it, at the next run.
+        say(f"{tx['id']} is not the transaction this installer came with ({home.name}): left to its own")
+        return 0
+    Engine(ctx).work(record)
+    return 0
+
+
+def cmd_boot(paths, options):
+    """Before the apps start: finish what a power cut interrupted, and install
+    a release that waits while nothing runs that it would have to stop."""
+    if options.delegated:
+        return run_delegated(paths, "boot", "boot", options)
+    slot = slot_name()
+    if not slot or not paths.tree.is_dir():
+        return 0
+    lock = FileLock(paths.apply_lock)
+    if not lock.acquire(0):
+        say("another run is at work")
+        return 0
+    ctx = Context(paths, slot, "boot", "boot", budget=BOOT_BUDGET)
+    ctx.apply_fd = lock.fd
+    code, by_hand = 0, False
+    previous = catch_sigterm()
+    try:
+        try:
+            if unit_active(BACKEND_UNIT):
+                by_hand = True  # not a boot: the apps run, and this never stops one
+                say("the apps already run: only the status is rewritten")
+            else:
+                with ctx.journal.locked():
+                    slot_identity(ctx)
+                    record = slot_switch(ctx, ctx.journal.read())
+                    cleanup(ctx, record)
+                announce_restore(ctx)
+                launch(ctx, "boot")
+        except Terminated:
+            say("terminated")
+            code = 1
+        except Exception as error:
+            report(error)
+            code = 1
+        finally:
+            set_sigterm(signal.SIG_IGN)
+            if not by_hand:
+                # Whatever happened, the apps must come up.
+                units_up(paths, boot=True)
+            record = closing_status(ctx)
+            if not by_hand and (record["active"] is not None or record["staged"] is not None):
+                sh(["systemctl", "start", "--no-block", BOOT_APPLY_UNIT], timeout=30)
+    finally:
+        lock.release()
+        set_sigterm(previous)
+    return code
+
+
+def cmd_run(paths, options):
+    """The apply step: install the release that waits, or go on with one that
+    was interrupted, then do the night's restart when this is the night's run."""
+    trigger = options.trigger if options.trigger in TRIGGERS else "manual"
+    if options.delegated:
+        return run_delegated(paths, "run", trigger, options)
+    if trigger == "timer":
+        # Whoever holds the lock does the night's restart when this run cannot.
+        with contextlib.suppress(OSError):
+            paths.run_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            write_new(paths.nightly_pending, b"", sync=False)
+    lock = FileLock(paths.apply_lock)
+    if not lock.acquire(0 if options.no_wait else APPLY_LOCK_WAIT):
+        say("another run is at work")
+        return EXIT_LOCK_BUSY if options.no_wait else 0
+    slot = slot_name()
+    ctx, code, terminated = None, 0, False
+    previous = catch_sigterm()
+    try:
+        try:
+            if slot and paths.tree.is_dir():
+                ctx = Context(paths, slot, "run", trigger)
+                ctx.apply_fd = lock.fd
+                with ctx.journal.locked():
+                    slot_identity(ctx)
+                    cleanup(ctx, ctx.journal.read())
+                announce_restore(ctx)
+                launch(ctx, "run")
+        except Terminated:
+            say("terminated")
+            code, terminated = 1, True
+        except Exception as error:
+            report(error)
+            code = 1
+        finally:
+            set_sigterm(signal.SIG_IGN)
+            # Whatever happened, the apps must be left unmasked and started.
+            units_up(paths, boot=False)
+            if ctx is not None:
+                record = closing_status(ctx)
+                if ctx.changed:
+                    ctx.publish()
+                if record["active"] is not None and code == 0:
+                    code = 1  # not finished: the unit is started again and the attempt is counted
+            else:
+                with contextlib.suppress(OSError):
+                    paths.run_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    write_atomic(paths.status, dump(build_status(paths, slot, None, None)), mode=0o644)
+            if not terminated and (trigger == "timer" or paths.nightly_pending.exists()):
+                nightly_duty(paths)
+    finally:
+        lock.release()
+        set_sigterm(previous)
+    return code
+
+
+def read_only_record(paths, slot):
+    """The journal's record for a command that must not write or wait."""
+    if not slot or not paths.slot_dir(slot).is_dir():
+        return None
+    return Journal(paths, slot, 0).peek()
+
+
+def cmd_status(paths, options):
+    slot = slot_name()
+    with output_to(sys.stderr):
+        record = read_only_record(paths, slot)
+        blocked = None
+        if record is not None and record["active"] is None and record["staged"] is not None:
+            # What would keep the waiting release from being installed right now.
+            reason = None
+            if paths.shutdown_scheduled.exists():
+                reason = "reboot_scheduled"
+            elif paths.usb_updating.exists():
+                reason = "usb_update"
+            elif not rauc_idle():
+                reason = "rauc_busy"
+            blocked = {"reason": reason, "at": clock()} if reason else None
+        status = build_status(paths, slot, record, blocked)
+    if options.json:
+        print(json.dumps(status, sort_keys=True), flush=True)
+        return 0
+    match = "installed" if status["release_match"] else "NOT what is installed"
+    say(f"slot {status['slot']}, platform {status['platform']}, release {status['release']} ({match})")
+    say("this system can take app updates" if status["capable"] else "this system cannot take app updates")
+    shown = status["transaction"]
+    if shown is None:
+        say("no update is known")
+        return 0
+    place = status["state"] + (f":{status['step']}" if status["step"] else "")
+    say(f"update {shown['id']} to release {shown['to_release']}: {place}")
+    for change in shown["changes"]:
+        say(f"  {change['package']}: {change['from']} -> {change['to']}")
+    if status["blocked"]:
+        say(f"  not installed now: {status['blocked']['reason']}")
+    if shown["error"]:
+        say(f"  {shown['error'].get('reason')}: {shown['error'].get('message')}")
+    return 0
+
+
+def cmd_attributes(paths, _options):
+    slot = slot_name()
+    with output_to(sys.stderr):
+        attributes = build_attributes(paths, slot, read_only_record(paths, slot))
+    print(json.dumps(attributes, sort_keys=True), flush=True)
+    return 0
+
+
+def cmd_api(_paths, _options):
+    print(json.dumps({"installer_api": LAUNCHER_APIS, "journal_schema": JOURNAL_SCHEMA}, sort_keys=True), flush=True)
+    return 0
+
+
+def cmd_stage(paths, options):
+    return Stage(paths, dry_run=options.dry_run).main()
+
+
+def cmd_restore(paths, options):
+    if not options.base:
+        raise Usage("restore needs --base: the image's own release is the only one it can stage")
+    return Stage(paths, restore=True).main()
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(message)
+
+
+def parse(argv):
+    parser = Parser(prog="meticulous-app-update", description="Install app releases on a Meticulous machine.")
+    commands = parser.add_subparsers(dest="command", parser_class=Parser)
+    commands.required = True
+    stage = commands.add_parser("stage", help="RAUC handler: check a bundle's release and keep it for later")
+    stage.add_argument("--dry-run", action="store_true", help="check and print the plan, keep nothing")
+    stage.set_defaults(run=cmd_stage)
+    boot = commands.add_parser("boot", help="before the apps start: recover, install a waiting release")
+    boot.set_defaults(run=cmd_boot)
+    run = commands.add_parser("run", help="install the waiting release, or go on with an interrupted one")
+    run.add_argument("--trigger", default="manual", help="timer, dial, boot or manual")
+    run.add_argument("--no-wait", action="store_true", help="exit 75 at once when another run is at work")
+    run.set_defaults(run=cmd_run)
+    for command in (boot, run):
+        # How the root filesystem's copy starts the copy a release brought.
+        command.add_argument("--delegated", action="store_true", help=argparse.SUPPRESS)
+        command.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
+        command.add_argument("--budget", type=int, help=argparse.SUPPRESS)
+        if command is boot:
+            command.add_argument("--trigger", default="boot", help=argparse.SUPPRESS)
+    status = commands.add_parser("status", help="what is installed and what an update is doing")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(run=cmd_status)
+    commands.add_parser("attributes", help="the attributes hawkBit is told, as JSON").set_defaults(run=cmd_attributes)
+    commands.add_parser("api", help="what this copy can launch, as JSON").set_defaults(run=cmd_api)
+    restore = commands.add_parser("restore", help="stage a return to the image's own release")
+    restore.add_argument("--base", action="store_true")
+    restore.set_defaults(run=cmd_restore)
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    try:
+        options = parse(sys.argv[1:] if argv is None else list(argv))
+    except Usage as error:
+        say(f"usage: {error}")
+        return EXIT["usage"]
+    except SystemExit as stop:  # --help
+        return stop.code if isinstance(stop.code, int) else 0
+    try:
+        return options.run(Paths(), options)
+    except Usage as error:
+        say(f"usage: {error}")
+        return EXIT["usage"]
+    except Exception as error:
+        report(error)
+        return EXIT["internal"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,10 +1,14 @@
 [Unit]
-Description=Nightly call to meticulous-restart
+Description=Nightly app update step, which ends with the restart of backend and Dial
 
 [Timer]
 OnCalendar=*-*-* 03:00:00
 # We do not want it to be executed if the system was off at 3am
 Persistent=false
+# The apply step installs a waiting app update and then starts
+# meticulous-restart.service itself. One timer for both, so the nightly restart
+# can never land inside an install or a firmware flash.
+Unit=meticulous-app-update@timer.service
 
 [Install]
 WantedBy=timers.target

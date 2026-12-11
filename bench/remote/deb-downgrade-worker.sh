@@ -65,6 +65,16 @@ sys.exit(0 if urllib.request.urlopen(sys.argv[1], timeout=5).status == 200 else 
 PY
 }
 
+# http_true <url> <key>: answers 200 with a JSON object whose <key> is true.
+# A missing key is not true.
+function http_true() {
+    python3 - "$1" "$2" <<'PY' 2>/dev/null
+import json, sys, urllib.request
+answer = json.load(urllib.request.urlopen(sys.argv[1], timeout=5))
+sys.exit(0 if isinstance(answer, dict) and answer.get(sys.argv[2]) is True else 1)
+PY
+}
+
 # wait_for <seconds> <command>...
 function wait_for() {
     local deadline=$((SECONDS + $1))
@@ -347,8 +357,11 @@ function dial_settled() {
     systemctl is-active -q meticulous-dial.service && [ "$before" = "$after" ]
 }
 
+# health <app> [restoring]: the app works. On the restore a held flash is
+# only reported: the original build is back, and the flash stays held as
+# before the check.
 function health() {
-    local app="$1"
+    local app="$1" restoring="${2:-}"
     case "$app" in
     meticulous-backend)
         wait_for "$HEALTH_TIMEOUT" http_ok http://127.0.0.1:8080/api/v1/settings || { log "$app: API does not answer on port 8080"; return 1; }
@@ -364,6 +377,17 @@ function health() {
         if journalctl -u meticulous-backend.service --since "$activated_at" --no-pager | grep -q "outdated, upgrading"; then
             log "$app: THE BACKEND STARTED A FIRMWARE FLASH"
             return 1
+        fi
+        # A newer backend holds the flash until the machine rests and logs
+        # no "outdated, upgrading" until then; the flash runs all the same.
+        # An older backend does not have the key.
+        if http_true http://127.0.0.1:8080/api/v1/smoke-validation firmware_flash_held; then
+            if [ -n "$restoring" ]; then
+                log "$app: the backend holds a firmware flash until the machine rests: purge, let it run and do not power off"
+            else
+                log "$app: THE BACKEND HOLDS A FIRMWARE FLASH until the machine rests"
+                return 1
+            fi
         fi
         ;;
     meticulous-watcher)
@@ -433,7 +457,7 @@ function restore_app() {
     [ "$installed" -eq 0 ] || return 1
     leftover="$(deb_differences "$app" "$deb")"
     [ -z "$leftover" ] || { log "$app: files still differ after the restore: $leftover"; return 1; }
-    activate "$app" && health "$app"
+    activate "$app" && health "$app" restoring
 }
 
 # repair_commands <app> <restore source>: what puts the app back by hand.
