@@ -318,6 +318,52 @@ class ShellScriptTests(unittest.TestCase):
         for verdict in ('echo "CHECK 3: PASS"', 'echo "CHECK 3: INCOMPLETE', 'echo "CHECK 3: FAIL"'):
             self.assertIn(verdict, worker)
 
+    def test_a_firmware_flash_fails_the_downgrade_check_of_the_backend(self):
+        """A backend that starts on other firmware files than the ESP32 runs
+        flashes them. A newer backend holds the flash while the machine is
+        busy and logs no "outdated, upgrading" until it runs. Without asking
+        it, the check passes a downgrade that leaves a flash to run on the
+        bench machine once the check is over."""
+        worker = BENCH / "remote" / "deb-downgrade-worker.sh"
+        backend = FakeBackend()
+        self.addCleanup(backend.close)
+        functions = shell_function(worker, "http_true") + shell_function(worker, "health").replace("http://127.0.0.1:8080", backend.url)
+        # Everything else the backend's check asks passes.
+        stubs = (
+            'function log() { echo "$*"; }\n'
+            "function wait_for() { return 0; }\n"
+            "function http_ok() { return 0; }\n"
+            'function systemctl() { case "$1" in is-failed) return 1 ;; is-active) [ "$2" = -q ] || echo active ;; esac; }\n'
+            'function journalctl() { printf "%s" "$JOURNAL"; }\n'
+            "ssh_before=active activated_at=@1765076400\n"
+        )
+        logged = "Firmware 0.2.24 is outdated, upgrading\n"
+        held = "Firmware 0.2.24 will be upgraded once the machine rests (status: click to purge)\n"
+        cases = [
+            # An older backend has no such key.
+            ({"esp32_responding": True}, "", None),
+            ({"esp32_responding": True}, logged, "THE BACKEND STARTED A FIRMWARE FLASH"),
+            ({"esp32_responding": True, "firmware_flash_held": False, "firmware_flashing": False}, "", None),
+            ({"esp32_responding": True, "firmware_flash_held": True, "firmware_flashing": False}, held, "THE BACKEND HOLDS A FIRMWARE FLASH"),
+            (None, "", None),  # no answer to read: nothing held
+        ]
+        for smoke, journal, failure in cases:
+            with self.subTest(smoke=smoke, journal=journal):
+                backend.smoke = smoke
+                done = run("bash", "-c", f"{stubs}{functions}\nhealth meticulous-backend", env=dict(os.environ, JOURNAL=journal))
+                self.assertEqual(done.returncode, 1 if failure else 0, done.stdout + done.stderr)
+                if failure:
+                    self.assertIn(f"meticulous-backend: {failure}", done.stdout)
+
+        # The restore put the original build back, and its backend holds the
+        # flash as it did before the check: no "NOT RESTORED", which would
+        # send the operator to reinstall a package that is in place.
+        backend.smoke = {"esp32_responding": True, "firmware_flash_held": True, "firmware_flashing": False}
+        done = run("bash", "-c", f"{stubs}{functions}\nhealth meticulous-backend restoring", env=dict(os.environ, JOURNAL=held))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("the backend holds a firmware flash until the machine rests", done.stdout)
+        self.assertIn('activate "$app" && health "$app" restoring', worker.read_text())
+
     def test_apps_are_the_lockfile_apps(self):
         lock = load(REPO_ROOT / "generate-app-lock.py", "generate_app_lock")
         listed = re.search(r'BENCH_APPS="([^"]+)"', (BENCH / "lib.sh").read_text()).group(1)

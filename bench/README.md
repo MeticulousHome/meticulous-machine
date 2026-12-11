@@ -359,6 +359,7 @@ Things to know:
 | "THE MACHINE IS NOT AS FOUND" | A maintainer script of NEW or OLD changed something the restored package does not put back (a disabled unit, a removed package, a unit file). The handler would inherit that side effect on every rollback; the diff names it. Undo it by hand. |
 | "the worker died without a verdict" | The worker was killed (reboot, power loss, full disk). A package may be between two versions; read `worker.log` on the machine. |
 | "THE BACKEND STARTED A FIRMWARE FLASH" | The firmware files on the machine did not match the ESP32 before the check. Let the flash finish and do not power off. |
+| "THE BACKEND HOLDS A FIRMWARE FLASH" | The same, with a backend that holds the flash until the machine rests: idle, not waiting for a purge and no preheat, for two minutes if it was busy. Its boot then purges, also with the piston at the top. Let the flash run, and do not power off. The restore only reports it: the original build holds the flash as before. |
 
 ## Check 4: app bundle by USB
 
@@ -457,7 +458,7 @@ installed from there with `rauc install`, which the handler records as origin `m
 | 7 | Rollback: the Dial is masked (`systemctl mask`, while it keeps running), then a release that restarts it is applied | `r1`, `r2` | `rolled_back`; dpkg back at the pins of `r1`; `app_update_error=smoke:...`; `app_smoke_*` set; no crash report started |
 | 8 | Back to base: with the `base` bundle, then with `restore --base` | `r1`, `base` | both `applied`; every package the plan installs comes from `base`; the cache is empty |
 | 9 | Skip releases both ways: `r1` to `r3`, then `r3` to `r1` | `r1`, `r3` | both `applied`; on the way down Dial and watcher come from `base` |
-| 10 | Firmware change, then again with `disallow_firmware_flashing` | `firmware` | first `firmware.result=applied`, then `not_applied` without a wait. Reports the pinned and the reported version and the seconds the transaction took after dpkg |
+| 10 | Firmware change, then again with `disallow_firmware_flashing` | `firmware` | first `firmware.result=applied`, then `not_applied` without a wait. Reports the pinned and the reported version and the seconds the transaction took after dpkg. `held` fails it: the machine did not rest (idle, not waiting for a purge and no preheat), so a backend that holds the flash until then did not flash within the wait |
 | 11 | Crash and power loss: the installer is stopped at `applying:install`, `verifying:smoke` and `rolling_back:install` and the power is cut each time; then it is made to exit at `applying:install` | `r1`, `r2` | `applied`, `applied`, `rolled_back`, `rolled_back`; dpkg at the pins of the lockfile and the three apps running after each |
 | 12 | Concurrency: a second bundle during an apply; a stick during an apply; a stick while the handler of a hawkBit delivery runs | `r1`, `r2`; `r2` on the stick | the second release is staged, and applied by the next trigger; dpkg at the pins of one lockfile; origins `manual`, `usb` and `hawkbit` recorded as delivered |
 | 13 | Full image over a slot (by hand, see below) | `r1`, `r2` | the staged transaction is `superseded` (`slot_rewritten`); cache empty; the attributes report this slot's dpkg versions |

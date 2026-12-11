@@ -194,8 +194,20 @@ class Machine:
         self.depth, self.entered = 0, 0.0       # calls of the installer under way, and when the first began
         self.backend_log = ""
         self.esp_version, self.esp_dead = BASE_VERSIONS[FIRMWARE], False
+        # A backend that holds its flash until the machine rests, and reports
+        # firmware_flash_held and firmware_flashing. Without it, the backend
+        # of before: it flashes as it starts and the ESP32 is silent meanwhile.
+        self.backend_holds, self.hold = False, None
+        # A preheat keeps the status "idle", and the backend holds the flash
+        # until it ends: the user means to brew soon.
+        self.preheating = False
+        self.settle_seconds, self.reboot_seconds, self.reboot_until = 120.0, 10.0, None
+        # Once it answers again, the new firmware runs its boot purge (status
+        # "boot") for some seconds more.
+        self.boot_purge_seconds, self.boot_purge_until = 2.5, None
         self.machine_status = "idle"            # what the ESP32 last reported: "heating" in a shot
         self.flash_seconds, self.flash_until, self.flash_works = 20.0, None, True
+        self.flashes = []                       # [start, end] of each flash the backend started
         self.flashing_disabled = False
         self.backend_ready_at, self.backend_init_seconds = 0.0, 4.0
         self.dial_started_at, self.dial_fixed, self.dial_marks_due = 0.0, False, True
@@ -251,6 +263,42 @@ class Machine:
         text = hashlib.md5(f"boot {self.boot_number}".encode()).hexdigest()
         (self.root / "proc/sys/kernel/random/boot_id").write_text(text + "\n")
 
+    @property
+    def machine_status(self):
+        return self._machine_status
+
+    @machine_status.setter
+    def machine_status(self, status):
+        if status != getattr(self, "_machine_status", None):
+            self.status_since = self.mono
+        self._machine_status = status
+        if self.hold is not None and status != "idle":
+            self.hold["settle"] = True
+
+    def start_flash(self):
+        """The backend flashes the firmware files."""
+        self.flash_until = self.mono + self.flash_seconds
+        self.flashes.append([self.mono, self.flash_until])
+        self.backend_log += f"Firmware {self.esp_version} is outdated, upgrading\n"
+
+    def held_flash_due(self):
+        """A held flash starts on an idle machine: at once when the backend
+        found it idle, else once it has stayed idle for the settle."""
+        hold = self.hold
+        if hold is None or self.flash_until is not None or self.machine_status != "idle" or self.preheating:
+            return
+        if hold["settle"] and self.mono - self.status_since < self.settle_seconds:
+            return
+        self.hold = None
+        self.start_flash()
+
+    def backend_stops(self):
+        """SIGTERM: a backend that holds lets a flash that runs end first, and
+        its hold goes with it."""
+        if self.backend_holds and self.flash_until is not None:
+            self.tick(self.flash_until - self.mono)
+        self.hold = None
+
     def tick(self, seconds=0.0):
         if self.dying:
             raise self.dying
@@ -259,9 +307,18 @@ class Machine:
         if self.depth and self.mono - self.entered > ENDLESS:
             raise Endless(f"still at work after {int(self.mono - self.entered)} s")
         if self.flash_until is not None and self.mono >= self.flash_until:
-            self.flash_until = None
+            ended, self.flash_until = self.flash_until, None
             if self.flash_works:
                 self.esp_version = tool.firmware_bin_version(self.paths.firmware_bin)
+            if self.backend_holds:
+                # The ESP32 resets and boots the new firmware: silent a while.
+                self.reboot_until = ended + self.reboot_seconds
+        if self.reboot_until is not None and self.mono >= self.reboot_until:
+            self.boot_purge_until = self.reboot_until + self.boot_purge_seconds
+            self.reboot_until = None
+        if self.boot_purge_until is not None and self.mono >= self.boot_purge_until:
+            self.boot_purge_until = None
+        self.held_flash_due()
         dial = self.units[DIAL_UNIT]
         if self.dial_marks_due and dial["active"] and self.mono >= self.dial_started_at + 3:
             # A Dial writes its markers once, a moment after it started.
@@ -450,6 +507,8 @@ class Machine:
             return False
         if state["active"] and not restart:
             return True
+        if unit == BACKEND_UNIT and state["active"]:
+            self.backend_stops()
         if self.start_fails(unit):
             state["active"] = False
             return False
@@ -458,9 +517,15 @@ class Machine:
             self.backend_ready_at = self.mono + self.backend_init_seconds
             stamped = tool.firmware_bin_version(self.paths.firmware_bin)
             if stamped != self.esp_version and not self.flashing_disabled and not self.esp_dead:
-                # A backend that starts on other firmware files flashes them.
-                self.flash_until = self.mono + self.flash_seconds
-                self.backend_log += f"Firmware {self.esp_version} is outdated, upgrading\n"
+                if self.backend_holds:
+                    # It holds the flash while the machine is busy.
+                    self.hold = {"settle": self.machine_status != "idle"}
+                    self.backend_log += (f"Firmware {self.esp_version} will be upgraded once the machine rests "
+                                         f"(status: {self.machine_status})\n")
+                    self.held_flash_due()
+                else:
+                    # A backend that starts on other firmware files flashes them.
+                    self.start_flash()
         if unit == DIAL_UNIT:
             self.dial_started_at, self.dial_marks_due = self.mono, True
             self.notifications_at_dial_start = bool(self.notifications)
@@ -497,6 +562,8 @@ class Machine:
             return ""
         if verb == "stop":
             for unit in units:
+                if unit == BACKEND_UNIT and self.units[unit]["active"]:
+                    self.backend_stops()
                 self.units[unit]["active"] = False
             return ""
         if verb in ("start", "restart"):
@@ -556,12 +623,24 @@ class Machine:
         if not self.units[BACKEND_UNIT]["active"]:
             return None
         flashing = self.flash_until is not None
-        return {
+        answer = {
             "backend_initialized": self.mono >= self.backend_ready_at and (BACKEND, self.dpkg[BACKEND][1]) not in self.broken,
             "esp32_responding": not flashing and not self.esp_dead,
             "firmware_version": self.esp_version,
             "machine_status": self.machine_status,
         }
+        if self.backend_holds:
+            # The ESP32 answers with its old firmware until the flash resets
+            # it, is silent while it boots, and then reports the new one.
+            booting = self.reboot_until is not None
+            if self.boot_purge_until is not None:
+                answer["machine_status"] = "boot"
+            answer.update(
+                esp32_responding=not booting and not self.esp_dead,
+                firmware_version=None if booting else self.esp_version,
+                firmware_flashing=flashing, firmware_flash_held=self.hold is not None,
+            )
+        return answer
 
     def http_json(self, url, timeout=5):
         self.tick(0.02)
@@ -658,6 +737,7 @@ class Machine:
         self.new_boot_id()
         self.mono, self.now = 12.0, self.now + 40
         self.booting, self.queued, self.flash_until = True, set(), None
+        self.hold, self.reboot_until, self.boot_purge_until, self.status_since = None, None, None, self.mono
         self.backend_log = ""
         for state in self.units.values():
             state.update(active=False, started=0.0, entered=0.0)
@@ -2024,6 +2104,41 @@ class ApplyTests(InstallerTest):
         self.assertSettled("applied", "R1")
         self.assertLess(machine.mono - started, 120)
 
+    def test_a_backend_that_says_it_flashes_is_never_stopped(self):
+        """A newer backend keeps the ESP32 answering with its old firmware
+        while it writes the new one, so a silent ESP32 is no sign of its
+        flash. Without taking its word the installer stops it in the middle
+        of a flash, and a flash that outlasts the backend's own wait leaves
+        the ESP32 without firmware."""
+        machine = self.machine
+        machine.backend_holds = True
+        # A boot purge longer than a poll, so a look lands in it.
+        machine.boot_purge_seconds = 2 * tool.POLL + 1
+        self.stage()
+        # Nothing in the log: only the backend's word shows the flash.
+        machine.flash_until = machine.mono + 100
+        seen = []
+        machine.on_command = lambda argv: seen.append(machine.flash_until) if argv[:2] == ["systemctl", "stop"] else None
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(seen, [None], "the backend was stopped once, after the flash")
+        self.assertEqual(machine.backend_log, "")
+        # Nor before the ESP32 booted the new firmware: what worked before is
+        # measured with the ESP32 answering, so a release that breaks it is
+        # caught, and not in its boot purge, which reads as a busy machine
+        # and puts the release off.
+        self.assertIs(machine.last()["baseline"]["checks"]["esp32_responding"], True)
+
+        # A flash that does not end within ten minutes: not now.
+        machine = self.new_machine()
+        machine.backend_holds = True
+        tx_id = self.stage()
+        machine.flash_until = machine.mono + 5000
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("firmware_flash", tx_id)
+        self.assertTrue(tool.FLASH_GUARD <= machine.mono - started < tool.FLASH_GUARD + 100, machine.mono - started)
+
     def test_a_shot_is_never_cut_short(self):
         for status in ("heating", "closing valve", "purge"):
             with self.subTest(status):
@@ -2196,6 +2311,31 @@ class ApplyTests(InstallerTest):
         for answer, busy in answers:
             with self.subTest(answer=answer), mock.patch.object(tool, "backend_state", return_value=answer):
                 self.assertIs(tool.machine_busy(), busy)
+
+    def test_what_counts_as_a_running_flash(self):
+        """A newer backend says whether it flashes, and the ESP32 is silent
+        only while it boots after the flash. Read the old way, its flash goes
+        unseen and the backend is stopped in the middle of it; read the new
+        way, an older backend's flash would go unseen."""
+        logged = "Firmware 0.2.19 is outdated, upgrading\n"
+        answers = [
+            (None, logged, False),  # the backend does not answer
+            # An older backend does not say: a silent ESP32 and a flash announced not long ago.
+            ({"esp32_responding": False}, logged, True),
+            ({"esp32_responding": False}, "", False),
+            ({"esp32_responding": True}, logged, False),
+            # A newer one says, and is believed, whatever the ESP32 and the log show.
+            ({"esp32_responding": True, "firmware_flashing": True, "firmware_flash_held": False}, "", True),
+            # The ESP32 boots right after the flash the backend announced.
+            ({"esp32_responding": False, "firmware_flashing": False, "firmware_flash_held": False}, logged, True),
+            ({"esp32_responding": False, "firmware_flashing": False, "firmware_flash_held": False}, "", False),
+            # A held flash has not started.
+            ({"esp32_responding": True, "firmware_flashing": False, "firmware_flash_held": True}, "", False),
+        ]
+        for answer, log, flashing in answers:
+            with self.subTest(answer=answer, log=bool(log)), mock.patch.object(tool, "backend_state", return_value=answer):
+                self.machine.backend_log = log
+                self.assertIs(tool.flashing_now(), flashing)
 
     def test_a_silent_esp32_without_an_announced_flash_holds_nothing_up(self):
         machine = self.machine
@@ -2588,6 +2728,188 @@ class ApplyTests(InstallerTest):
         tx = self.assertRolledBack(tx_id, "dpkg", FIRMWARE)
         self.assertEqual(tx["error"]["step"], "applying:install")
         self.assertEqual(tool.firmware_bin_version(machine.paths.firmware_bin), "0.2.20")
+
+    def held_flash(self, idle_after=None):
+        """A backend that holds its flash comes up with the machine at "click
+        to purge": a shot started on the Dial just before the backend was
+        stopped, and the ESP32 ran it on its own. The machine turns idle
+        `idle_after` seconds into the firmware wait, if ever. Gives the start
+        and end of each firmware wait, and the journal writes as (step, time)."""
+        machine = self.machine
+        machine.backend_holds = True
+        waits, saves = [], []
+        real_wait, real_save = tool.Engine.firmware_wait, tool.Engine.save
+
+        def hook(argv):
+            if argv[:2] == ["systemctl", "start"] and BACKEND_UNIT in argv and not waits:
+                machine.machine_status = "click to purge"
+
+        def nap(duration, real=machine.sleep):
+            real(duration)
+            if idle_after is not None and waits and machine.machine_status != "idle" and machine.mono >= waits[0] + idle_after:
+                machine.machine_status = "idle"
+
+        def firmware_wait(engine, *arguments):
+            waits.append(machine.mono)
+            try:
+                return real_wait(engine, *arguments)
+            finally:
+                waits.append(machine.mono)
+
+        def save(engine):
+            saves.append((engine.tx["step"], machine.mono))
+            return real_save(engine)
+
+        machine.on_command = hook
+        for patcher in (mock.patch.object(tool, "sleep", nap), mock.patch.object(tool.Engine, "firmware_wait", firmware_wait),
+                        mock.patch.object(tool.Engine, "save", save)):
+            patcher.start()
+            machine.patchers.append(patcher)  # undone with the machine's own, in the right order
+        return waits, saves
+
+    def test_a_flash_the_backend_holds_past_the_wait_keeps_the_release(self):
+        """A machine left at "click to purge" holds the flash of the new
+        firmware for as long as nobody comes. Without "held" the wait runs out
+        as a timeout: a release that did nothing wrong is taken back, counted
+        bad, and the ESP32 is flashed back once the user clicks purge."""
+        machine = self.machine
+        waits, saves = self.held_flash()
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("held", "0.2.20"))
+        self.assertIsNone(tx["error"])
+        self.assertNotIn("rolling_back", machine.events)
+        self.assertEqual(machine.journal()["bad"], {})
+        # The machine stayed busy: the wait took its usual time, and nothing was flashed.
+        self.assertEqual(len(waits), 2)
+        self.assertTrue(tool.FIRMWARE_WAIT <= waits[1] - waits[0] < tool.FIRMWARE_WAIT + 2 * tool.POLL, waits)
+        self.assertEqual((machine.esp_version, machine.flashes), ("0.2.20", []))
+        self.assertNotIn("outdated, upgrading", machine.backend_log)
+        self.assertIn("the backend holds the firmware flash until the machine rests", "".join(machine.output))
+        self.assertEqual(machine.status()["transaction"]["firmware"], {"changed": True, "result": "held"})
+        self.assertEqual(json.loads(self.attributes())["app_update_firmware"], "held")
+
+    def test_a_held_flash_that_starts_within_the_wait_is_checked_like_any_other(self):
+        """The user clicks purge well within the wait, and the backend flashes
+        once the machine has rested. Without waiting for it a firmware that
+        does not boot would be kept, with no way back."""
+        machine = self.machine
+        waits, saves = self.held_flash(idle_after=200)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("applied", "0.2.21"))
+        [(started, ended)] = machine.flashes
+        self.assertGreaterEqual(started - (waits[0] + 200), machine.settle_seconds)
+        self.assertLess(waits[1] - waits[0], tool.FIRMWARE_WAIT)
+
+        # A firmware the ESP32 does not take is taken back, as without the hold.
+        machine = self.new_machine()
+        machine.flash_works = False
+        waits, saves = self.held_flash(idle_after=200)
+        tx_id = self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "firmware", "timeout")
+        self.assertEqual(len(machine.flashes), 1)
+
+    def test_a_held_flash_that_ends_just_before_the_wait_runs_out_is_waited_for(self):
+        """The ESP32 reports nothing for some seconds after a flash while it
+        boots. Without the grace a flash that ended just before the end of
+        the wait reads as a timeout: a good release is taken back, the ESP32
+        is flashed a second time, back to the old firmware, and the release
+        is counted bad."""
+        machine = self.machine
+        # Idle for the settle and the flash to end a few seconds before the
+        # wait would; the status is looked at once a poll.
+        waits, saves = self.held_flash(idle_after=tool.FIRMWARE_WAIT - machine.settle_seconds - machine.flash_seconds - 5)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("applied", "0.2.21"))
+        [(started, ended)] = machine.flashes
+        self.assertTrue(-5 < ended - (waits[0] + tool.FIRMWARE_WAIT) < 0, ended - waits[0])
+        self.assertGreater(waits[1] - waits[0], tool.FIRMWARE_WAIT)
+
+    def test_a_held_flash_on_an_idle_machine_at_the_end_of_the_wait_is_waited_for(self):
+        """The user clicks purge shortly before the wait runs out, and the
+        backend flashes once the machine has rested. Without the wait the
+        release is kept as "held" with the flash a minute away and nobody to
+        see whether the new firmware boots."""
+        machine = self.machine
+        waits, saves = self.held_flash(idle_after=tool.FIRMWARE_WAIT - 40)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("applied", "0.2.21"))
+        [(started, ended)] = machine.flashes
+        self.assertGreater(started, waits[0] + tool.FIRMWARE_WAIT)
+        self.assertTrue(tool.FIRMWARE_WAIT < waits[1] - waits[0] < tool.FIRMWARE_WAIT + tool.HELD_GRACE, waits)
+        # The journal is written as the wait goes past its usual end: the
+        # launcher stops a delegate that leaves it alone for too long.
+        self.assertTrue([at for step, at in saves if step == "firmware" and waits[0] + tool.FIRMWARE_WAIT <= at < waits[1]], saves)
+
+    def test_a_held_flash_during_a_preheat_is_waited_for_once(self):
+        """A preheat keeps the status "idle", and the backend holds the flash
+        until it ends. The wait goes on once for a flash that may be about to
+        start, then ends as "held". Without the "once" it goes on in steps to
+        its cap, about ten minutes more, on every machine left preheating."""
+        machine = self.machine
+        machine.preheating = True
+        waits, saves = self.held_flash(idle_after=10)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["firmware"]["result"], "held")
+        self.assertEqual(machine.flashes, [])
+        took = waits[1] - waits[0]
+        self.assertTrue(tool.FIRMWARE_WAIT + tool.HELD_GRACE <= took < tool.FIRMWARE_WAIT + tool.HELD_GRACE + 2 * tool.POLL, took)
+
+    def test_a_flash_that_does_not_end_ends_the_wait_at_its_cap(self):
+        """A flash that runs on (a stuck espflash) moves the end of the wait
+        on every look, up to the cap. Without the cap the installer waits
+        until the launcher kills it for a journal left alone, and the release
+        is taken back by the failsafe instead of by the installer."""
+        machine = self.machine
+        machine.flash_seconds = tool.FIRMWARE_WAIT + tool.FLASH_GUARD
+        real_start = machine.start_flash
+
+        def start_flash():
+            real_start()
+            machine.flash_seconds = 20.0  # the flash back after the rollback ends as usual
+
+        machine.start_flash = start_flash
+        waits, saves = self.held_flash(idle_after=0)
+        tx_id = self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertRolledBack(tx_id, "firmware", "timeout")
+        took = waits[1] - waits[0]
+        self.assertTrue(tool.FIRMWARE_WAIT + tool.FLASH_GUARD <= took < tool.FIRMWARE_WAIT + tool.FLASH_GUARD + 2 * tool.POLL, took)
+
+    def test_a_backend_that_misses_the_last_look_still_holds_the_flash(self):
+        """The backend does not answer the look at the end of the wait (a
+        slow reply, a restart): what it said last stands. Without it the
+        held flash reads as a timeout, and a good release is taken back and
+        counted bad."""
+        machine = self.machine
+        waits, saves = self.held_flash()
+        real_answer = machine.backend_answer
+
+        def answer():
+            if len(waits) == 1 and waits[0] + tool.FIRMWARE_WAIT - 3 <= machine.mono <= waits[0] + tool.FIRMWARE_WAIT + 3:
+                return None
+            return real_answer()
+
+        machine.backend_answer = answer
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["firmware"]["result"], "held")
+        self.assertEqual(machine.journal()["bad"], {})
 
     # -- commit --------------------------------------------------------------
 

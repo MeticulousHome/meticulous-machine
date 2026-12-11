@@ -130,6 +130,8 @@ BACKEND_WAIT = 180
 NGINX_WAIT = 60
 RESTART_UNIT_WAIT = 120
 FIRMWARE_WAIT = 600
+FLASH_GRACE = 120
+HELD_GRACE = 150
 SMOKE_WAIT = 180
 SMOKE_CALL_TIMEOUT = 120
 STABILITY_HOLD = 30
@@ -1147,10 +1149,17 @@ def flash_logged():
 
 
 def flashing_now():
-    """Whether a firmware flash looks to be running: the ESP32 is silent and
-    the backend announced the flash not long ago."""
+    """Whether a firmware flash looks to be running. A backend that reports
+    `firmware_flashing` is taken at its word: it keeps the ESP32 answering
+    with the old firmware while it writes the new one. Otherwise the ESP32
+    is silent and the backend announced a flash not long ago: an older
+    backend's flash, or the ESP32's boot right after one."""
     state = backend_state()
-    return state is not None and state.get("esp32_responding") is False and flash_logged()
+    if state is None:
+        return False
+    if state.get("firmware_flashing") is True:
+        return True
+    return state.get("esp32_responding") is False and flash_logged()
 
 
 def flash_guard():
@@ -1161,10 +1170,26 @@ def flash_guard():
         return True
     say("the backend is flashing the ESP32: waiting for it")
     deadline = monotonic() + FLASH_GUARD
+    booted_by = None
     while monotonic() < deadline:
         sleep(POLL)
         state = backend_state()
-        if state is None or state.get("esp32_responding") is not False:
+        if state is None:
+            return True
+        if state.get("firmware_flashing") is True:
+            booted_by = None
+            continue
+        if "firmware_flashing" in state:
+            # The flash is over and the ESP32 boots the new firmware: silent a
+            # few seconds, then its boot purge. What is done next would read
+            # the first as broken and the second as busy.
+            if state.get("esp32_responding") is not False and state.get("machine_status") != "boot":
+                return True
+            booted_by = booted_by or monotonic() + FLASH_GRACE
+            if monotonic() >= booted_by:
+                return True
+            continue
+        if state.get("esp32_responding") is not False:
             return True
         if not flash_logged():
             break  # the announcement is older than any flash takes
@@ -3283,16 +3308,27 @@ class Engine:
         """Wait until the ESP32 runs the firmware the files hold. The backend
         flashes on any start where the two differ, whether or not this
         release changed the files, so the wait is the same either way; only
-        a firmware this release brought can fail it."""
+        a firmware this release brought can fail it.
+
+        A newer backend holds the flash until the machine rests, and says
+        when it holds and when it flashes. A flash that runs moves the end of
+        the wait, and so does, once, a held flash on an idle machine: it
+        starts once the machine has rested a while. A flash that is still
+        held at the end is "held": the machine is in use, which is no fault
+        of the release. The result is one of applied, unchanged, not_applied,
+        held, timeout and mismatch."""
         outcome = {"result": "unchanged", "reported": None, "flashing_disabled": None}
         if not started:
             return outcome  # no backend start, no flash
         if not changed and (baseline.get("checks") or {}).get("esp32_responding") is False:
             return outcome  # it was silent before: nothing to wait for
-        deadline = monotonic() + FIRMWARE_WAIT
+        start = monotonic()
+        deadline, cap = start + FIRMWARE_WAIT, start + FIRMWARE_WAIT + FLASH_GUARD
+        rest_waited = saved = told = held = False
         while True:
             stamped = firmware_bin_version(self.paths.firmware_bin)
-            state = backend_state() or {}
+            answer = backend_state()
+            state = answer or {}
             reported = state.get("firmware_version") if state.get("esp32_responding") is True else None
             outcome["reported"] = reported if isinstance(reported, str) else None
             if outcome["reported"] and fw_equal(outcome["reported"], stamped):
@@ -3303,8 +3339,31 @@ class Engine:
                 # The user's setting: the files are in place and not flashed.
                 outcome["result"] = "not_applied" if changed else "unchanged"
                 return outcome
+            if answer is not None:
+                # A look without an answer (a restart, a slow reply) keeps
+                # what the backend said last.
+                held = answer.get("firmware_flash_held") is True
+            if held and not told:
+                told = True
+                say("the backend holds the firmware flash until the machine rests")
+            if state.get("firmware_flashing") is True:
+                # Counted from the last look that saw it: the flash, then the
+                # ESP32's boot, during which the backend reports neither.
+                deadline = min(cap, max(deadline, monotonic() + FLASH_GRACE))
+            if monotonic() >= deadline and held and not rest_waited and state.get("machine_status") == "idle":
+                # The backend starts it once the machine has rested a while.
+                rest_waited = True
+                deadline = min(cap, monotonic() + HELD_GRACE)
+            if deadline > start + FIRMWARE_WAIT and not saved:
+                # The launcher stops a delegate that leaves the journal alone
+                # for DELEGATE_STALE: the wait now runs past its usual end.
+                saved = True
+                self.save()
             if monotonic() >= deadline:
-                outcome["result"] = "timeout" if changed else "mismatch"
+                if held:
+                    outcome["result"] = "held"
+                else:
+                    outcome["result"] = "timeout" if changed else "mismatch"
                 return outcome
             sleep(POLL)
 
@@ -3383,6 +3442,7 @@ class Engine:
         firmware = tx["firmware"]
         baseline = tx.get("baseline") or no_baseline()
         firmware.update(self.firmware_wait(bool(firmware.get("changed")), bool(firmware.get("backend_started")), baseline))
+        # A "held" flash goes on to the checks: it waits for the machine.
         if firmware["result"] == "timeout":
             return self.rollback(make_error(
                 "firmware", "The machine's controller did not take the new firmware.", detail="timeout",
