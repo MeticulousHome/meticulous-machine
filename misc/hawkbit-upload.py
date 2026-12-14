@@ -1692,6 +1692,15 @@ if __name__ == "__main__":
         help="Print planned Hawkbit changes without creating, updating, deleting, uploading, assigning, or cancelling anything.",
     )
     parser.add_argument(
+        "--distribution-only",
+        action="store_true",
+        help=(
+            "Only publish the bundle as a distribution set. No rollout, target filter or "
+            "auto-assignment is created or changed and no action is cancelled, so no machine "
+            "receives the image until someone assigns it by hand."
+        ),
+    )
+    parser.add_argument(
         "--rollout-manager-url",
         help=(
             "Base URL of the Rollout Manager admin API. Defaults to the /rollout-manager "
@@ -1764,6 +1773,15 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"error purging distribution sets: {e}")
         print("please remove the distributions manually")
+    if args.distribution_only:
+        prefix = "[DRY RUN] Would leave" if args.dry_run else "Leaving"
+        print(
+            f"\n{prefix} rollouts, target filters and auto-assignment of channel "
+            f"'{args.channel}' untouched (--distribution-only). Assign "
+            f"'{distribution_name}' version '{args.version}' to a target by hand."
+        )
+        exit(0)
+
     # Fetch all existing rollouts
     print("\nFetching existing rollouts...")
     existing_rollouts = client.getAllRollouts() or []

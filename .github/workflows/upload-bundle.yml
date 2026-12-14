@@ -15,6 +15,10 @@ on:
         description: Run ID of the "Build image" run to upload. Empty takes the latest successful build of this branch.
         type: string
         default: ''
+      distribution_only:
+        description: Only publish the image, without rollout or auto-assignment. No machine gets it until it is assigned by hand in the console.
+        type: boolean
+        default: false
       dry_run:
         description: Only print what would change in hawkBit
         type: boolean
@@ -125,6 +129,7 @@ jobs:
             echo "- Image / update channel: \`$image\`"
             echo "- Bundle: \`$bundle\`"
             echo "- Built by: ${{ steps.run.outputs.url }}"
+            echo "- Rollout: ${{ inputs.distribution_only && 'none, the image is only published for manual assignment' || 'standard rollout and auto-assignment for the channel' }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Python
@@ -155,4 +160,5 @@ jobs:
             "$VERSION" \
             "$IMAGE" \
             "emmc" \
+            ${{ inputs.distribution_only && '--distribution-only' || '' }} \
             ${{ inputs.dry_run && '--dry-run' || '' }}
