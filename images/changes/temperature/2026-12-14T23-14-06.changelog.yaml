@@ -1,0 +1,85 @@
+channel: "temperature"
+timestamp: "2026-12-14T23-14-06"
+build-version: "2026M1623-temperature"
+versions:
+  meticulous-machine: "06bbbb23a0cf2738fa7ae9f4ce54531feb963f2b"
+  linux: "62c217e00ba7de9086550c6475622ea3ad4096c5"
+  uboot: "8a12686b67b1e5b1e65d2f52291240137baa4299"
+  atf: "bed39c167c883b335d5fc1046ce16e10a611b4c4"
+  imx-mkimage: "71b8c18af93a5eb972d80fbec290006066cff24f"
+  debian: "db279cf0c71d35b1a9930699bca0446414390549"
+  backend: "8a58267762e1a256aea133a5591fb0e22e5f05d1"
+  dial: "44e4ab3185fe7ffd1d2c4105e07fc33df60d8972"
+  web-app: "e040576a6756ee3a19db17b33a85adae0589c860"
+  watcher: "34b26b45cee95ebab757ef4b3436f4c929acc98e"
+  firmware: "8c7eded7a37c9b6c080288d381fabb26f8d51eb0"
+  rauc: "269e1721b3c5f6512f7dfb7fd19f9108515c2a98"
+  hawkbit: "60f34c8cdd0dbad3b97373080e642478724bfc30"
+  psplash: "5b0085b559f1aac09c0a88f85f203ab332bbe1c9"
+  plotter-ui: "edaa8bdd16f7a26e3060d4fff6fdc6c9bcc289b2"
+  crash-reporter: "62a255f07165bee0293f9e8bef5aba2edba6c7e8"
+changes:
+  meticulous-machine:
+    old_rev: null
+    new_rev: "06bbbb23a0cf2738fa7ae9f4ce54531feb963f2b"
+    commits: []
+  linux:
+    old_rev: null
+    new_rev: "62c217e00ba7de9086550c6475622ea3ad4096c5"
+    commits: []
+  uboot:
+    old_rev: null
+    new_rev: "8a12686b67b1e5b1e65d2f52291240137baa4299"
+    commits: []
+  atf:
+    old_rev: null
+    new_rev: "bed39c167c883b335d5fc1046ce16e10a611b4c4"
+    commits: []
+  imx-mkimage:
+    old_rev: null
+    new_rev: "71b8c18af93a5eb972d80fbec290006066cff24f"
+    commits: []
+  debian:
+    old_rev: null
+    new_rev: "db279cf0c71d35b1a9930699bca0446414390549"
+    commits: []
+  backend:
+    old_rev: null
+    new_rev: "8a58267762e1a256aea133a5591fb0e22e5f05d1"
+    commits: []
+  dial:
+    old_rev: null
+    new_rev: "44e4ab3185fe7ffd1d2c4105e07fc33df60d8972"
+    commits: []
+  web-app:
+    old_rev: null
+    new_rev: "e040576a6756ee3a19db17b33a85adae0589c860"
+    commits: []
+  watcher:
+    old_rev: null
+    new_rev: "34b26b45cee95ebab757ef4b3436f4c929acc98e"
+    commits: []
+  firmware:
+    old_rev: null
+    new_rev: "8c7eded7a37c9b6c080288d381fabb26f8d51eb0"
+    commits: []
+  rauc:
+    old_rev: null
+    new_rev: "269e1721b3c5f6512f7dfb7fd19f9108515c2a98"
+    commits: []
+  hawkbit:
+    old_rev: null
+    new_rev: "60f34c8cdd0dbad3b97373080e642478724bfc30"
+    commits: []
+  psplash:
+    old_rev: null
+    new_rev: "5b0085b559f1aac09c0a88f85f203ab332bbe1c9"
+    commits: []
+  plotter-ui:
+    old_rev: null
+    new_rev: "edaa8bdd16f7a26e3060d4fff6fdc6c9bcc289b2"
+    commits: []
+  crash-reporter:
+    old_rev: null
+    new_rev: "62a255f07165bee0293f9e8bef5aba2edba6c7e8"
+    commits: []
