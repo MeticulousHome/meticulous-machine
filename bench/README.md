@@ -366,11 +366,11 @@ Things to know:
 The machine side of app updates is one tool, `meticulous-app-update`. It runs as the
 handler of an app bundle and stages the release; the apply step
 (`meticulous-app-update@<trigger>.service`) installs, verifies and commits it or rolls it
-back, started by the Dial's approval, the 03:00 timer, a boot, or by hand. The check
-plays the 18 scenarios below on a bench machine. The assertions run on the machine, in
-`remote/app-bundle-worker.sh`; `check-app-bundle.sh` on the Mac delivers the bundles,
-pulls the triggers, takes a snapshot before and after every scenario and compares slot
-status and boot environment as check 1 does.
+back, started by the backend once the machine rests (`idle`), the 03:00 timer, a boot, or
+by hand. The check plays the 18 scenarios below on a bench machine. The assertions run on
+the machine, in `remote/app-bundle-worker.sh`; `check-app-bundle.sh` on the Mac delivers
+the bundles, pulls the triggers, takes a snapshot before and after every scenario and
+compares slot status and boot environment as check 1 does.
 
 ### Before you start
 
@@ -431,9 +431,10 @@ bench/check-app-bundle.sh --bundles bench-results/app-bundles --allow-reboot <ip
 
 `all` is 1 to 18 without 13. A scenario can be run on its own; it first brings the
 machine to the release it starts from. Every scenario starts by answering all pending
-notifications through the API (scenarios 2 and 17 keep the ones they are about),
-`systemctl reset-failed 'meticulous-app-update@*.service'` and removing a leftover fault
-file, waits for an apply that an earlier scenario left running, and returns to the base
+notifications through the API (scenario 17 keeps the ones it is about), masking the
+backend's own trigger (see "Trigger" below), `systemctl reset-failed
+'meticulous-app-update@*.service'` and removing a leftover fault file, waits for an apply
+that an earlier scenario left running, and returns to the base
 release with `meticulous-app-update restore --base` and the manual trigger where it
 needs to. On another release `restore --base` stages the base release, in the place of a
 release that waits. On the base release it stages nothing: a release that waits there
@@ -449,8 +450,8 @@ installed from there with `rauc install`, which the handler records as origin `m
 
 | # | Scenario | Bundles | Pass when |
 |---|---|---|---|
-| 1 | Stage by USB stick | `r1` on the stick | handler exit 0, origin `usb`; `/tmp/updating` gone and `rauc-hawkbit-updater` running; no restart announced and no "Update Complete"; the prompt is listed with `Skip` first and seen on the Dial; the attributes say `staged` |
-| 2 | Approve as the Dial does (`POST /api/v1/notifications/acknowledge` with `Update`), then a second release through `POST /api/v1/update/app/apply` | `r1`, `r2` | both `applied` with trigger `dial`; dpkg at the pins; `/opt/app-lock.json` is the bundle's lockfile; the cache holds the changed package; one result notification; attributes published; the boot smoke result untouched |
+| 1 | Stage by USB stick | `r1` on the stick | handler exit 0, origin `usb`; `/tmp/updating` gone and `rauc-hawkbit-updater` running; no restart announced and no "Update Complete"; no notification about the update, and the Dial seen showing no question or notice about it; the attributes say `staged` |
+| 2 | Installs by itself once the machine rests, then a second release through `POST /api/v1/update/app/apply` | `r1`, `r2` | the backend starts `r1` within 600 s of the stage; the call answers 202; both `applied` with trigger `idle`; dpkg at the pins; `/opt/app-lock.json` is the bundle's lockfile; the cache holds the changed package; no notification; attributes published; the boot smoke result untouched |
 | 3 | Reboot with a bundle staged | `r1` | the boot unit finished before the backend started; `applied` with trigger `boot`; `meticulous-rauc.service` ran; no notification. Asks whether the splash screen showed "Installing update" |
 | 4 | `systemctl start meticulous-app-update@timer.service`, with a release staged and with nothing staged | `r1` | staged: `applied`, backend and Dial started once; nothing staged: backend and Dial restarted once, as every night; no notification either way |
 | 5 | Wrong platform | `platform` on the stick | handler exit 21; a notification carries the handler's sentence; no "Update Complete"; the OS update status ends at `IDLE` (needs a backend that knows the kind `app` of `UpdateFailed`; an older one shows `FAILED`. The handler ran, so the status is `IDLE` already when that signal comes: this shows that the script sends the kind, not the backend's reset of a `FAILED` RAUC left); no transaction; packages, files and lockfile unchanged |
@@ -470,9 +471,23 @@ installed from there with `rauc install`, which the handler records as origin `m
 
 How the script gets a machine into these situations:
 
-- **Trigger.** Scenario 2 answers the prompt as the Dial does and calls the REST route.
+- **Trigger.** Scenario 2 leaves `r1` to the backend and calls the REST route for `r2`.
   Scenarios 3 and 15 reboot. Everything else starts
   `meticulous-app-update@manual.service`, and scenario 4 the `timer` instance.
+- **The backend's trigger.** Once a release is staged and the machine has rested for two
+  minutes (idle, no preheat), the backend starts `meticulous-app-update@idle.service` by
+  itself and tells the user nothing. A bench machine nearly always rests, so that would
+  race every scenario that stages a release and starts the apply step itself. The script
+  masks the unit for this boot (`systemctl mask --runtime`) before the first scenario, at
+  the start of each one and after every restart; the backend's starts then fail with a
+  warning in its log, and after three it leaves that release alone. Within a run only
+  scenario 2 lifts it, and only once a release is staged and the script has read its id
+  and lockfile: the backend counts the rest from when the machine went idle, so on a
+  machine that has rested it starts the apply step at once, before the script could read
+  them. For `r1` its next try, one or two minutes later, does the install; for `r2` the
+  REST call does. Nobody may use the machine while it waits. The mask is undone at the
+  end, unless a release is left staged on purpose (`evening`, 13): then it lasts until
+  `morning` or a restart of the machine.
 - **Fault.** The installer has a bench hook: a root-owned file with one line,
   `hang@<state>:<step>` or `exit@<state>:<step>`, makes it sleep or exit at that step.
   Scenarios 11, 14, 15 and 18 use it. In 14 it holds the installer at `verifying:smoke`
@@ -526,10 +541,12 @@ the image's own packages and reports them.
 
 ### One real night
 
-`check-app-bundle.sh --bundles <dir> <ip> evening` stages `r1`, answers the prompt with
-`Skip` and stops. Leave the machine switched on. After 03:10 run
-`check-app-bundle.sh <ip> morning`: the last transaction was applied by the timer at
-03:00, backend and Dial were started once since, and no notification is pending.
+`check-app-bundle.sh --bundles <dir> <ip> evening` stages `r1` and stops, with the
+backend's trigger still masked, so that `r1` waits for 03:00. Leave the machine switched
+on: a restart clears the mask, and the backend then installs `r1` by itself. After 03:10
+run `check-app-bundle.sh <ip> morning`: the last transaction was applied by the timer at
+03:00, backend and Dial were started once since, and no notification is pending. It then
+unmasks the backend's trigger.
 
 ### What PASS looks like
 
@@ -558,7 +575,9 @@ includes the checks after the flash, so it is an upper bound.
 | handler exit code or reason differs | The refusal table of the installer and what the handler does on this machine disagree. `app-update-last-stage.json` of the snapshot has the handler's own sentence. |
 | `/tmp/updating` left, or the updater stopped (1, 5) | The USB script treats the app bundle as a full image: the machine gets no update until it reboots. |
 | "Update Complete", or a notification that asks for a reboot | The backend took RAUC's `Completed` for an OS update. |
-| no prompt, or `Skip` is not first (1, 2) | The backend did not see the staged release, or the machine was not idle. With `Update` first a press on the Dial installs without a choice. |
+| a notification about the update, or one that came during the scenario (1, 2, `evening`) | App updates are installed without a word to the user. An `app-update-` id is a backend that still asks or reports; the verdict names any other one with its text. |
+| the backend did not start `meticulous-app-update@idle.service` (2) | The machine did not rest for two minutes (a shot, a preheat, a purge), a reboot was scheduled, or the start failed, also three times while the unit was masked: the backend's journal says which. |
+| the bundle left nothing staged (2) | The handler did not stage it, or something applied it before the script read it: the backend's trigger was not masked. |
 | transaction did not come to an end; "left the transaction at 'staged' (blocked: ...)" | The run deferred the apply: the reason is the installer's (`rauc_busy`, `usb_update`, `reboot_scheduled`, `db_busy`, `firmware_flash`). |
 | `rolled_back` where `applied` was expected | The transaction's `error` and `smoke` in `app-update-journal.json` name the step and the failed checks. A lone `dial_home_ready` points at a Dial without the ready-before-notifications fix. |
 | dpkg is not at the pins of `/opt/app-lock.json` | A mixed set: the installer ended a transaction without the packages of one lockfile. This is the failure the design exists to prevent. |
@@ -575,11 +594,16 @@ the manifests, the handler, the snapshot validation, the guards of the hawkBit c
 a full run of it against a stand-in server; for check 4 the guards of the Mac side (which
 bundles it takes, where and when it may restart a machine), every assertion of the
 worker against a folder, stand-ins for `systemctl`, `journalctl`, `dpkg-query` and `rauc`,
-and a stand-in backend, and scenarios 2, 6, 8, 9, 13 and 16 played from the first ssh to
-the verdict against a stand-in installer. The stand-in follows
+and a stand-in backend, and scenarios 2, 6, 8, 9, 13, 16, `evening` and `morning` played
+from the first ssh to the verdict against a stand-in installer. The stand-in follows
 `scripts/meticulous-app-update` in what the two scripts read from it: the handler's
 outcome and exit status, the journal's fields, the reasons a staged release is taken back
-for, and what `restore --base` does. It installs nothing.
+for, and what `restore --base` does. It installs nothing. The stand-in backend, like the
+backend on a machine that has rested, applies a staged release through the `idle` trigger
+at its first look; while that unit is masked its starts fail, it tries again a few
+seconds later (a minute or more on a machine), and it gives up after three failed starts.
+So a scenario the mask does not cover ends on the wrong trigger, and a bench that reads a
+release it left unmasked finds nothing staged.
 
 A green run of these tests is not a validation of the three assumptions, and not a run of
 check 4: no scenario of it has been played on a machine, and its stand-ins answer what

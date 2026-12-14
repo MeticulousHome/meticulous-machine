@@ -203,7 +203,7 @@ class SyntaxTests(unittest.TestCase):
         self.assertIn('source "$(dirname "${BASH_SOURCE[0]}")/app_bundle.sh"', INSTALL.read_text())
 
     def test_no_usb_script_starts_the_apply(self):
-        """The Dial prompt, 03:00 and a boot stay the only ways an app release gets applied."""
+        """The backend once the machine rests, 03:00 and a boot stay the only ways an app release gets applied."""
         for script in sorted(USB_UPDATER.glob("*.sh")):
             with self.subTest(script=script.name):
                 self.assertNotIn("meticulous-app-update@", script.read_text())

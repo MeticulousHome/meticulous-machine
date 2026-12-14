@@ -14,6 +14,7 @@ themselves need the machine.
 """
 
 import contextlib
+import datetime
 import hashlib
 import http.server
 import importlib.machinery
@@ -1006,7 +1007,7 @@ class AppBundleCheckTests(unittest.TestCase):
         self.assertLess(loop.index('if [ -n "$stopped" ]; then'), loop.index('"scenario_$name"'))
         self.assertIn('[ -z "$keep_state" ] && [ -z "$stopped" ]', loop)
         cleanup = shell_function(APP_CHECK, "cleanup")
-        self.assertLess(cleanup.index('if [ -n "$stopped" ]; then'), cleanup.index("worker.sh' leave"))
+        self.assertLess(cleanup.index('if [ -n "$stopped" ]; then'), cleanup.index("worker.sh' $leave"))
 
     def test_after_a_boot_both_units_are_waited_for(self):
         units = re.search(r'BOOT_UNITS="([^"]+)"', self.script).group(1).split()
@@ -1105,7 +1106,7 @@ class AppBundleCheckTests(unittest.TestCase):
         for command in used:
             self.assertIn(f"\nfunction cmd_{command.replace('-', '_')}() {{\n", worker, command)
         # The clean-up is the worker's too, and runs however the Mac side ends.
-        self.assertIn("bash '$WORK/worker.sh' leave", shell_function(APP_CHECK, "cleanup"))
+        self.assertIn("bash '$WORK/worker.sh' $leave", shell_function(APP_CHECK, "cleanup"))
         self.assertIn("\nfunction cmd_leave() {\n", worker)
         self.assertIn("\ntrap cleanup EXIT\n", self.script)
 
@@ -1151,6 +1152,44 @@ class AppBundleCheckTests(unittest.TestCase):
         compared = re.search(r'BENCH_COMPARED_ITEMS="\\\n([^"]+)"', library).group(1)
         self.assertNotIn("app-update", compared)
 
+    def test_the_backend_s_own_trigger_is_masked_wherever_a_release_could_wait(self):
+        # After the preflight, before the first scenario.
+        setup = self.script.split('\nproblems="$(worker preflight)"')[1]
+        self.assertLess(setup.index("worker mask-idle || die"), setup.index('"scenario_$name"'))
+        # At the start of every scenario, before anything is waited for or staged.
+        begin = shell_function(APP_CHECK, "begin")
+        self.assertLess(begin.index("mask_idle_trigger"), begin.index("worker wait-no-active"))
+        # After every restart, which clears it.
+        reboot = shell_function(APP_CHECK, "reboot_machine")
+        self.assertLess(reboot.index('wait_boot "$before"'), reboot.index("mask_idle_trigger"))
+        # Before the return to base at the end.
+        end = self.script.split('\nscenario="end"\n')[1]
+        self.assertLess(end.index("mask_idle_trigger"), end.index("to_base"))
+        # Only scenario 2 and "morning" lift it, and the clean-up unless a
+        # release was left to wait for 03:00 or the image install.
+        lifting = [name for name in re.findall(r"^function (\w+)\(\)", self.script, re.M) if "unmask-idle" in shell_function(APP_CHECK, name)]
+        self.assertEqual(lifting, ["installs_by_itself", "scenario_morning"])
+        self.assertIn('[ -z "$keep_state" ] || leave="leave hold"', shell_function(APP_CHECK, "cleanup"))
+        for name in ("scenario_evening", "scenario_13"):
+            self.assertIn("keep_state=1", shell_function(APP_CHECK, name))
+
+    def test_scenario_2_stages_and_reads_each_release_with_the_trigger_masked(self):
+        # On a machine that has rested the backend starts the apply step as
+        # soon as it sees a release: unmasked, the id and the lockfile could be
+        # gone before the bench reads them. "begin" masked it.
+        self.assertNotIn("unmask-idle", shell_function(APP_CHECK, "scenario_2").split("installs_by_itself")[0])
+        masked, unmasks = True, 0
+        for line in shell_function(APP_CHECK, "installs_by_itself").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            if "mask_idle_trigger" in line:
+                masked = True
+            elif "worker unmask-idle" in line:
+                masked, unmasks = False, unmasks + 1
+            elif re.search(r"\bstage r\d|staged_tx|record-lock|boot-smoke-sum", line):
+                self.assertTrue(masked, line)
+        self.assertEqual(unmasks, 2)
+
     def test_waits_and_log_queries_use_epoch_times(self):
         for script in (APP_CHECK, APP_WORKER):
             for line in code_lines(script):
@@ -1160,16 +1199,33 @@ class AppBundleCheckTests(unittest.TestCase):
 
 
 class FakeBackend:
-    """The few backend routes the worker talks to."""
+    """The few backend routes the worker talks to, and for a whole run the
+    backend's own trigger. The backend counts the rest from when the machine
+    went idle, and a bench machine has rested for long: so it starts
+    meticulous-app-update@idle.service, without a word to the user, at its
+    first look at a staged release. It looks twice at once, as on the
+    installer's "staged" and on RAUC's end of the run right after it. While
+    the unit is masked a start fails, and the next try comes RETRY seconds
+    later (a minute on a machine), twice as long after each try; after
+    STARTS_MAX failed starts the release is left alone. The REST route
+    answers as the backend's does."""
+
+    RETRY = 3.0
+    STARTS_MAX = 3
 
     def __init__(self):
         self.notifications = []
         self.requests = []
-        # For a whole run: the journal to post prompts and results from, what
-        # "Update" starts, and the notifications that were answered.
+        # For a whole run: the journal to follow, what starts the idle
+        # trigger, and where the runtime mask of that unit would be.
         self.journal_file = None
         self.apply = None
-        self.answered = set()
+        self.idle_mask = None
+        # Which run is followed: the ids of transactions repeat from run to run.
+        self.run = 0
+        # The backend's own start and the REST route run the same unit.
+        self.applying = threading.Lock()
+        self.stopped = threading.Event()
         self.settings = {"disallow_firmware_flashing": False}
         self.os_status = {"status": "IDLE", "progress": 0}
         self.smoke = {"esp32_responding": True, "firmware_version": "0.2.24-491-g7220545c"}
@@ -1204,15 +1260,16 @@ class FakeBackend:
                 backend.requests.append((self.path, body))
                 if self.path == "/api/v1/notifications/acknowledge":
                     backend.notifications = [note for note in backend.notifications if note["id"] != body["id"]]
-                    backend.answered.add(body["id"])
-                    if backend.apply and body["id"].startswith("app-update-prompt-") and body.get("response") == "Update":
-                        backend.apply()
                     self.answer(200, {"status": "ok"})
                 elif self.path == "/api/v1/update/app/apply":
                     staged = backend.staged()
-                    if backend.apply:
-                        backend.apply()
-                    self.answer(202, {"status": "started", "transaction": staged["id"] if staged else "7-3fa9c1d2e4b6"})
+                    if backend.journal_file and not staged:
+                        self.answer(409, {"status": "error", "error": "no update is staged"})
+                    elif backend.idle_masked():
+                        self.answer(500, {"status": "error", "error": "Unit meticulous-app-update@idle.service is masked."})
+                    else:
+                        backend.start_apply()
+                        self.answer(202, {"status": "started", "transaction": staged["id"] if staged else "7-3fa9c1d2e4b6"})
                 elif self.path == "/api/v1/settings":
                     backend.settings.update(body)
                     self.answer(200, backend.settings)
@@ -1224,6 +1281,7 @@ class FakeBackend:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.rest_and_apply, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_port}"
 
     def staged(self):
@@ -1232,29 +1290,66 @@ class FakeBackend:
         return json.loads(self.journal_file.read_text()).get("staged")
 
     def pending(self) -> list:
-        """What is listed as unacknowledged. With a journal to follow: also the
-        prompt of the staged release and the result of every release the user
-        approved, as the design has the backend post them."""
-        notes = list(self.notifications)
-        if self.journal_file:
-            journal = json.loads(self.journal_file.read_text())
-            staged = journal.get("staged")
-            if staged:
-                notes.append({"id": f"app-update-prompt-{staged['id']}", "message": f"Update {staged['to']['release']} is ready.\nInstall now?",
-                              "responses": ["Skip", "Update"]})
-            notes += [{"id": f"app-update-result-{done['id']}", "message": f"Update {done['to']['release']} installed.", "responses": ["Ok"]}
-                      for done in journal["history"] if done.get("trigger") == "dial" and done["state"] == "applied"]
-        return [note for note in notes if note["id"] not in self.answered or note in self.notifications]
+        """What is listed as unacknowledged: only what a test put there."""
+        return list(self.notifications)
+
+    def follow(self, journal_file=None, apply=None, idle_mask=None):
+        """What a run of a test follows; nothing when called without. Waits
+        for an apply on the way, which writes into the test's folder."""
+        with self.applying:
+            self.journal_file, self.apply, self.idle_mask = journal_file, apply, idle_mask
+            self.run += 1
+
+    def start_apply(self):
+        with self.applying:
+            if self.apply:
+                self.apply()
+
+    def idle_masked(self) -> bool:
+        try:
+            return self.idle_mask is not None and os.readlink(self.idle_mask) == "/dev/null"
+        except OSError:
+            return False
+
+    def rest_and_apply(self):
+        tried, failures, spacing, due = None, 0, 0.0, 0.0
+        while not self.stopped.wait(0.05):
+            # A test may end, and take its folder away, at any moment.
+            with contextlib.suppress(Exception):
+                staged = self.staged() if self.apply else None
+                if not staged:
+                    tried = None
+                    continue
+                if (self.run, staged["id"]) != tried:
+                    tried, failures, spacing, looks = (self.run, staged["id"]), 0, 0.0, 2
+                elif failures < self.STARTS_MAX and time.monotonic() >= due:
+                    looks = 1
+                else:
+                    continue
+                for _ in range(looks):
+                    started = not self.idle_masked()
+                    if started:
+                        self.start_apply()
+                    else:
+                        failures += 1
+                    # Also after a run that left the release staged.
+                    spacing = spacing * 2 if spacing else self.RETRY
+                    due = time.monotonic() + spacing
+                    if started or failures >= self.STARTS_MAX:
+                        break
 
     def close(self):
+        self.stopped.set()
         self.server.shutdown()
         self.server.server_close()
 
 
 STUBS = {
     # Units listed in $STUB/active are running; "show" reads $STUB/show/<unit>.<property>.
+    # A runtime mask is the link under /run that systemd makes.
     "systemctl": r"""
 echo "systemctl $*" >>"$STUB/calls"
+masks="$BENCH_APP_ROOT/run/systemd/system"
 case "$1" in
 is-active)
     for last in "$@"; do :; done
@@ -1264,8 +1359,18 @@ show)
     for last in "$@"; do :; done
     cat "$STUB/show/$last.$3" 2>/dev/null || echo ""
     ;;
+mask)
+    [ "$2" != --runtime ] || { mkdir -p "$masks" && ln -sf /dev/null "$masks/$3"; }
+    ;;
+unmask)
+    [ "$2" != --runtime ] || rm -f "$masks/$3"
+    ;;
 start)
     for last in "$@"; do :; done
+    if [ "$(readlink "$masks/$last" 2>/dev/null)" = /dev/null ]; then
+        echo "Failed to start $last: Unit $last is masked." >&2
+        exit 1
+    fi
     echo "$last" >>"$STUB/active"
     case "$last" in
     meticulous-app-update@*) [ ! -x "$STUB/bin/fake-machine" ] || "$STUB/bin/fake-machine" apply "$last" ;;
@@ -1386,7 +1491,10 @@ def read(path):
 
 
 def write(path, value):
-    path.write_text(json.dumps(value))
+    # The stand-in backend reads the journal while this runs.
+    part = path.with_name(path.name + ".part")
+    part.write_text(json.dumps(value))
+    os.replace(part, path)
 
 
 def pins(lock):
@@ -1465,6 +1573,7 @@ def apply(trigger):
         else:
             plan.append({"package": package, "action": "install", "source": "base" if pin == base[package] else "payload", "file": "x"})
     done.update(trigger=trigger, plan=plan)
+    done["times"]["started"] = int(time.time())
     if done.pop("fails"):
         done.update(state="rolled_back", error={"reason": "smoke"})
         bad = journal["bad"].setdefault(done["lock_id"], {"count": 0})
@@ -1546,12 +1655,12 @@ class MachineStandIn(unittest.TestCase):
         self.backend.notifications = []
         self.backend.requests = []
         self.backend.settings = {"disallow_firmware_flashing": False}
-        self.backend.journal_file = self.backend.apply = None
-        self.backend.answered = set()
+        self.backend.follow()
+        self.addCleanup(self.backend.follow)
         self.environment = dict(
             os.environ, PATH=f"{self.stub / 'bin'}:{os.environ['PATH']}", STUB=str(self.stub),
             BENCH_APP_ROOT=str(self.root), BENCH_APP_API=self.backend.url, BENCH_APP_POLL="0",
-            BENCH_APP_TOOL=str(self.stub / "bin" / "app-update"),
+            BENCH_APP_QUIET="0", BENCH_APP_TOOL=str(self.stub / "bin" / "app-update"),
         )
         self.journal(staged=self.transaction("7-3fa9c1d2e4b6", "staged", origin="usb"))
         self.lock("committed", "2026M1602-bench", "platform")
@@ -2005,10 +2114,11 @@ class AppBundleWorkerTests(MachineStandIn):
         self.assertIn("PASS it was started by the 03:00 timer (4 s after 03:00)", output)
         self.assertIn(f"journalctl -u meticulous-dial.service --since @{three} -o json --no-pager", self.calls())
 
-        # Applied in the evening by somebody who pressed Update is not the night's run.
-        self.journal(history=[self.transaction("6-bbbbbbbbbbbb", "applied", trigger="dial", times={"staged": three - 9000, "started": three - 8000})])
+        # Installed by the backend once the machine rested in the evening is
+        # not the night's run.
+        self.journal(history=[self.transaction("6-bbbbbbbbbbbb", "applied", trigger="idle", times={"staged": three - 9000, "started": three - 8000})])
         output = self.assert_fails("morning")
-        self.assertIn('trigger is "dial", expected "timer"', output)
+        self.assertIn('trigger is "idle", expected "timer"', output)
         self.assertIn("FAIL it was not started at 03:00 today", output)
         self.journal(staged=self.transaction("7-3fa9c1d2e4b6", "staged"))
         self.assertIn("FAIL the journal has no finished transaction", self.assert_fails("morning"))
@@ -2043,19 +2153,40 @@ class AppBundleWorkerTests(MachineStandIn):
         (self.stub / "restore-exit").write_text("27")
         self.assertEqual(self.worker("restore-base").returncode, 27)
 
-    def prompt(self, identifier="7-3fa9c1d2e4b6"):
-        return {"id": f"app-update-prompt-{identifier}", "message": "Update bench-r1 is ready.\nInstall now?", "image": "",
-                "responses": ["Skip", "Update"], "timestamp": "2026-12-07T10:00:00"}
+    REFUSAL = {"id": "update-failed", "message": "Recovery Update Failed: This update is for another platform.", "responses": ["Ok"]}
 
-    def test_approving_sends_what_the_dial_sends(self):
-        self.backend.notifications = [self.prompt()]
-        self.assertEqual(self.worker("has-prompt", "7-3fa9c1d2e4b6").returncode, 0)
-        self.assertEqual(self.worker("has-prompt", "8-000000000000").returncode, 1)
+    def test_an_update_comes_without_a_word_to_the_user(self):
+        # What was pending when the scenario began is not the update's.
+        self.backend.notifications = [dict(self.REFUSAL)]
+        self.assertEqual(self.worker("between", "keep").returncode, 0)
+        output = self.assert_passes("expect-no-update-notification")
+        self.assertIn("PASS no notification about the update, and none came since the scenario began", output)
+        # Nor is the progress of a USB install, which the backend empties when RAUC is done.
+        self.backend.notifications.append({"id": "progress", "message": "", "image": "", "responses": []})
+        self.assert_passes("expect-no-update-notification")
 
-        done = self.worker("approve", "7-3fa9c1d2e4b6")
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.backend.requests, [("/api/v1/notifications/acknowledge", {"id": "app-update-prompt-7-3fa9c1d2e4b6", "response": "Update"})])
-        self.assertEqual(self.worker("has-prompt", "7-3fa9c1d2e4b6").returncode, 1)
+        # Anything else that came since is named with its text.
+        self.backend.notifications.append({"id": "later", "message": "Update bench-r1 is ready.\nInstall now?", "responses": ["Skip", "Update"]})
+        self.assertIn("FAIL a notification came since the scenario began: later (Update bench-r1 is ready. Install now?)",
+                      self.assert_fails("expect-no-update-notification"))
+        # An app update notification fails whenever it came and whatever it says.
+        self.backend.notifications = [{"id": "app-update-result-7-3fa9c1d2e4b6", "message": "", "responses": ["Ok"]}]
+        self.assertIn("FAIL the backend lists a notification about an app update: app-update-result-7-3fa9c1d2e4b6",
+                      self.assert_fails("expect-no-update-notification"))
+
+        # A scenario that began on a backend that did not answer knows of nothing pending.
+        self.backend.notifications = [dict(self.REFUSAL)]
+        environment = dict(self.environment, BENCH_APP_API=self.backend.url + "/nowhere")
+        run("bash", self.work / "worker.sh", "between", "keep", env=environment)
+        self.assertIn("FAIL a notification came since the scenario began: update-failed", self.assert_fails("expect-no-update-notification"))
+
+    def test_a_notification_that_comes_late_is_still_seen(self):
+        self.worker("between", "keep")
+        late = threading.Timer(0.5, self.backend.notifications.append, [{"id": "app-update-prompt-7-3fa9c1d2e4b6", "message": "Install now?"}])
+        late.start()
+        self.addCleanup(late.cancel)
+        output = self.assert_fails("expect-no-update-notification", "10")
+        self.assertIn("app-update-prompt-7-3fa9c1d2e4b6", output)
 
     def test_the_rest_call_has_to_answer_202(self):
         self.assertIn("answers 202 for transaction 7-3fa9c1d2e4b6", self.assert_passes("api-apply"))
@@ -2065,36 +2196,33 @@ class AppBundleWorkerTests(MachineStandIn):
         self.assertEqual(done.returncode, 1)
         self.assertIn("FAIL POST /api/v1/update/app/apply answers HTTP 404", done.stdout)
 
-    def test_notifications_are_counted_by_id_and_judged_by_their_first_response(self):
-        self.backend.notifications = [self.prompt(), {"id": "update-failed", "message": "Recovery Update Failed: This update is for another platform.", "responses": ["Ok"]}]
-        output = self.assert_passes("expect-notification", "app-update-prompt-7-3fa9c1d2e4b6", "1", "Skip", "1")
-        self.assertIn("its first response, the one the Dial has selected, is Skip", output)
-        self.assertIn("its first response is 'Skip', expected Update", self.assert_fails("expect-notification", "app-update-prompt-7-3fa9c1d2e4b6", "1", "Update", "1"))
-        # The id is the whole id: the prompt of another transaction is another notification.
-        self.assert_fails("expect-notification", "app-update-prompt-7", "1", "", "1")
-        self.assert_passes("expect-notification", "app-update-result-7-3fa9c1d2e4b6", "0", "", "1")
+    def test_notifications_are_counted_and_judged_by_their_id(self):
+        self.backend.notifications = [{"id": "app-update-result-7-3fa9c1d2e4b6", "message": "Update bench-r1 installed.", "responses": ["Ok"]},
+                                      dict(self.REFUSAL)]
         self.assertEqual(self.worker("pending-count").stdout.strip(), "2")
 
-        self.assert_fails("expect-no-notification", "app-update-*")
-        self.assert_passes("expect-no-notification", "app-update-result-*")
+        self.assertIn("FAIL pending: app-update-result-7-3fa9c1d2e4b6", self.assert_fails("expect-no-notification", "app-update-*"))
+        self.assert_passes("expect-no-notification", "app-update-prompt-*")
 
         self.stage_outcome(exit_code=21, reason="platform_mismatch", message="This update is for another platform.")
         self.assertIn("PASS a notification tells the user why", self.assert_passes("expect-refusal-shown"))
 
     def test_no_notification_is_only_seen_on_a_backend_that_answers(self):
         environment = dict(self.environment, BENCH_APP_API=self.backend.url + "/nowhere")
-        done = run("bash", self.work / "worker.sh", "expect-notification", "app-update-prompt-7-3fa9c1d2e4b6", "0", "", "1", env=environment)
-        self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertIn("FAIL the backend does not list its notifications (HTTP 404)", done.stdout)
-        self.assertNotIn("PASS ", done.stdout)
+        for command in (["expect-no-update-notification"], ["expect-no-notification", "app-update-*"]):
+            done = run("bash", self.work / "worker.sh", *command, env=environment)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("FAIL the backend does not list its notifications (HTTP 404)", done.stdout)
+            self.assertNotIn("PASS ", done.stdout)
 
     def test_every_notification_is_answered_as_a_press_on_the_dial_would(self):
-        self.backend.notifications = [self.prompt(), {"id": "plain", "message": "Hello", "responses": []}]
+        self.backend.notifications = [{"id": "choice", "message": "Descale now?", "responses": ["Later", "Now"]},
+                                      {"id": "plain", "message": "Hello", "responses": []}]
         done = self.worker("acknowledge-all")
         self.assertEqual(done.returncode, 0, done.stdout)
-        # "Skip" comes first, so a staged release is skipped, never approved.
+        # With the first response, the one the Dial has selected.
         self.assertEqual(self.backend.requests, [
-            ("/api/v1/notifications/acknowledge", {"id": "app-update-prompt-7-3fa9c1d2e4b6", "response": "Skip"}),
+            ("/api/v1/notifications/acknowledge", {"id": "choice", "response": "Later"}),
             ("/api/v1/notifications/acknowledge", {"id": "plain"}),
         ])
         self.assertEqual(self.worker("pending-count").stdout.strip(), "0")
@@ -2227,8 +2355,8 @@ class AppBundleWorkerTests(MachineStandIn):
     def test_the_apply_step_is_started_as_its_triggers_start_it(self):
         self.assertEqual(self.worker("trigger", "manual").returncode, 0)
         self.assertEqual(self.calls(), ["systemctl reset-failed meticulous-app-update@*.service", "systemctl start --no-block meticulous-app-update@manual.service"])
-        # The Dial's and the boot's own units are not the bench's to start.
-        for instance in ("dial", "boot", "manual.service; reboot"):
+        # The backend's and the boot's own units are not the bench's to start.
+        for instance in ("idle", "boot", "manual.service; reboot"):
             self.assertEqual(self.worker("trigger", instance).returncode, 64, instance)
 
     def test_the_dial_is_masked_while_it_runs_and_always_put_back(self):
@@ -2255,6 +2383,41 @@ class AppBundleWorkerTests(MachineStandIn):
 
         self.active("meticulous-backend.service")
         self.assertEqual(self.worker("mask-dial").returncode, 1)
+
+    def test_the_backend_s_trigger_is_masked_for_this_boot_and_put_back(self):
+        mask = self.root / "run" / "systemd" / "system" / "meticulous-app-update@idle.service"
+        self.assertEqual(self.worker("mask-idle").returncode, 0)
+        self.assertEqual(os.readlink(mask), "/dev/null")
+        # Under /run, which a restart clears. Masking twice is masking once.
+        self.assertEqual(self.worker("mask-idle").returncode, 0)
+        self.assertEqual(self.calls(), ["systemctl mask --runtime meticulous-app-update@idle.service"])
+        # What the backend would start fails now.
+        done = run(self.stub / "bin" / "systemctl", "start", "meticulous-app-update@idle.service", env=self.environment)
+        self.assertEqual(done.returncode, 1)
+
+        # A release left staged on purpose keeps it.
+        done = self.worker("leave", "hold")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertTrue(mask.is_symlink())
+        self.assertNotIn("unmask", " ".join(self.calls()))
+        done = self.worker("leave")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("WARNING", done.stdout)
+        self.assertFalse(mask.is_symlink())
+        self.assertIn("systemctl unmask --runtime meticulous-app-update@idle.service", self.calls())
+
+        # Nothing to undo: nothing is touched.
+        (self.stub / "calls").write_text("")
+        self.assertEqual(self.worker("unmask-idle").returncode, 0)
+        self.assertEqual(self.worker("leave").returncode, 0)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.worker("leave", "now").returncode, 64)
+
+        # A mask systemctl could not make is a failure.
+        shutil.rmtree(self.root / "run" / "systemd")
+        (self.root / "run" / "systemd").write_text("")
+        done = self.worker("mask-idle")
+        self.assertEqual(done.returncode, 1, done.stdout)
 
     def test_what_the_usb_script_leaves_for_an_app_bundle(self):
         (self.stub / "journal").write_text("device mounted\napp bundle staged, no reboot needed\nunmounting usb\n")
@@ -2348,7 +2511,7 @@ class AppBundleRunTests(MachineStandIn):
         show = self.stub / "show"
         for name, value in {"meticulous-rauc.service.Result": "success", "meticulous-rauc.service.ExecMainStatus": "0",
                             "meticulous-rauc.service.ExecMainExitTimestampMonotonic": "23456789", "meticulous-rauc.service.ActiveState": "inactive",
-                            "meticulous-app-update@manual.service.ActiveState": "inactive", "meticulous-app-update@dial.service.ActiveState": "inactive"}.items():
+                            "meticulous-app-update@manual.service.ActiveState": "inactive", "meticulous-app-update@idle.service.ActiveState": "inactive"}.items():
             (show / name).write_text(value + "\n")
         (self.stub / "journal.meticulous-hawkbit-attributes.service").write_text(
             json.dumps({"_PID": "1", "UNIT": "meticulous-hawkbit-attributes.service", "MESSAGE": "Finished Publish attributes."}) + "\n")
@@ -2358,8 +2521,10 @@ class AppBundleRunTests(MachineStandIn):
             database.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
             database.execute("INSERT INTO alembic_version VALUES ('c4d2e9f1a7b3')")
             database.commit()
-        self.backend.journal_file = self.slot / "journal.json"
-        self.backend.apply = lambda: run(self.stub / "bin" / "fake-machine", "apply", "meticulous-app-update@dial.service", env=self.environment)
+        # The backend's own trigger, and the route that starts it now.
+        self.backend.follow(self.slot / "journal.json",
+                            lambda: run(self.stub / "bin" / "fake-machine", "apply", "meticulous-app-update@idle.service", env=self.environment),
+                            self.root / "run" / "systemd" / "system" / "meticulous-app-update@idle.service")
 
     def play(self, scenarios, *options, **environment):
         done = run(self.bench / "check-app-bundle.sh", "--yes", "--out", self.folder / "out", "--bundles", self.bundles, *options,
@@ -2398,30 +2563,42 @@ class AppBundleRunTests(MachineStandIn):
         # Nothing of the run is left on the machine.
         self.assertFalse((self.root / "meticulous-user" / "bench-app-bundle").exists())
 
-    def test_approving_and_the_rest_call_both_apply(self):
+    def test_a_release_installs_by_itself_and_through_the_rest_call(self):
         code, output = self.play("2")
 
         self.assertEqual(code, 0, output)
         self.assertEqual(self.history(), [
-            ("bench-r1", "applied", "dial", "manual"),
-            ("bench-r2", "applied", "dial", "manual"),
+            ("bench-r1", "applied", "idle", "manual"),
+            ("bench-r2", "applied", "idle", "manual"),
             # The run leaves the machine as it found it.
             ("2026M1602-bench", "applied", "manual", "manual"),
         ])
         posts = [(path, body) for path, body in self.backend.requests if path != "/api/v1/settings"]
-        self.assertIn(("/api/v1/update/app/apply", None), posts)
-        updates = [body["id"] for path, body in posts if body and body.get("response") == "Update"]
-        self.assertEqual(len(updates), 1)
-        self.assertTrue(updates[0].startswith("app-update-prompt-8-"), updates)
+        # Nothing was asked, so nothing was answered.
+        self.assertEqual(posts, [("/api/v1/update/app/apply", None)])
         verdicts = "\n".join(self.verdicts())
         for text in ("/opt/app-lock.json is the lockfile the bundle brought", "the cache holds meticulous-backend_2.0.0_arm64.deb",
                      "the cache holds meticulous-dial_2.0.0_arm64.deb", "the attributes were published after the state change",
                      "the boot smoke result (boot_smoke_*) is untouched", "POST /api/v1/update/app/apply answers 202"):
             self.assertIn(f"PASS   [2] {text}", verdicts)
-        self.assertEqual(verdicts.count("its first response, the one the Dial has selected, is Skip"), 2)
+        self.assertEqual(verdicts.count("PASS   [2] no notification about the update, and none came since the scenario began"), 2)
         self.assertNotIn("FAIL", verdicts)
         self.assertNotIn("NOTRUN", verdicts)
         self.assertEqual(json.loads((self.root / "opt" / "app-lock.json").read_text())["release"]["kind"], "platform")
+
+        # r1 and r2 were staged with the backend's trigger masked, which the
+        # stand-in backend, starting at its first look, would otherwise have
+        # applied before the bench read them; so was the base release at the
+        # end. Nothing is left masked.
+        masking = [call for call in self.calls() if "@idle" in call and "mask" in call or call.startswith(("rauc install", "app-update restore"))]
+        def masked_at(what):
+            before = [call for call in masking[:next(index for index, call in enumerate(masking) if what in call)] if "mask" in call]
+            return before[-1].startswith("systemctl mask")
+        self.assertTrue(masked_at("bundles/r1.raucb"))
+        self.assertTrue(masked_at("bundles/r2.raucb"))
+        self.assertTrue(masked_at("app-update restore --base"))
+        self.assertTrue(masking[-1].startswith("systemctl unmask"), masking)
+        self.assertFalse((self.root / "run" / "systemd" / "system" / "meticulous-app-update@idle.service").is_symlink())
 
     def test_base_skipping_and_recall_are_played_to_a_pass(self):
         code, output = self.play("8,9,16")
@@ -2441,11 +2618,21 @@ class AppBundleRunTests(MachineStandIn):
         # Scenario 16 alone: the recalled release was never applied.
         releases = [entry[:2] for entry in self.history()]
         self.assertEqual(releases[-3:], [("bench-r1", "applied"), ("bench-r2", "superseded"), ("2026M1602-bench", "applied")])
+        # The backend, which applies a release that stays staged, was held
+        # off the whole time.
+        self.assertEqual({entry[2] for entry in self.history() if entry[1] != "superseded"}, {"manual"})
+
+    def left_by_evening(self) -> str:
+        """As "evening" leaves the machine: on base, r1 staged, and the
+        backend's trigger masked until the machine restarts."""
+        masks = self.root / "run" / "systemd" / "system"
+        masks.mkdir(parents=True)
+        (masks / "meticulous-app-update@idle.service").symlink_to("/dev/null")
+        run(self.stub / "bin" / "fake-machine", "install", self.bundles / "rauc_meticulous_app_bench-r1.raucb", env=self.environment)
+        return json.loads((self.slot / "journal.json").read_text())["staged"]["id"]
 
     def test_a_release_left_staged_by_an_earlier_scenario_is_applied_by_the_setup(self):
-        # As scenario 1 or "evening" leaves the machine: on base, r1 staged.
-        run(self.stub / "bin" / "fake-machine", "install", self.bundles / "rauc_meticulous_app_bench-r1.raucb", env=self.environment)
-        waiting = json.loads((self.slot / "journal.json").read_text())["staged"]["id"]
+        waiting = self.left_by_evening()
 
         code, output = self.play("16")
 
@@ -2456,9 +2643,7 @@ class AppBundleRunTests(MachineStandIn):
         self.assertEqual([(done["id"], done["state"]) for done in journal["history"]][0], (waiting, "applied"))
 
     def test_the_setup_takes_back_a_release_that_waits_on_the_base_release(self):
-        # As scenario 1 or "evening" leaves the machine: on base, r1 staged.
-        run(self.stub / "bin" / "fake-machine", "install", self.bundles / "rauc_meticulous_app_bench-r1.raucb", env=self.environment)
-        waiting = json.loads((self.slot / "journal.json").read_text())["staged"]["id"]
+        waiting = self.left_by_evening()
 
         code, output = self.play("6")
 
@@ -2476,6 +2661,8 @@ class AppBundleRunTests(MachineStandIn):
         self.assertFalse(any(call.startswith("systemctl start") and "meticulous-app-update@" in call for call in self.calls()))
 
     def test_restore_base_is_no_handler_run(self):
+        # As the run has it, so that the base release stays staged.
+        self.worker("mask-idle")
         outcome = self.run_dir / "last-stage.json"
         # On the base release with nothing staged: nothing to do.
         done = self.worker("restore-base")
@@ -2494,6 +2681,39 @@ class AppBundleRunTests(MachineStandIn):
         staged = json.loads((self.slot / "journal.json").read_text())["staged"]
         self.assertEqual((staged["origin"], staged["to"]["release"]), ("manual", "2026M1602-bench"))
         self.assertFalse(outcome.exists(), "that file is the handler's")
+
+    def test_a_release_left_for_the_night_waits_for_03_00(self):
+        mask = self.root / "run" / "systemd" / "system" / "meticulous-app-update@idle.service"
+        code, output = self.play("evening")
+
+        self.assertEqual(code, 0, output)
+        verdicts = "\n".join(self.verdicts())
+        self.assertIn("PASS   [evening] no notification about the update, and none came since the scenario began", verdicts)
+        self.assertIn("INFO   [evening] meticulous-app-update@idle.service stays masked until 'morning' or a restart of the machine, so bench-r1 waits for 03:00", verdicts)
+        self.assertIn("meticulous-app-update@idle.service stays masked until the machine restarts", output)
+        # The clean-up kept the mask, so the backend leaves the release alone,
+        # also at its tries after the stage.
+        self.assertTrue(mask.is_symlink())
+        time.sleep(2 * FakeBackend.RETRY + 0.5)
+        self.assertEqual(json.loads((self.slot / "journal.json").read_text())["staged"]["to"]["release"], "bench-r1")
+
+        # 03:00: the timer applies it, and backend and Dial start once.
+        three = int(datetime.datetime.now().replace(hour=3, minute=0, second=0, microsecond=0).timestamp())
+        run(self.stub / "bin" / "fake-machine", "apply", "meticulous-app-update@timer.service", env=self.environment)
+        journal = json.loads((self.slot / "journal.json").read_text())
+        journal["history"][-1]["times"]["started"] = three + 4
+        (self.slot / "journal.json").write_text(json.dumps(journal))
+        for unit in ("meticulous-backend.service", "meticulous-dial.service"):
+            (self.stub / f"journal.{unit}").write_text(json.dumps({"_PID": "1", "UNIT": unit, "MESSAGE": "Started x."}) + "\n")
+
+        code, output = self.play("morning")
+
+        self.assertEqual(code, 0, output)
+        verdicts = "\n".join(self.verdicts())
+        self.assertIn("PASS   [morning] it was started by the 03:00 timer (4 s after 03:00)", verdicts)
+        self.assertNotIn("FAIL", verdicts)
+        self.assertEqual(self.history(), [("bench-r1", "applied", "timer", "manual"), ("2026M1602-bench", "applied", "manual", "manual")])
+        self.assertFalse(mask.is_symlink())
 
     def test_flashing_stays_off_while_the_firmware_files_are_not_the_image_s(self):
         firmware = {"meticulous-firmware": {"version": "0.2.25", "architecture": "all", "sha256": "f" * 64, "size": 4}}

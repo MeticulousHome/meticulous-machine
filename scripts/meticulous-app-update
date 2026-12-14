@@ -5,10 +5,10 @@ An app release is a set of Debian packages pinned by a lockfile. A RAUC bundle
 brings it to the machine and RAUC runs this file from the bundle as its handler
 ("stage"): it checks the release against the machine and copies it to the data
 partition. Nothing is installed then. A later run (from the 03:00 timer, the
-Dial's approval, or boot) installs the packages, restarts what changed, checks
-the machine, and either commits the release or puts the previous one back.
-Every step is written to a journal before it starts, so the next run picks up
-after a power cut wherever it happened.
+backend once the machine rests, or boot) installs the packages, restarts what
+changed, checks the machine, and either commits the release or puts the
+previous one back. Every step is written to a journal before it starts, so the
+next run picks up after a power cut wherever it happened.
 
 Two copies of this file take part. The one in the root filesystem is the
 launcher: it takes the locks, reads the journal, counts the attempts and
@@ -19,7 +19,7 @@ transaction with its own code: it refuses it or puts the previous release back.
 
     meticulous-app-update stage [--dry-run]     RAUC handler
     meticulous-app-update boot                  before the apps start
-    meticulous-app-update run --trigger={timer,dial,boot,manual} [--no-wait]
+    meticulous-app-update run --trigger={timer,idle,boot,manual} [--no-wait]
     meticulous-app-update status [--json]
     meticulous-app-update attributes            for hawkBit, one JSON object
     meticulous-app-update api
@@ -98,7 +98,7 @@ SMOKE_CHECKS = (
     "backend_service", "dial_service", "dial_ready", "dial_home_ready",
     "backend_initialized", "esp32_responding",
 )
-TRIGGERS = ("timer", "dial", "boot", "manual")
+TRIGGERS = ("timer", "idle", "boot", "manual")
 TERMINAL = ("applied", "rolled_back", "failed", "refused", "superseded")
 
 # What RAUC, and through it hawkBit and the USB script, see when a stage is
@@ -119,7 +119,7 @@ EXIT_FAULT = 70
 APPLY_LOCK_WAIT = 120
 JOURNAL_LOCK_WAIT = {"run": 330, "boot": 30, "stage": 30, "status": 0}
 STAGE_DEADLINE = 300
-DIAL_DEFER_WAIT = 30
+IDLE_DEFER_WAIT = 30
 FLASH_GUARD = 600
 SHOT_WAIT = 600
 IDLE_SETTLE = 30
@@ -1529,7 +1529,7 @@ class Journal:
         if "bad" in (main_state, prev_state) or self.used_before():
             say("the journal is lost: starting a new one")
             self.set_aside()
-            # Ids must never come again: the backend remembers the ones it asked about.
+            # Ids must never come again: the backend does not start again one it gave up on.
             record = empty_record(self.slot, seq=clock())
             restore_after_loss(self.paths, self.slot, record)
             self.restored = record["active"] is not None
@@ -2934,9 +2934,10 @@ class Engine:
         return None
 
     def deferral(self):
-        # The Dial's prompt can be answered while RAUC still closes the
-        # install that brought the release: that passes in seconds.
-        deadline = monotonic() + (DIAL_DEFER_WAIT if self.ctx.trigger == "dial" else 0)
+        # The backend starts the idle trigger as soon as a release is staged
+        # and the machine rests, while RAUC may still be closing the install
+        # that brought the release: that passes in seconds.
+        deadline = monotonic() + (IDLE_DEFER_WAIT if self.ctx.trigger == "idle" else 0)
         while True:
             reason = self.blocked_now()
             if reason not in ("usb_update", "rauc_busy") or monotonic() >= deadline:
@@ -4140,7 +4141,7 @@ def parse(argv):
     boot = commands.add_parser("boot", help="before the apps start: recover, install a waiting release")
     boot.set_defaults(run=cmd_boot)
     run = commands.add_parser("run", help="install the waiting release, or go on with an interrupted one")
-    run.add_argument("--trigger", default="manual", help="timer, dial, boot or manual")
+    run.add_argument("--trigger", default="manual", help="timer, idle, boot or manual")
     run.add_argument("--no-wait", action="store_true", help="exit 75 at once when another run is at work")
     run.set_defaults(run=cmd_run)
     for command in (boot, run):

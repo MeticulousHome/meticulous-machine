@@ -1833,7 +1833,7 @@ class ApplyTests(InstallerTest):
             (machine.paths.dial_ready.exists(), machine.paths.dial_home_ready.exists())
         ) if argv == ["systemctl", "restart", DIAL_UNIT] else None
 
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertEqual(machine.versions(), dict(BASE_VERSIONS, **{BACKEND: "1.1.0", DIAL: "1.1.0", WATCHER: "1.1.0"}))
         self.assertEqual(machine.paths.committed_lock.read_text(), (mount / "app-lock.json").read_text())
@@ -1842,7 +1842,7 @@ class ApplyTests(InstallerTest):
         folder = machine.tree / "tx" / tx_id
         self.assertEqual(len(machine.spawned), 1)
         spawned = machine.spawned[0]
-        self.assertEqual(spawned[:6], [tool.PYTHON, "-I", str(folder / "installer"), "run", "--delegated", "--trigger=dial"])
+        self.assertEqual(spawned[:6], [tool.PYTHON, "-I", str(folder / "installer"), "run", "--delegated", "--trigger=idle"])
         self.assertRegex(spawned[6], r"^--lock-fd=\d+$")
         self.assertEqual(spawned[7], "--budget=4500")
 
@@ -1886,7 +1886,7 @@ class ApplyTests(InstallerTest):
         self.assertEqual((journal["staged"], journal["bad"]), (None, {}))
         tx = journal["history"][-1]
         self.assertEqual((tx["id"], tx["state"], tx["step"], tx["trigger"], tx["origin"], tx["resume"], tx["error"]),
-                         (tx_id, "applied", None, "dial", "usb", None, None))
+                         (tx_id, "applied", None, "idle", "usb", None, None))
         self.assertEqual((tx["from"]["release"], tx["from"]["apps"][BACKEND]["version"]), (PLATFORM, "1.0.0"))
         self.assertEqual(tx["observed"][BACKEND], {"status": "ii ", "version": "1.0.0"})
         self.assertEqual(tx["observed"]["firmware_file"], BASE_VERSIONS[FIRMWARE])
@@ -1915,7 +1915,7 @@ class ApplyTests(InstallerTest):
 
         status = machine.status()
         self.assertEqual((status["state"], status["release"], status["release_match"]), ("applied", "R1", True))
-        self.assertEqual((status["transaction"]["id"], status["transaction"]["trigger"]), (tx_id, "dial"))
+        self.assertEqual((status["transaction"]["id"], status["transaction"]["trigger"]), (tx_id, "idle"))
         self.assertEqual(status["transaction"]["smoke"], {"status": "pass", "failed_checks": []})
         self.assertEqual(status["transaction"]["finished_at"], times["finished"])
         # The checks of the installer are its own: the boot's result is neither stored nor published.
@@ -1998,7 +1998,7 @@ class ApplyTests(InstallerTest):
         self.assertSettled("applied", "R1")
         self.assertIsNone(machine.status()["blocked"])
 
-    def test_the_dials_approval_waits_a_moment_for_rauc_to_finish(self):
+    def test_the_idle_trigger_waits_a_moment_for_rauc_to_finish(self):
         machine = self.machine
         tx_id = self.stage()
         machine.rauc_operation = "installing"
@@ -2009,7 +2009,7 @@ class ApplyTests(InstallerTest):
                 machine.rauc_operation = "idle"
 
         machine.on_command = done_later
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertGreater(machine.last()["times"]["started"] - int(machine.now - (machine.mono - started)), 11)
 
@@ -2018,7 +2018,7 @@ class ApplyTests(InstallerTest):
         tx_id = self.stage()
         machine.paths.usb_updating.write_text("")
         started = machine.mono
-        self.assertEqual(machine.run("dial"), 0)
+        self.assertEqual(machine.run("idle"), 0)
         self.assertDeferred("usb_update", tx_id)
         self.assertTrue(30 <= machine.mono - started < 40, machine.mono - started)
         # Any other trigger does not wait at all.
@@ -2030,7 +2030,7 @@ class ApplyTests(InstallerTest):
         machine.paths.shutdown_scheduled.parent.mkdir(parents=True)
         machine.paths.shutdown_scheduled.write_text("")
         started = machine.mono
-        self.assertEqual(machine.run("dial"), 0)
+        self.assertEqual(machine.run("idle"), 0)
         self.assertDeferred("reboot_scheduled", tx_id)
         self.assertLess(machine.mono - started, 5)
 
@@ -2145,7 +2145,7 @@ class ApplyTests(InstallerTest):
                 machine = self.new_machine()
                 tx_id = self.stage()
                 machine.machine_status = status
-                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertDeferred("machine_busy", tx_id)
                 self.assertEqual(machine.events, [])
                 # Once the machine is idle again the release goes in.
@@ -2188,7 +2188,7 @@ class ApplyTests(InstallerTest):
                     seen.append(machine.machine_status) if argv == ["systemctl", "restart", DIAL_UNIT] else None,
                 )
                 with mock.patch.object(tool, "sleep", nap):
-                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertSettled("applied", "R1")
                 if waited:
                     self.assertEqual(seen, ["idle"], "the Dial was restarted once the shot was over")
@@ -2221,7 +2221,7 @@ class ApplyTests(InstallerTest):
 
                 machine.on_command = hook
                 with mock.patch.object(tool, "sleep", nap):
-                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(machine.last()["state"], "rolled_back")
                 if waited:
                     self.assertEqual(stops, [("applying", "idle"), ("rolling_back", "idle")])
@@ -2259,7 +2259,7 @@ class ApplyTests(InstallerTest):
 
                 machine.on_command = hook
                 with mock.patch.object(tool, "sleep", nap):
-                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(machine.last()["state"], "rolled_back")
                 self.assertEqual(len(shots), 1 if again is None else 2)
                 idle_at = shots[-1][1]
@@ -2455,7 +2455,7 @@ class ApplyTests(InstallerTest):
         tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
         machine.broken.add((DIAL, "1.1.0"))
         started = machine.mono
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         tx = self.assertRolledBack(tx_id, "smoke", "dial_ready,dial_home_ready")
         self.assertEqual(machine.versions(), BASE_VERSIONS)
         self.assertEqual(tx["error"]["step"], "verifying:smoke")
@@ -3062,7 +3062,7 @@ class ApplyTests(InstallerTest):
         self.install("R1", {BACKEND: "1.1.0"})
         tx_id = self.stage("R2", {BACKEND: "1.2.0", WATCHER: "1.2.0"})
         machine.dpkg_fails = lambda fields: fields["Package"] == WATCHER or fields["Version"] == "1.1.0"
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         journal = machine.journal()
         tx = journal["history"][-1]
         self.assertIsNone(journal["active"])
@@ -3200,7 +3200,7 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.failing_release()
                 machine.cut_step = place
-                self.assertIsInstance(machine.run("dial"), PowerCut)
+                self.assertIsInstance(machine.run("idle"), PowerCut)
                 self.assertEqual(machine.place(), place)
                 self.assertEqual(machine.boot(), [0, 0], machine.last_output())
                 self.assertSettled("rolled_back", PLATFORM)
@@ -3216,13 +3216,13 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"})
                 machine.die_step = place
-                self.assertIsInstance(machine.run("dial"), Killed)
+                self.assertIsInstance(machine.run("idle"), Killed)
                 self.assertEqual(machine.place(), place)
                 machine.calls.clear()
-                self.assertEqual(self.restart("dial"), 0, machine.last_output())
+                self.assertEqual(self.restart("idle"), 0, machine.last_output())
                 self.assertSettled("applied", "R1")
                 tx = machine.last()
-                self.assertEqual((tx["id"], tx["trigger"], self.counters(tx)), (tx_id, "dial", counted))
+                self.assertEqual((tx["id"], tx["trigger"], self.counters(tx)), (tx_id, "idle", counted))
                 self.assertEqual(tx["firmware"]["result"], "applied")
                 if place.split(":")[0] in ("verifying", "committing"):
                     # What started after the packages were installed is not started again.
@@ -3268,7 +3268,7 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
                 machine.die_step = "applying:install"
-                self.assertIsInstance(machine.run("dial"), Killed)
+                self.assertIsInstance(machine.run("idle"), Killed)
                 machine.dying = None
                 machine.failsafe()
                 machine.tick(20)
@@ -3287,7 +3287,7 @@ class RecoveryTableTests(RecoveryTest):
 
                 machine.on_command = note
                 machine.calls.clear()
-                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(len(stopped), 1, stopped)
                 self.assertTrue(earliest <= stopped[0] < latest, stopped)
                 # The wait comes first: an app that fails during it can still be restarted.
@@ -3302,8 +3302,8 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.failing_release()
                 machine.die_step = place
-                self.assertIsInstance(machine.run("dial"), Killed)
-                self.assertEqual(self.restart("dial"), 0, machine.last_output())
+                self.assertIsInstance(machine.run("idle"), Killed)
+                self.assertEqual(self.restart("idle"), 0, machine.last_output())
                 self.assertSettled("rolled_back", PLATFORM)
                 tx = machine.last()
                 self.assertEqual((tx["id"], tx["error"]["reason"], self.counters(tx)), (tx_id, "dpkg", {"rollback": 1}))
@@ -3385,7 +3385,7 @@ class RecoveryTableTests(RecoveryTest):
         machine2 = self.new_machine()
         self.stage("R2", {BACKEND: "1.1.0", DIAL: "1.1.0"})
         machine2.cut_step = "applying:install"
-        self.assertIsInstance(machine2.run("dial"), PowerCut)
+        self.assertIsInstance(machine2.run("idle"), PowerCut)
         machine2.dpkg_fails = lambda fields: fields["Package"] == DIAL and fields["Version"] == "1.1.0"
         self.assertEqual(machine2.boot(apply=False), [0], machine2.last_output())
         tx2 = machine2.journal()["active"]
@@ -3476,7 +3476,7 @@ class LimitTests(RecoveryTest):
         machine = self.machine
         tx_id = self.stage("R1", {DIAL: "1.1.0"})
         machine.cut_step = "verifying:smoke"
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         for count in (1, 2):
             self.assertEqual(machine.boot(apply=False), [0], machine.last_output())
             tx = machine.journal()["active"]
@@ -3659,10 +3659,10 @@ class DelegationTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage()
                 spoil(machine.tree / "tx" / tx_id / "installer")
-                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(machine.spawned, [])
                 self.assertRefusedByTheLauncher(tx_id, "damaged")
-                self.assertEqual(machine.last()["trigger"], "dial")
+                self.assertEqual(machine.last()["trigger"], "idle")
                 # Refused while it waited: shown against what it was staged over.
                 status = machine.status()
                 shown = status["transaction"]
@@ -3706,7 +3706,7 @@ class DelegationTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage()
                 machine.paths.run_fault.write_text(f"exit@{place}\n")
-                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertFalse(machine.paths.run_fault.exists(), "the fault is used up")
                 self.assertEqual(len(machine.spawned), 1)
                 self.assertIn("exit code 70", machine.last_output())
@@ -3954,7 +3954,7 @@ class BootTests(RecoveryTest):
         machine = self.machine
         self.stage()
         machine.cut_step = "applying:install"
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         with mock.patch.object(tool, "BOOT_BUDGET", 149):
             codes = machine.boot()
         self.assertEqual(codes, [0, 0], machine.last_output())
@@ -3984,7 +3984,7 @@ class BootTests(RecoveryTest):
         machine = self.machine
         self.stage()
         machine.cut_step = "applying:install"
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         machine.mask_works = False
         self.assertEqual(machine.boot(), [0, 0], machine.last_output())
         self.assertEqual([call for call in machine.boot_calls if call[0] == "dpkg"], [])
@@ -4028,7 +4028,7 @@ class ExitTests(RecoveryTest):
                 raise RuntimeError("something nobody foresaw")
 
         machine.on_command = explode
-        self.assertEqual(machine.run("dial", env=DIRECT), 1, machine.last_output())
+        self.assertEqual(machine.run("idle", env=DIRECT), 1, machine.last_output())
         self.assertIn("RuntimeError", machine.last_output())
         self.assertAppsUp()
         self.assertEqual(machine.place(), "applying:install")
@@ -4036,7 +4036,7 @@ class ExitTests(RecoveryTest):
         self.assertIn(["systemctl", "unmask", "--runtime", *APP_UNITS], machine.calls)
         # systemd starts the unit again: the attempt is counted and the install goes on.
         machine.tick(20)
-        self.assertEqual(machine.run("dial", env=DIRECT), 0, machine.last_output())
+        self.assertEqual(machine.run("idle", env=DIRECT), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertEqual((machine.last()["id"], self.counters(machine.last())), (tx_id, {"install": 1}))
 
@@ -4047,7 +4047,7 @@ class ExitTests(RecoveryTest):
         machine.cmd_systemctl(["mask", "--runtime", *APP_UNITS], {})
         machine.cmd_systemctl(["stop", BACKEND_UNIT], {})
         machine.calls.clear()
-        for command in (("run", "--trigger=dial"), ("boot",)):
+        for command in (("run", "--trigger=idle"), ("boot",)):
             with self.subTest(command[0]):
                 with mock.patch.object(tool, "slot_identity", side_effect=RuntimeError("boom")):
                     if command[0] == "boot":
@@ -4431,7 +4431,7 @@ class JournalTests(RecoveryTest):
             machine = self.new_machine()
             prepare()
             machine.effects, machine.cut_at = 0, point
-            result = machine.run("dial")
+            result = machine.run("idle")
             if not isinstance(result, PowerCut):
                 self.assertEqual(result, 0, machine.last_output())
                 self.assertGreater(point, 40)
@@ -4477,7 +4477,7 @@ class JournalTests(RecoveryTest):
                 raise OSError(errno.EIO, os.strerror(errno.EIO))
 
         with mock.patch.object(tool, "checkpoint", once):
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(len(failed), 1)
         self.assertSettled("applied", "R1")
         self.assertEqual(sorted(entry.name for entry in machine.tree.glob("journal.json*")),
@@ -4733,7 +4733,7 @@ class JournalTests(RecoveryTest):
         for env in (DIRECT, None):
             with self.subTest(direct=bool(env)):
                 machine.calls.clear()
-                self.assertEqual(machine.run("dial", env=env), 0, machine.last_output())
+                self.assertEqual(machine.run("idle", env=env), 0, machine.last_output())
                 self.assertEqual((machine.tree / "journal.json").read_bytes(), before)
                 status = machine.status()
                 self.assertEqual((status["state"], status["blocked"]["reason"], status["transaction"]["id"]),
@@ -4744,7 +4744,7 @@ class JournalTests(RecoveryTest):
         # With room again the record on the root filesystem comes home and the release is installed.
         self.assertTrue(machine.paths.journal_fallback.exists())
         machine.write_errors = lambda path: None
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertFalse(machine.paths.journal_fallback.exists())
         self.assertIsNone(machine.status()["blocked"])
@@ -4755,7 +4755,7 @@ class JournalTests(RecoveryTest):
         full = []
         machine.on_command = lambda argv: full.append(argv) if argv[:2] == ["dpkg", "--force-confold"] else None
         machine.write_errors = lambda path: errno.ENOSPC if full and path.name == "journal.json.new" else None
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         # No step forward without a record of it: the way back is recorded on the root filesystem.
         record = json.loads(machine.paths.journal_fallback.read_text())
         tx = record["history"][-1]
@@ -4788,7 +4788,7 @@ class JournalTests(RecoveryTest):
         machine.write_errors = lambda path: errno.ENOSPC if full and path.name == "journal.json.new" else None
         machine.cut_step = None
         machine.cut_when = lambda what: "dpkg unpacks" in what and len(full) == 2
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         self.assertEqual(json.loads(machine.paths.journal_fallback.read_text())["active"]["state"], "rolling_back")
         self.assertEqual(machine.boot(), [0, 0], machine.last_output())
         tx = json.loads(machine.paths.journal_fallback.read_text())["history"][-1]
@@ -4809,7 +4809,7 @@ class JournalTests(RecoveryTest):
             return None
 
         machine.write_errors = nowhere
-        self.assertEqual(machine.run("dial", env=DIRECT), 0, machine.last_output())
+        self.assertEqual(machine.run("idle", env=DIRECT), 0, machine.last_output())
         self.assertEqual(machine.versions(), BASE_VERSIONS)
         self.assertEqual(machine.status()["state"], "rolled_back")
         for unit in APP_UNITS:
@@ -4817,7 +4817,7 @@ class JournalTests(RecoveryTest):
             self.assertTrue(machine.units[unit]["active"])
         # The disks say less than happened; whoever reads them next ends in a state that holds.
         machine.write_errors = lambda path: None
-        self.assertEqual(self.restart("dial", env=DIRECT), 0, machine.last_output())
+        self.assertEqual(self.restart("idle", env=DIRECT), 0, machine.last_output())
         self.assertIsNone(machine.journal()["active"])
         self.assertSettled()
 
@@ -4853,7 +4853,7 @@ class JournalTests(RecoveryTest):
                     return None
 
                 machine.write_errors = refuse
-                result = machine.run("dial", env=env)
+                result = machine.run("idle", env=env)
                 if len(writes) < first:
                     self.assertEqual(result, 0, machine.last_output())
                     break
@@ -4869,7 +4869,7 @@ class JournalTests(RecoveryTest):
                     if then.startswith("boot"):
                         self.assertEqual(set(machine.boot()), {0}, machine.last_output())
                     for _ in range(8):
-                        code = self.restart("dial", env=env)
+                        code = self.restart("idle", env=env)
                         self.assertIn(code, (0, 1), machine.last_output())
                         journal = machine.journal()
                         if code == 0 and journal["active"] is None and journal["staged"] is None:
@@ -4907,7 +4907,7 @@ class NightlyTests(RecoveryTest):
 
     def test_no_other_trigger_restarts_them(self):
         machine = self.old()
-        for trigger in ("dial", "boot", "manual", "nonsense"):
+        for trigger in ("idle", "boot", "manual", "nonsense"):
             self.assertEqual(machine.run(trigger), 0, machine.last_output())
         self.assertEqual(self.restarts(), [])
 
@@ -4958,10 +4958,10 @@ class NightlyTests(RecoveryTest):
         self.assertLess(machine.mono - started, 1)
         fcntl.flock(holder, fcntl.LOCK_UN)
         # The run that held the lock finds the flag when it is done.
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(len(self.restarts()), 1)
         self.assertFalse(machine.paths.nightly_pending.exists())
-        self.assertEqual(machine.run("dial"), 0)
+        self.assertEqual(machine.run("idle"), 0)
         self.assertEqual(len(self.restarts()), 1)
 
     def test_a_shot_at_night_is_waited_for_a_while_and_never_cut_short(self):
@@ -5000,7 +5000,7 @@ class NightlyTests(RecoveryTest):
                     machine.machine_status = "idle"
                     machine.tick(9 * 3600)
                     before = len(self.restarts())
-                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
                     self.assertEqual(len(self.restarts()), before)
                     if staged:
                         self.assertSettled("applied", "R1")
@@ -5451,13 +5451,13 @@ class PowerCutTests(RecoveryTest):
                 machine.die_at = point
             else:
                 machine.cut_at = point
-            result = machine.run("dial")
+            result = machine.run("idle")
             if not isinstance(result, (PowerCut, Killed)):
                 self.assertEqual(result, 0, machine.last_output())
                 break
             with self.subTest(point=point, at=str(result), place=machine.place()):
                 if die:
-                    codes = [self.restart("dial")]
+                    codes = [self.restart("idle")]
                 else:
                     codes = machine.boot()
                 self.assertEqual(set(codes), {0}, machine.last_output())
@@ -5552,13 +5552,13 @@ class PowerCutTests(RecoveryTest):
                         raise machine.dying
 
                 machine.on_command = kill
-                result = machine.run("dial")
+                result = machine.run("idle")
                 if not isinstance(result, Killed):
                     self.assertEqual(result, 0, machine.last_output())
                     break
                 machine.on_command = lambda argv: None
                 with self.subTest(end, index=index, at=seen[-1][:70], place=machine.place()):
-                    self.assertEqual(self.restart("dial"), 0, machine.last_output())
+                    self.assertEqual(self.restart("idle"), 0, machine.last_output())
                     self.assertSettled(end)
                     self.assertLessEqual(sum(self.counters(machine.last()).values()), 1)
             self.assertGreater(index, 40)
@@ -5574,7 +5574,7 @@ class PowerCutTests(RecoveryTest):
                 else:
                     self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
                 machine.cut_step = first
-                self.assertIsInstance(machine.run("dial"), PowerCut)
+                self.assertIsInstance(machine.run("idle"), PowerCut)
                 machine.reboot()
                 machine.effects, machine.cut_at = 0, point
                 codes = [machine.main("boot")]
@@ -5794,9 +5794,9 @@ time.sleep(600)
         tx_id = self.stage()
         self.plant(tx_id, self.REPORTING % 0)
         with self.real_processes() as started:
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         report = json.loads((machine.root / "report.json").read_text())
-        self.assertEqual(report["argv"][:3], ["run", "--delegated", "--trigger=dial"])
+        self.assertEqual(report["argv"][:3], ["run", "--delegated", "--trigger=idle"])
         self.assertRegex(report["argv"][3], r"^--lock-fd=\d+$")
         self.assertEqual(report["argv"][4], "--budget=4500")
         self.assertEqual(report["isolated"], 1)
@@ -5813,7 +5813,7 @@ time.sleep(600)
         tx_id = self.stage()
         self.plant(tx_id, self.REPORTING % 3)
         with self.real_processes() as started:
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(started[0].poll(), 3)
         self.assertSettled("refused", PLATFORM)
         self.assertEqual((machine.last()["error"]["reason"], machine.last()["error"]["detail"]), ("installer_error", "exit"))
@@ -5822,7 +5822,7 @@ time.sleep(600)
         machine = self.machine
         tx_id = self.stage()
         with self.real_processes() as started, mock.patch.object(tool, "PYTHON", str(machine.root / "no-python")):
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(started, [])
         self.assertSettled("refused", PLATFORM)
         self.assertEqual((machine.last()["id"], machine.last()["error"]["detail"]), (tx_id, "damaged"))
@@ -5835,7 +5835,7 @@ time.sleep(600)
                 self.plant(tx_id, self.SLEEPING % stubborn)
                 ready = machine.root / "ready"
                 with self.real_processes(stale=60, wait_for=ready) as started:
-                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(started[0].poll(), -signum)
                 # The whole group got the signal, not only the process the launcher knows.
                 self.assertTrue(self.gone(int(ready.read_text())))
@@ -5851,7 +5851,7 @@ class RunTests(RecoveryTest):
         self.install("R1", {WEB_UI: "1.1.0"})
         before = (machine.tree / "journal.json").read_bytes()
         spawned = len(machine.spawned)
-        for trigger in ("dial", "boot", "manual"):
+        for trigger in ("idle", "boot", "manual"):
             self.assertEqual(machine.run(trigger), 0, machine.last_output())
         self.assertEqual(machine.main("boot"), 0)
         self.assertEqual((machine.tree / "journal.json").read_bytes(), before)
@@ -5895,7 +5895,7 @@ class RunTests(RecoveryTest):
                 delivered[0] = machine.stage(mount, "hawkbit")  # RAUC runs the handler while dpkg is at work
 
         machine.on_command = deliver
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(delivered, [0])
         self.assertSettled("applied", "R1")
         journal = machine.journal()
@@ -5903,7 +5903,7 @@ class RunTests(RecoveryTest):
         self.assertEqual(machine.status()["state"], "staged")
         self.assertEqual(machine.events, ["applying", "staged", "verifying", "committing", "applied"])
         # The commit of the first took nothing the second needs.
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R2")
         self.assertEqual((machine.last()["from"]["release"], machine.last()["rollback"]["release"]), ("R1", "R1"))
 
@@ -5924,7 +5924,7 @@ class RunTests(RecoveryTest):
                     delivered.append(machine.stage(mount, "hawkbit"))
 
             machine.on_command = deliver
-            result = machine.run("dial")
+            result = machine.run("idle")
             if not delivered:
                 break
             with self.subTest(index=index, at=seen[index - 1][:60]):
@@ -5956,7 +5956,7 @@ class RunTests(RecoveryTest):
                 delivered[0] = machine.stage(mount, "hawkbit")
 
         machine.on_command = deliver
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(delivered, [0])
         self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_staged")
         self.assertSettled("applied", "R1")
@@ -5971,11 +5971,11 @@ class RunTests(RecoveryTest):
             if argv[:2] == ["dpkg", "--force-confold"] and not second:
                 second.append(None)
                 started = machine.mono
-                second[0] = (machine.run("dial", "--no-wait"), machine.run("timer"), machine.mono - started)
+                second[0] = (machine.run("idle", "--no-wait"), machine.run("timer"), machine.mono - started)
 
         machine.on_command = another
         machine.mono = 5000.0
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(second[0][:2], (75, 0))
         self.assertGreaterEqual(second[0][2], 120)
         self.assertSettled("applied", "R1")
