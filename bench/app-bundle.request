@@ -1,5 +1,5 @@
-release=bench-firmware
-base-lock-run-id=48210783791
-debs-run-id=48219132729
-apps=firmware
+release=bench-base
+base-lock-run-id=49374949476
+debs-run-id=
+apps=
 db-revision=
