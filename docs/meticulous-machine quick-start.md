@@ -22,6 +22,7 @@ This repo builds Meticulous machine images with GitHub Actions. Image builds now
 - `.github/workflows/build-nightly-image.yml` passes `github.ref_name` directly to `.github/workflows/build-image-channel.yml` through a local reusable workflow call.
 - `.github/workflows/build-image-channel.yml` contains the real image build and accepts `image`, `machine-ref`, `no-cache`, `upload_emmc_to_hawkbit`, and `skip-if-unchanged`.
 - `.github/workflows/build-all-components.yml` calls `.github/workflows/build-component.yml` by local reusable workflow path so the channel branch supplies the component workflow implementation.
+- `.github/workflows/upload-bundle.yml` ("Upload built image to hawkBit") publishes the EMMC bundle of a finished "Build image" run without rebuilding it, for builds that ran with `upload_emmc_to_hawkbit` off or whose upload failed. It takes a `run_id` (empty: latest successful build of the branch it is dispatched on) and a `dry_run` flag, reads the image and version from the bundle file name, and makes the same `misc/hawkbit-upload.py` call as the build. It does not commit the changelog to `main` or record the image fingerprint.
 - All checkouts of this repository inside the image build path must use `machine-ref`. Private repo checkouts, such as `rauc-secrets`, are separate and should not use `machine-ref`.
 - Component builds receive `machine-ref` through `build-all-components.yml` and `build-component.yml`; `build-component.yml` falls back to `github.ref_name` only for direct/manual component runs.
 
