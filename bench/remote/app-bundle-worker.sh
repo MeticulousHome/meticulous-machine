@@ -9,10 +9,10 @@
 # itself could not do its work.
 #
 # Most commands only read. The ones that change the machine say so in their
-# name: rauc-install, trigger, approve, api-apply, acknowledge-all,
-# restore-base, set-fault, clear-faults, mask-dial, unmask-dial, flashing,
-# between, thirteen, leave. None of them restarts the machine, and none touches
-# a slot or the boot environment.
+# name: rauc-install, trigger, api-apply, acknowledge-all, restore-base,
+# set-fault, clear-faults, mask-dial, unmask-dial, mask-idle, unmask-idle,
+# flashing, between, thirteen, leave. None of them restarts the machine, and
+# none touches a slot or the boot environment.
 #
 # usage: app-bundle-worker.sh <command> [<argument>...]
 
@@ -27,6 +27,9 @@ set -o pipefail
 readonly ROOT="${BENCH_APP_ROOT:-}"
 readonly API="${BENCH_APP_API:-http://127.0.0.1:8080}"
 readonly POLL="${BENCH_APP_POLL:-3}"
+# Seconds to watch for a notification that must not come. The backend needs
+# a moment to post one.
+readonly QUIET="${BENCH_APP_QUIET:-20}"
 
 WORK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly WORK
@@ -42,6 +45,9 @@ readonly UPDATER="rauc-hawkbit-updater.service"
 readonly APPS="meticulous-backend meticulous-dial meticulous-watcher meticulous-web-ui meticulous-plotter-ui meticulous-crash-reporter meticulous-firmware"
 readonly APP_UNITS="meticulous-backend.service meticulous-dial.service meticulous-watcher.service"
 readonly TERMINAL_STATES="applied rolled_back failed refused superseded"
+# What the backend starts by itself for a staged release once the machine has
+# rested for two minutes.
+readonly IDLE_TRIGGER="meticulous-app-update@idle.service"
 
 function pass() { echo "PASS $*"; }
 function fail() { echo "FAIL $*"; }
@@ -340,6 +346,12 @@ function marked_good() {
     return 1
 }
 
+# Whether the backend's own trigger is masked for this boot. A runtime mask is
+# a link to /dev/null under /run, which a restart of the machine clears.
+function idle_masked() {
+    [ "$(readlink "$ROOT/run/systemd/system/$IDLE_TRIGGER" 2>/dev/null)" = "/dev/null" ]
+}
+
 # --- Reading ------------------------------------------------------------------
 
 function cmd_now() {
@@ -426,11 +438,6 @@ function cmd_pending_count() {
     notifications >"$TMP/notes.txt" || return 3
     grep -c . "$TMP/notes.txt"
     return 0
-}
-
-# has-prompt <transaction id>: the backend still shows its approval prompt.
-function cmd_has_prompt() {
-    notifications | cut -d $'\037' -f 1 | grep -qx "app-update-prompt-$1"
 }
 
 function cmd_boot_smoke_sum() {
@@ -807,38 +814,38 @@ function cmd_expect_usb_waited() {
     fi
 }
 
-# expect-notification <id> <count> [<first response> [<seconds>]]: the backend
-# lists the id <count> times as unacknowledged. It needs a moment to post.
-function cmd_expect_notification() {
-    local id="$1" count="$2" first="${3:-}" deadline found=0 line="" listed=""
-    deadline=$((SECONDS + ${4:-40}))
+# expect-no-update-notification [<seconds>]: an app update is staged and
+# installed without a word to the user. For that long (BENCH_APP_QUIET, 20 s,
+# by default) the backend lists no notification with an app-update- id, and
+# none with a text that was not pending when the scenario began (see
+# "between"). One without text is the progress of a USB install, which the
+# backend empties when RAUC is done.
+function cmd_expect_no_update_notification() {
+    local deadline id message about added
+    deadline=$((SECONDS + ${1:-$QUIET}))
     while :; do
-        if notifications >"$TMP/notes.txt"; then
-            listed=1
-            line="$(grep "^$id"$'\037' "$TMP/notes.txt" | head -n 1)"
-            found="$(grep -c "^$id"$'\037' "$TMP/notes.txt")"
+        if ! notifications >"$TMP/notes.txt"; then
+            # No answer is not "none pending".
+            fail "the backend does not list its notifications (HTTP $api_code)"
+            return 0
         fi
-        { [ -z "$listed" ] || [ "$found" != "$count" ]; } && [ "$SECONDS" -lt "$deadline" ] || break
+        about="" added=""
+        while IFS=$'\037' read -r id _ message; do
+            case "$id" in
+            "") ;;
+            app-update-*) about="$about $id" ;;
+            *)
+                [ -z "$message" ] || grep -qxF -e "$id" "$TMP/notes-at-start" 2>/dev/null ||
+                    added="$added $id ($message)"
+                ;;
+            esac
+        done <"$TMP/notes.txt"
+        [ -z "$about$added" ] && [ "$SECONDS" -lt "$deadline" ] || break
         sleep "$POLL"
     done
-    if [ -z "$listed" ]; then
-        # No answer is not "none pending".
-        fail "the backend does not list its notifications (HTTP $api_code)"
-        return 0
-    fi
-    if [ "$found" = "$count" ]; then
-        pass "the backend lists notification $id $count time(s)"
-    else
-        fail "the backend lists notification $id $found time(s), expected $count"
-    fi
-    if [ -n "$first" ] && [ -n "$line" ]; then
-        line="$(printf '%s' "$line" | cut -d $'\037' -f 2)"
-        if [ "$line" = "$first" ]; then
-            pass "its first response, the one the Dial has selected, is $first"
-        else
-            fail "its first response is '$line', expected $first"
-        fi
-    fi
+    [ -z "$about" ] || fail "the backend lists a notification about an app update:$about"
+    [ -z "$added" ] || fail "a notification came since the scenario began:$added"
+    [ -n "$about$added" ] || pass "no notification about the update, and none came since the scenario began"
 }
 
 # expect-no-notification <id glob>
@@ -883,6 +890,19 @@ function cmd_expect_no_os_update_text() {
         fail "a notification announces an OS update or asks for a restart"
     else
         pass "no notification announces an OS update or asks for a restart"
+    fi
+}
+
+# A refused app bundle changed nothing, so the OS update status must not end
+# at FAILED either. Run it once the refusal is shown: the backend sets the
+# final status when it handles UpdateFailed, which is also what posts that text.
+function cmd_expect_os_update_idle() {
+    api GET /api/v1/machine/OS_update_status
+    printf '%s' "$api_body" >"$TMP/os-update-status.json"
+    if [ "$api_code" = "200" ] && [ "$(js get "$TMP/os-update-status.json" status)" = "IDLE" ]; then
+        pass "the OS update status is IDLE: $api_body"
+    else
+        fail "the OS update status is: HTTP $api_code $api_body"
     fi
 }
 
@@ -1081,7 +1101,7 @@ function cmd_rauc_install() {
 }
 
 # trigger <manual|timer>: starts the apply step as the bench and the 03:00
-# timer do.
+# timer do. The idle one is the backend's to start, the boot one the boot's.
 function cmd_trigger() {
     case "$1" in
     manual | timer) ;;
@@ -1091,15 +1111,8 @@ function cmd_trigger() {
     systemctl start --no-block "meticulous-app-update@$1.service"
 }
 
-# approve <transaction id>: answers the prompt as the Dial does when the user
-# turns to "Update" and presses.
-function cmd_approve() {
-    api POST /api/v1/notifications/acknowledge "$(js body "id=app-update-prompt-$1" "response=Update")"
-    echo "    acknowledge app-update-prompt-$1 with Update: HTTP $api_code $api_body"
-    case "$api_code" in 2??) return 0 ;; esac
-    return 1
-}
-
+# POST /api/v1/update/app/apply: the backend starts its own trigger for the
+# staged release now, without waiting for the machine to rest.
 function cmd_api_apply() {
     api POST /api/v1/update/app/apply
     printf '%s' "$api_body" >"$TMP/apply.json"
@@ -1111,7 +1124,7 @@ function cmd_api_apply() {
 }
 
 # Answers every pending notification with its first response, which is what
-# the Dial sends when the user just presses. For the prompt that is "Skip".
+# the Dial sends when the user just presses.
 function cmd_acknowledge_all() {
     local id first
     notifications >"$TMP/notes.txt" || { echo "    the backend does not list its notifications"; return 0; }
@@ -1185,6 +1198,27 @@ function cmd_unmask_dial() {
     done
 }
 
+# mask-idle: keeps the backend from installing a staged release by itself. It
+# starts meticulous-app-update@idle.service once the machine has rested for
+# two minutes, which on a bench is nearly always, and would race every
+# scenario that stages a release and then starts the apply step itself. The
+# backend's starts fail while the mask is there, with a warning in its log;
+# after three it leaves that release alone until it restarts. "--runtime"
+# puts the mask under /run, so a restart of the machine clears it. Masking
+# twice is masking once.
+function cmd_mask_idle() {
+    ! idle_masked || return 0
+    systemctl mask --runtime "$IDLE_TRIGGER" || return 1
+    idle_masked || { echo "systemctl did not mask $IDLE_TRIGGER"; return 1; }
+}
+
+# unmask-idle: the backend installs a staged release by itself again.
+function cmd_unmask_idle() {
+    idle_masked || return 0
+    systemctl unmask --runtime "$IDLE_TRIGGER" || return 1
+    ! idle_masked || { echo "systemctl did not unmask $IDLE_TRIGGER"; return 1; }
+}
+
 function flashing_disallowed() {
     local value
     api GET /api/v1/settings/disallow_firmware_flashing
@@ -1251,11 +1285,17 @@ function cmd_record_lock() {
     cp "$(slot_tree)/tx/$1/app-lock.json" "$WORK/lock-$1.json"
 }
 
-# between <acknowledge|keep>: what every scenario starts from.
+# between <acknowledge|keep>: what every scenario starts from. What is still
+# pending then is noted: expect-no-update-notification judges what comes after.
 function cmd_between() {
     [ "$1" != "acknowledge" ] || cmd_acknowledge_all
     systemctl reset-failed "meticulous-app-update@*.service" 2>/dev/null
     cmd_clear_faults
+    if notifications >"$TMP/notes.txt"; then
+        cut -d $'\037' -f 1 "$TMP/notes.txt" >"$TMP/notes-at-start"
+    else
+        rm -f "$TMP/notes-at-start"
+    fi
     return 0
 }
 
@@ -1270,12 +1310,22 @@ function cmd_thirteen() {
     esac
 }
 
-# Undoes what the commands above may have left behind. Called when the Mac
-# side ends, however it ends.
+# leave [hold]: undoes what the commands above may have left behind. Called
+# when the Mac side ends, however it ends. "hold" keeps the backend's trigger
+# masked, for a release that was left staged on purpose and waits for another
+# trigger: 03:00, or the image install of scenario 13.
 function cmd_leave() {
+    case "${1:-}" in
+    "" | hold) ;;
+    *) usage ;;
+    esac
     cmd_clear_faults
     cmd_unmask_dial ||
         echo "WARNING: THE DIAL IS STILL MASKED. Run: systemctl unmask meticulous-dial.service; systemctl restart meticulous-dial.service"
+    if [ "${1:-}" != "hold" ]; then
+        cmd_unmask_idle ||
+            echo "WARNING: $IDLE_TRIGGER IS STILL MASKED: the backend installs no staged release by itself until the machine restarts. Run: systemctl unmask --runtime $IDLE_TRIGGER"
+    fi
     if [ -s "$WORK/flashing-was" ] && ! firmware_is_base; then
         # With other firmware files in place the next backend start would
         # flash them. The note of what it was stays for the next run.

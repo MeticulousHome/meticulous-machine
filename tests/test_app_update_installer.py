@@ -194,7 +194,20 @@ class Machine:
         self.depth, self.entered = 0, 0.0       # calls of the installer under way, and when the first began
         self.backend_log = ""
         self.esp_version, self.esp_dead = BASE_VERSIONS[FIRMWARE], False
+        # A backend that holds its flash until the machine rests, and reports
+        # firmware_flash_held and firmware_flashing. Without it, the backend
+        # of before: it flashes as it starts and the ESP32 is silent meanwhile.
+        self.backend_holds, self.hold = False, None
+        # A preheat keeps the status "idle", and the backend holds the flash
+        # until it ends: the user means to brew soon.
+        self.preheating = False
+        self.settle_seconds, self.reboot_seconds, self.reboot_until = 120.0, 10.0, None
+        # Once it answers again, the new firmware runs its boot purge (status
+        # "boot") for some seconds more.
+        self.boot_purge_seconds, self.boot_purge_until = 2.5, None
+        self.machine_status = "idle"            # what the ESP32 last reported: "heating" in a shot
         self.flash_seconds, self.flash_until, self.flash_works = 20.0, None, True
+        self.flashes = []                       # [start, end] of each flash the backend started
         self.flashing_disabled = False
         self.backend_ready_at, self.backend_init_seconds = 0.0, 4.0
         self.dial_started_at, self.dial_fixed, self.dial_marks_due = 0.0, False, True
@@ -250,6 +263,42 @@ class Machine:
         text = hashlib.md5(f"boot {self.boot_number}".encode()).hexdigest()
         (self.root / "proc/sys/kernel/random/boot_id").write_text(text + "\n")
 
+    @property
+    def machine_status(self):
+        return self._machine_status
+
+    @machine_status.setter
+    def machine_status(self, status):
+        if status != getattr(self, "_machine_status", None):
+            self.status_since = self.mono
+        self._machine_status = status
+        if self.hold is not None and status != "idle":
+            self.hold["settle"] = True
+
+    def start_flash(self):
+        """The backend flashes the firmware files."""
+        self.flash_until = self.mono + self.flash_seconds
+        self.flashes.append([self.mono, self.flash_until])
+        self.backend_log += f"Firmware {self.esp_version} is outdated, upgrading\n"
+
+    def held_flash_due(self):
+        """A held flash starts on an idle machine: at once when the backend
+        found it idle, else once it has stayed idle for the settle."""
+        hold = self.hold
+        if hold is None or self.flash_until is not None or self.machine_status != "idle" or self.preheating:
+            return
+        if hold["settle"] and self.mono - self.status_since < self.settle_seconds:
+            return
+        self.hold = None
+        self.start_flash()
+
+    def backend_stops(self):
+        """SIGTERM: a backend that holds lets a flash that runs end first, and
+        its hold goes with it."""
+        if self.backend_holds and self.flash_until is not None:
+            self.tick(self.flash_until - self.mono)
+        self.hold = None
+
     def tick(self, seconds=0.0):
         if self.dying:
             raise self.dying
@@ -258,9 +307,18 @@ class Machine:
         if self.depth and self.mono - self.entered > ENDLESS:
             raise Endless(f"still at work after {int(self.mono - self.entered)} s")
         if self.flash_until is not None and self.mono >= self.flash_until:
-            self.flash_until = None
+            ended, self.flash_until = self.flash_until, None
             if self.flash_works:
                 self.esp_version = tool.firmware_bin_version(self.paths.firmware_bin)
+            if self.backend_holds:
+                # The ESP32 resets and boots the new firmware: silent a while.
+                self.reboot_until = ended + self.reboot_seconds
+        if self.reboot_until is not None and self.mono >= self.reboot_until:
+            self.boot_purge_until = self.reboot_until + self.boot_purge_seconds
+            self.reboot_until = None
+        if self.boot_purge_until is not None and self.mono >= self.boot_purge_until:
+            self.boot_purge_until = None
+        self.held_flash_due()
         dial = self.units[DIAL_UNIT]
         if self.dial_marks_due and dial["active"] and self.mono >= self.dial_started_at + 3:
             # A Dial writes its markers once, a moment after it started.
@@ -449,6 +507,8 @@ class Machine:
             return False
         if state["active"] and not restart:
             return True
+        if unit == BACKEND_UNIT and state["active"]:
+            self.backend_stops()
         if self.start_fails(unit):
             state["active"] = False
             return False
@@ -457,9 +517,15 @@ class Machine:
             self.backend_ready_at = self.mono + self.backend_init_seconds
             stamped = tool.firmware_bin_version(self.paths.firmware_bin)
             if stamped != self.esp_version and not self.flashing_disabled and not self.esp_dead:
-                # A backend that starts on other firmware files flashes them.
-                self.flash_until = self.mono + self.flash_seconds
-                self.backend_log += f"Firmware {self.esp_version} is outdated, upgrading\n"
+                if self.backend_holds:
+                    # It holds the flash while the machine is busy.
+                    self.hold = {"settle": self.machine_status != "idle"}
+                    self.backend_log += (f"Firmware {self.esp_version} will be upgraded once the machine rests "
+                                         f"(status: {self.machine_status})\n")
+                    self.held_flash_due()
+                else:
+                    # A backend that starts on other firmware files flashes them.
+                    self.start_flash()
         if unit == DIAL_UNIT:
             self.dial_started_at, self.dial_marks_due = self.mono, True
             self.notifications_at_dial_start = bool(self.notifications)
@@ -496,6 +562,8 @@ class Machine:
             return ""
         if verb == "stop":
             for unit in units:
+                if unit == BACKEND_UNIT and self.units[unit]["active"]:
+                    self.backend_stops()
                 self.units[unit]["active"] = False
             return ""
         if verb in ("start", "restart"):
@@ -555,11 +623,24 @@ class Machine:
         if not self.units[BACKEND_UNIT]["active"]:
             return None
         flashing = self.flash_until is not None
-        return {
+        answer = {
             "backend_initialized": self.mono >= self.backend_ready_at and (BACKEND, self.dpkg[BACKEND][1]) not in self.broken,
             "esp32_responding": not flashing and not self.esp_dead,
             "firmware_version": self.esp_version,
+            "machine_status": self.machine_status,
         }
+        if self.backend_holds:
+            # The ESP32 answers with its old firmware until the flash resets
+            # it, is silent while it boots, and then reports the new one.
+            booting = self.reboot_until is not None
+            if self.boot_purge_until is not None:
+                answer["machine_status"] = "boot"
+            answer.update(
+                esp32_responding=not booting and not self.esp_dead,
+                firmware_version=None if booting else self.esp_version,
+                firmware_flashing=flashing, firmware_flash_held=self.hold is not None,
+            )
+        return answer
 
     def http_json(self, url, timeout=5):
         self.tick(0.02)
@@ -656,6 +737,7 @@ class Machine:
         self.new_boot_id()
         self.mono, self.now = 12.0, self.now + 40
         self.booting, self.queued, self.flash_until = True, set(), None
+        self.hold, self.reboot_until, self.boot_purge_until, self.status_since = None, None, None, self.mono
         self.backend_log = ""
         for state in self.units.values():
             state.update(active=False, started=0.0, entered=0.0)
@@ -1452,10 +1534,16 @@ class StageTests(InstallerTest):
         self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_installed")
         self.assertEqual(machine.events, ["stage_noop"])
         self.assertEqual(machine.status()["state"], "superseded")
+        # It is shown against the release committed when it was called back, not against nothing.
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"], shown["to_release"]), (waiting, "R0", "R2"))
+        self.assertEqual(shown["changes"], [{"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}])
+        self.assertEqual((shown["restarts"], shown["firmware"]["changed"]), ([BACKEND_UNIT, DIAL_UNIT], False))
         self.assertIn(["systemctl", "start", "--no-block", ATTRIBUTES_UNIT], machine.calls)
         # Nothing waits any more: the next trigger installs nothing.
         self.assertEqual(machine.run("timer"), 0)
         self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+        self.assertEqual(machine.status()["transaction"], shown)
 
     def test_the_installed_release_is_not_installed_when_dpkg_disagrees(self):
         machine = self.machine
@@ -1496,6 +1584,74 @@ class StageTests(InstallerTest):
         self.assertIsNone(journal["staged"])
         self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "recalled"))
         self.assertEqual([entry.name for entry in (machine.tree / "tx").glob("*")], [active["id"]])
+
+    def test_a_release_that_waited_while_another_was_committed_is_shown_against_that_one(self):
+        machine = self.machine
+        first = machine.bundle("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.stage(first), 0)
+        self.claim()
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        self.assertEqual(machine.journal()["staged"]["over"]["release"], PLATFORM)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        # R1 is now what R2 waits to replace.
+        self.assertEqual(machine.journal()["staged"]["over"]["release"], "R1")
+        self.assertEqual(machine.stage(first, "hawkbit"), 0, machine.last_output())
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_installed")
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"]), (waiting, "recalled"))
+        self.assertEqual((shown["from_release"], shown["to_release"]), ("R1", "R2"))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ])
+
+    def test_a_release_that_waits_is_shown_against_a_commit_of_an_older_copy(self):
+        machine = self.machine
+        first = machine.bundle("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.stage(first), 0)
+        self.claim()
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        # A copy of this tool from before `over` commits R1, or this one is
+        # cut off between the commit and the end of the transaction.
+        with mock.patch.object(tool, "waits_over", lambda paths, record: None):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.journal()["staged"]["over"]["release"], PLATFORM)
+        changes = [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ]
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"], shown["changes"]), (waiting, "R1", changes))
+        # Called back in that state, it keeps R1 as what it waited to replace.
+        self.assertEqual(machine.stage(first, "hawkbit"), 0, machine.last_output())
+        self.assertEqual(machine.journal()["history"][-1]["over"]["release"], "R1")
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"]), (waiting, "recalled"))
+        self.assertEqual((shown["from_release"], shown["changes"]), ("R1", changes))
+
+    def test_a_release_refused_before_it_was_looked_at_is_shown_against_what_it_waited_for(self):
+        machine = self.machine
+        first = machine.bundle("R1", {DIAL: "1.1.0"})
+        self.assertEqual(machine.stage(first), 0)
+        self.claim()
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        with mock.patch.object(tool, "waits_over", lambda paths, record: None):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        # Its lockfile spoiled meanwhile: refused before `from` is known.
+        folder = machine.tree / "tx" / waiting
+        lock = json.loads((folder / "app-lock.json").read_text())
+        lock["apps"][DIAL]["sha256"] = "0" * 64
+        (folder / "app-lock.json").write_text(json.dumps(lock))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        last = machine.last()
+        self.assertEqual(
+            (last["id"], last["state"], last["error"]["reason"], last["from"]), (waiting, "refused", "lock_invalid", None),
+        )
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["from_release"], shown["changes"]), ("R1", [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ]))
 
     def test_the_installed_release_is_staged_while_another_is_being_installed(self):
         # "Already installed" may not be true any more once that install is done.
@@ -1677,7 +1833,7 @@ class ApplyTests(InstallerTest):
             (machine.paths.dial_ready.exists(), machine.paths.dial_home_ready.exists())
         ) if argv == ["systemctl", "restart", DIAL_UNIT] else None
 
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertEqual(machine.versions(), dict(BASE_VERSIONS, **{BACKEND: "1.1.0", DIAL: "1.1.0", WATCHER: "1.1.0"}))
         self.assertEqual(machine.paths.committed_lock.read_text(), (mount / "app-lock.json").read_text())
@@ -1686,7 +1842,7 @@ class ApplyTests(InstallerTest):
         folder = machine.tree / "tx" / tx_id
         self.assertEqual(len(machine.spawned), 1)
         spawned = machine.spawned[0]
-        self.assertEqual(spawned[:6], [tool.PYTHON, "-I", str(folder / "installer"), "run", "--delegated", "--trigger=dial"])
+        self.assertEqual(spawned[:6], [tool.PYTHON, "-I", str(folder / "installer"), "run", "--delegated", "--trigger=idle"])
         self.assertRegex(spawned[6], r"^--lock-fd=\d+$")
         self.assertEqual(spawned[7], "--budget=4500")
 
@@ -1730,7 +1886,7 @@ class ApplyTests(InstallerTest):
         self.assertEqual((journal["staged"], journal["bad"]), (None, {}))
         tx = journal["history"][-1]
         self.assertEqual((tx["id"], tx["state"], tx["step"], tx["trigger"], tx["origin"], tx["resume"], tx["error"]),
-                         (tx_id, "applied", None, "dial", "usb", None, None))
+                         (tx_id, "applied", None, "idle", "usb", None, None))
         self.assertEqual((tx["from"]["release"], tx["from"]["apps"][BACKEND]["version"]), (PLATFORM, "1.0.0"))
         self.assertEqual(tx["observed"][BACKEND], {"status": "ii ", "version": "1.0.0"})
         self.assertEqual(tx["observed"]["firmware_file"], BASE_VERSIONS[FIRMWARE])
@@ -1759,7 +1915,7 @@ class ApplyTests(InstallerTest):
 
         status = machine.status()
         self.assertEqual((status["state"], status["release"], status["release_match"]), ("applied", "R1", True))
-        self.assertEqual((status["transaction"]["id"], status["transaction"]["trigger"]), (tx_id, "dial"))
+        self.assertEqual((status["transaction"]["id"], status["transaction"]["trigger"]), (tx_id, "idle"))
         self.assertEqual(status["transaction"]["smoke"], {"status": "pass", "failed_checks": []})
         self.assertEqual(status["transaction"]["finished_at"], times["finished"])
         # The checks of the installer are its own: the boot's result is neither stored nor published.
@@ -1842,7 +1998,7 @@ class ApplyTests(InstallerTest):
         self.assertSettled("applied", "R1")
         self.assertIsNone(machine.status()["blocked"])
 
-    def test_the_dials_approval_waits_a_moment_for_rauc_to_finish(self):
+    def test_the_idle_trigger_waits_a_moment_for_rauc_to_finish(self):
         machine = self.machine
         tx_id = self.stage()
         machine.rauc_operation = "installing"
@@ -1853,7 +2009,7 @@ class ApplyTests(InstallerTest):
                 machine.rauc_operation = "idle"
 
         machine.on_command = done_later
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertGreater(machine.last()["times"]["started"] - int(machine.now - (machine.mono - started)), 11)
 
@@ -1862,7 +2018,7 @@ class ApplyTests(InstallerTest):
         tx_id = self.stage()
         machine.paths.usb_updating.write_text("")
         started = machine.mono
-        self.assertEqual(machine.run("dial"), 0)
+        self.assertEqual(machine.run("idle"), 0)
         self.assertDeferred("usb_update", tx_id)
         self.assertTrue(30 <= machine.mono - started < 40, machine.mono - started)
         # Any other trigger does not wait at all.
@@ -1874,7 +2030,7 @@ class ApplyTests(InstallerTest):
         machine.paths.shutdown_scheduled.parent.mkdir(parents=True)
         machine.paths.shutdown_scheduled.write_text("")
         started = machine.mono
-        self.assertEqual(machine.run("dial"), 0)
+        self.assertEqual(machine.run("idle"), 0)
         self.assertDeferred("reboot_scheduled", tx_id)
         self.assertLess(machine.mono - started, 5)
 
@@ -1948,6 +2104,239 @@ class ApplyTests(InstallerTest):
         self.assertSettled("applied", "R1")
         self.assertLess(machine.mono - started, 120)
 
+    def test_a_backend_that_says_it_flashes_is_never_stopped(self):
+        """A newer backend keeps the ESP32 answering with its old firmware
+        while it writes the new one, so a silent ESP32 is no sign of its
+        flash. Without taking its word the installer stops it in the middle
+        of a flash, and a flash that outlasts the backend's own wait leaves
+        the ESP32 without firmware."""
+        machine = self.machine
+        machine.backend_holds = True
+        # A boot purge longer than a poll, so a look lands in it.
+        machine.boot_purge_seconds = 2 * tool.POLL + 1
+        self.stage()
+        # Nothing in the log: only the backend's word shows the flash.
+        machine.flash_until = machine.mono + 100
+        seen = []
+        machine.on_command = lambda argv: seen.append(machine.flash_until) if argv[:2] == ["systemctl", "stop"] else None
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(seen, [None], "the backend was stopped once, after the flash")
+        self.assertEqual(machine.backend_log, "")
+        # Nor before the ESP32 booted the new firmware: what worked before is
+        # measured with the ESP32 answering, so a release that breaks it is
+        # caught, and not in its boot purge, which reads as a busy machine
+        # and puts the release off.
+        self.assertIs(machine.last()["baseline"]["checks"]["esp32_responding"], True)
+
+        # A flash that does not end within ten minutes: not now.
+        machine = self.new_machine()
+        machine.backend_holds = True
+        tx_id = self.stage()
+        machine.flash_until = machine.mono + 5000
+        started = machine.mono
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("firmware_flash", tx_id)
+        self.assertTrue(tool.FLASH_GUARD <= machine.mono - started < tool.FLASH_GUARD + 100, machine.mono - started)
+
+    def test_a_shot_is_never_cut_short(self):
+        for status in ("heating", "closing valve", "purge"):
+            with self.subTest(status):
+                machine = self.new_machine()
+                tx_id = self.stage()
+                machine.machine_status = status
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
+                self.assertDeferred("machine_busy", tx_id)
+                self.assertEqual(machine.events, [])
+                # Once the machine is idle again the release goes in.
+                machine.machine_status = "idle"
+                self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+        # The Dial alone is restarted: it waits all the same.
+        machine = self.new_machine()
+        tx_id = self.stage("R1", {DIAL: "1.1.0"})
+        machine.machine_status = "heating"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("machine_busy", tx_id)
+        # A release that leaves backend and Dial alone does not wait.
+        machine = self.new_machine()
+        self.stage("R1", {WATCHER: "1.1.0"})
+        machine.machine_status = "heating"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+
+    def test_the_dial_is_not_restarted_in_a_shot_started_from_it_during_the_install(self):
+        for seconds, waited in ((100, True), (5000, False)):
+            with self.subTest(seconds=seconds):
+                machine = self.new_machine()
+                self.stage("R1", {DIAL: "1.1.0"})
+                shot = {}
+
+                def start_a_shot(argv, machine=machine, shot=shot, seconds=seconds):
+                    if argv[:1] == ["dpkg"] and "-i" in argv and not shot:
+                        machine.machine_status = "heating"
+                        shot["ends"] = machine.mono + seconds
+
+                def nap(duration, machine=machine, shot=shot, real=machine.sleep):
+                    real(duration)
+                    if shot and machine.mono >= shot["ends"]:
+                        machine.machine_status = "idle"
+
+                seen = []
+                machine.on_command = lambda argv, hook=start_a_shot, machine=machine: (
+                    hook(argv),
+                    seen.append(machine.machine_status) if argv == ["systemctl", "restart", DIAL_UNIT] else None,
+                )
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+                if waited:
+                    self.assertEqual(seen, ["idle"], "the Dial was restarted once the shot was over")
+                else:
+                    # A machine that stays busy holds the Dial's restart up for a while only.
+                    self.assertEqual(seen, ["heating"])
+                    self.assertTrue(tool.SHOT_WAIT <= machine.mono - (shot["ends"] - seconds) < tool.SHOT_WAIT + 200)
+                    self.assertIn("the Dial is restarted all the same", "".join(machine.output))
+
+    def test_the_way_back_waits_for_a_shot_started_while_the_release_was_checked(self):
+        for seconds, waited in ((200, True), (ENDLESS, False)):
+            with self.subTest(seconds=seconds):
+                machine = self.new_machine()
+                self.stage("R1", {BACKEND: "1.1.0", WEB_UI: "1.1.0"})
+                stops, shot = [], {}
+
+                def hook(argv, machine=machine, shot=shot, seconds=seconds, stops=stops):
+                    if argv[:2] == ["systemctl", "start"] and BACKEND_UNIT in argv and not shot:
+                        # The new backend is up: a shot starts, and the web UI turns out broken.
+                        machine.machine_status = "heating"
+                        shot["ends"] = machine.mono + seconds
+                        machine.http_overrides[tool.WEB_UI_URL] = (502, None)
+                    if argv[:2] == ["systemctl", "stop"] and BACKEND_UNIT in argv:
+                        stops.append((machine.journal()["active"]["state"], machine.machine_status))
+
+                def nap(duration, machine=machine, shot=shot, real=machine.sleep):
+                    real(duration)
+                    if shot and machine.mono >= shot["ends"]:
+                        machine.machine_status = "idle"
+
+                machine.on_command = hook
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
+                self.assertEqual(machine.last()["state"], "rolled_back")
+                if waited:
+                    self.assertEqual(stops, [("applying", "idle"), ("rolling_back", "idle")])
+                else:
+                    # A machine that stays busy holds the way back up for a while only.
+                    self.assertEqual(stops, [("applying", "idle"), ("rolling_back", "heating")])
+                    self.assertIn("the backend is stopped all the same", "".join(machine.output))
+
+    def test_the_backend_is_stopped_only_once_the_machine_stayed_idle_a_while(self):
+        # The backend writes the shot's debug record as the machine gets idle.
+        for again in (None, 5):
+            with self.subTest(again=again):
+                machine = self.new_machine()
+                self.stage("R1", {BACKEND: "1.1.0", WEB_UI: "1.1.0"})
+                stops, shots = [], []
+
+                def hook(argv, machine=machine, shots=shots, stops=stops):
+                    if argv[:2] == ["systemctl", "start"] and BACKEND_UNIT in argv and not shots:
+                        machine.machine_status = "heating"
+                        shots.append([machine.mono, machine.mono + 200])
+                        machine.http_overrides[tool.WEB_UI_URL] = (502, None)
+                    if argv[:2] == ["systemctl", "stop"] and BACKEND_UNIT in argv:
+                        stops.append(machine.mono)
+
+                def nap(duration, machine=machine, shots=shots, again=again, real=machine.sleep):
+                    real(duration)
+                    if not shots:
+                        return
+                    if machine.machine_status != "idle" and machine.mono >= shots[-1][1]:
+                        machine.machine_status = "idle"
+                    elif again is not None and len(shots) == 1 and machine.mono >= shots[0][1] + again:
+                        # Another shot, a moment after the first.
+                        machine.machine_status = "heating"
+                        shots.append([machine.mono, machine.mono + 100])
+
+                machine.on_command = hook
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
+                self.assertEqual(machine.last()["state"], "rolled_back")
+                self.assertEqual(len(shots), 1 if again is None else 2)
+                idle_at = shots[-1][1]
+                self.assertGreaterEqual(stops[-1] - idle_at, 10)
+                self.assertLess(stops[-1] - idle_at, tool.IDLE_SETTLE + 3 * tool.POLL)
+
+    def test_a_shot_started_while_the_machine_is_looked_at_holds_the_install(self):
+        machine = self.machine
+        tx_id = self.stage()
+
+        def start_a_shot(argv):
+            if argv[:2] == [tool.PYTHON, str(machine.paths.smoke_report)]:
+                machine.machine_status = "heating"
+
+        machine.on_command = start_a_shot
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("machine_busy", tx_id)
+
+    def test_a_claimed_release_goes_back_to_waiting_during_a_shot(self):
+        machine = self.machine
+        tx_id = self.stage()
+        journal = machine.journal()
+        journal["active"], journal["staged"] = journal["staged"], None
+        journal["active"].update(state="applying", step="prepare")
+        (machine.tree / "journal.json").write_text(json.dumps(journal))
+        machine.machine_status = "heating"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertDeferred("machine_busy", tx_id)
+        self.assertEqual(machine.events, ["staged"])
+
+    def test_what_counts_as_a_busy_machine(self):
+        answers = [
+            (None, False),  # the backend does not answer
+            ({"esp32_responding": True}, False),  # a backend that does not say
+            ({"esp32_responding": True, "machine_status": None}, False),
+            ({"esp32_responding": True, "machine_status": ""}, False),
+            ({"esp32_responding": True, "machine_status": "idle"}, False),
+            # The ESP32 is silent: what it last said is not current.
+            ({"esp32_responding": False, "machine_status": "heating"}, False),
+            ({"esp32_responding": True, "machine_status": "heating"}, True),
+            ({"esp32_responding": True, "machine_status": "retracting"}, True),
+            ({"esp32_responding": True, "machine_status": "home"}, True),
+            ({"esp32_responding": True, "machine_status": "purge"}, True),
+            # After a shot, for hours if nobody comes: the backend writes the
+            # shot's debug record only once the machine is idle.
+            ({"esp32_responding": True, "machine_status": "click to purge"}, True),
+            ({"esp32_responding": True, "machine_status": "remove cup"}, True),
+        ]
+        for answer, busy in answers:
+            with self.subTest(answer=answer), mock.patch.object(tool, "backend_state", return_value=answer):
+                self.assertIs(tool.machine_busy(), busy)
+
+    def test_what_counts_as_a_running_flash(self):
+        """A newer backend says whether it flashes, and the ESP32 is silent
+        only while it boots after the flash. Read the old way, its flash goes
+        unseen and the backend is stopped in the middle of it; read the new
+        way, an older backend's flash would go unseen."""
+        logged = "Firmware 0.2.19 is outdated, upgrading\n"
+        answers = [
+            (None, logged, False),  # the backend does not answer
+            # An older backend does not say: a silent ESP32 and a flash announced not long ago.
+            ({"esp32_responding": False}, logged, True),
+            ({"esp32_responding": False}, "", False),
+            ({"esp32_responding": True}, logged, False),
+            # A newer one says, and is believed, whatever the ESP32 and the log show.
+            ({"esp32_responding": True, "firmware_flashing": True, "firmware_flash_held": False}, "", True),
+            # The ESP32 boots right after the flash the backend announced.
+            ({"esp32_responding": False, "firmware_flashing": False, "firmware_flash_held": False}, logged, True),
+            ({"esp32_responding": False, "firmware_flashing": False, "firmware_flash_held": False}, "", False),
+            # A held flash has not started.
+            ({"esp32_responding": True, "firmware_flashing": False, "firmware_flash_held": True}, "", False),
+        ]
+        for answer, log, flashing in answers:
+            with self.subTest(answer=answer, log=bool(log)), mock.patch.object(tool, "backend_state", return_value=answer):
+                self.machine.backend_log = log
+                self.assertIs(tool.flashing_now(), flashing)
+
     def test_a_silent_esp32_without_an_announced_flash_holds_nothing_up(self):
         machine = self.machine
         self.stage()
@@ -2013,6 +2402,12 @@ class ApplyTests(InstallerTest):
                 spoil(machine)
                 self.assertEqual(machine.run(), 0, machine.last_output())
                 self.assertRefusedAtApply(tx_id, reason, code)
+                # Refused before or after it was looked at: shown against what it was staged over.
+                shown = machine.status()["transaction"]
+                self.assertEqual((shown["id"], shown["from_release"]), (tx_id, PLATFORM))
+                self.assertEqual(shown["changes"], [
+                    {"package": BACKEND, "from": "1.0.0", "to": "1.1.0"}, {"package": DIAL, "from": "1.0.0", "to": "1.1.0"},
+                ])
 
     def test_no_way_back_is_found_out_before_anything_changes(self):
         machine = self.machine
@@ -2060,7 +2455,7 @@ class ApplyTests(InstallerTest):
         tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
         machine.broken.add((DIAL, "1.1.0"))
         started = machine.mono
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         tx = self.assertRolledBack(tx_id, "smoke", "dial_ready,dial_home_ready")
         self.assertEqual(machine.versions(), BASE_VERSIONS)
         self.assertEqual(tx["error"]["step"], "verifying:smoke")
@@ -2334,6 +2729,188 @@ class ApplyTests(InstallerTest):
         self.assertEqual(tx["error"]["step"], "applying:install")
         self.assertEqual(tool.firmware_bin_version(machine.paths.firmware_bin), "0.2.20")
 
+    def held_flash(self, idle_after=None):
+        """A backend that holds its flash comes up with the machine at "click
+        to purge": a shot started on the Dial just before the backend was
+        stopped, and the ESP32 ran it on its own. The machine turns idle
+        `idle_after` seconds into the firmware wait, if ever. Gives the start
+        and end of each firmware wait, and the journal writes as (step, time)."""
+        machine = self.machine
+        machine.backend_holds = True
+        waits, saves = [], []
+        real_wait, real_save = tool.Engine.firmware_wait, tool.Engine.save
+
+        def hook(argv):
+            if argv[:2] == ["systemctl", "start"] and BACKEND_UNIT in argv and not waits:
+                machine.machine_status = "click to purge"
+
+        def nap(duration, real=machine.sleep):
+            real(duration)
+            if idle_after is not None and waits and machine.machine_status != "idle" and machine.mono >= waits[0] + idle_after:
+                machine.machine_status = "idle"
+
+        def firmware_wait(engine, *arguments):
+            waits.append(machine.mono)
+            try:
+                return real_wait(engine, *arguments)
+            finally:
+                waits.append(machine.mono)
+
+        def save(engine):
+            saves.append((engine.tx["step"], machine.mono))
+            return real_save(engine)
+
+        machine.on_command = hook
+        for patcher in (mock.patch.object(tool, "sleep", nap), mock.patch.object(tool.Engine, "firmware_wait", firmware_wait),
+                        mock.patch.object(tool.Engine, "save", save)):
+            patcher.start()
+            machine.patchers.append(patcher)  # undone with the machine's own, in the right order
+        return waits, saves
+
+    def test_a_flash_the_backend_holds_past_the_wait_keeps_the_release(self):
+        """A machine left at "click to purge" holds the flash of the new
+        firmware for as long as nobody comes. Without "held" the wait runs out
+        as a timeout: a release that did nothing wrong is taken back, counted
+        bad, and the ESP32 is flashed back once the user clicks purge."""
+        machine = self.machine
+        waits, saves = self.held_flash()
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("held", "0.2.20"))
+        self.assertIsNone(tx["error"])
+        self.assertNotIn("rolling_back", machine.events)
+        self.assertEqual(machine.journal()["bad"], {})
+        # The machine stayed busy: the wait took its usual time, and nothing was flashed.
+        self.assertEqual(len(waits), 2)
+        self.assertTrue(tool.FIRMWARE_WAIT <= waits[1] - waits[0] < tool.FIRMWARE_WAIT + 2 * tool.POLL, waits)
+        self.assertEqual((machine.esp_version, machine.flashes), ("0.2.20", []))
+        self.assertNotIn("outdated, upgrading", machine.backend_log)
+        self.assertIn("the backend holds the firmware flash until the machine rests", "".join(machine.output))
+        self.assertEqual(machine.status()["transaction"]["firmware"], {"changed": True, "result": "held"})
+        self.assertEqual(json.loads(self.attributes())["app_update_firmware"], "held")
+
+    def test_a_held_flash_that_starts_within_the_wait_is_checked_like_any_other(self):
+        """The user clicks purge well within the wait, and the backend flashes
+        once the machine has rested. Without waiting for it a firmware that
+        does not boot would be kept, with no way back."""
+        machine = self.machine
+        waits, saves = self.held_flash(idle_after=200)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("applied", "0.2.21"))
+        [(started, ended)] = machine.flashes
+        self.assertGreaterEqual(started - (waits[0] + 200), machine.settle_seconds)
+        self.assertLess(waits[1] - waits[0], tool.FIRMWARE_WAIT)
+
+        # A firmware the ESP32 does not take is taken back, as without the hold.
+        machine = self.new_machine()
+        machine.flash_works = False
+        waits, saves = self.held_flash(idle_after=200)
+        tx_id = self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        tx = self.assertRolledBack(tx_id, "firmware", "timeout")
+        self.assertEqual(len(machine.flashes), 1)
+
+    def test_a_held_flash_that_ends_just_before_the_wait_runs_out_is_waited_for(self):
+        """The ESP32 reports nothing for some seconds after a flash while it
+        boots. Without the grace a flash that ended just before the end of
+        the wait reads as a timeout: a good release is taken back, the ESP32
+        is flashed a second time, back to the old firmware, and the release
+        is counted bad."""
+        machine = self.machine
+        # Idle for the settle and the flash to end a few seconds before the
+        # wait would; the status is looked at once a poll.
+        waits, saves = self.held_flash(idle_after=tool.FIRMWARE_WAIT - machine.settle_seconds - machine.flash_seconds - 5)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("applied", "0.2.21"))
+        [(started, ended)] = machine.flashes
+        self.assertTrue(-5 < ended - (waits[0] + tool.FIRMWARE_WAIT) < 0, ended - waits[0])
+        self.assertGreater(waits[1] - waits[0], tool.FIRMWARE_WAIT)
+
+    def test_a_held_flash_on_an_idle_machine_at_the_end_of_the_wait_is_waited_for(self):
+        """The user clicks purge shortly before the wait runs out, and the
+        backend flashes once the machine has rested. Without the wait the
+        release is kept as "held" with the flash a minute away and nobody to
+        see whether the new firmware boots."""
+        machine = self.machine
+        waits, saves = self.held_flash(idle_after=tool.FIRMWARE_WAIT - 40)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        tx = machine.last()
+        self.assertEqual((tx["firmware"]["result"], tx["firmware"]["reported"]), ("applied", "0.2.21"))
+        [(started, ended)] = machine.flashes
+        self.assertGreater(started, waits[0] + tool.FIRMWARE_WAIT)
+        self.assertTrue(tool.FIRMWARE_WAIT < waits[1] - waits[0] < tool.FIRMWARE_WAIT + tool.HELD_GRACE, waits)
+        # The journal is written as the wait goes past its usual end: the
+        # launcher stops a delegate that leaves it alone for too long.
+        self.assertTrue([at for step, at in saves if step == "firmware" and waits[0] + tool.FIRMWARE_WAIT <= at < waits[1]], saves)
+
+    def test_a_held_flash_during_a_preheat_is_waited_for_once(self):
+        """A preheat keeps the status "idle", and the backend holds the flash
+        until it ends. The wait goes on once for a flash that may be about to
+        start, then ends as "held". Without the "once" it goes on in steps to
+        its cap, about ten minutes more, on every machine left preheating."""
+        machine = self.machine
+        machine.preheating = True
+        waits, saves = self.held_flash(idle_after=10)
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["firmware"]["result"], "held")
+        self.assertEqual(machine.flashes, [])
+        took = waits[1] - waits[0]
+        self.assertTrue(tool.FIRMWARE_WAIT + tool.HELD_GRACE <= took < tool.FIRMWARE_WAIT + tool.HELD_GRACE + 2 * tool.POLL, took)
+
+    def test_a_flash_that_does_not_end_ends_the_wait_at_its_cap(self):
+        """A flash that runs on (a stuck espflash) moves the end of the wait
+        on every look, up to the cap. Without the cap the installer waits
+        until the launcher kills it for a journal left alone, and the release
+        is taken back by the failsafe instead of by the installer."""
+        machine = self.machine
+        machine.flash_seconds = tool.FIRMWARE_WAIT + tool.FLASH_GUARD
+        real_start = machine.start_flash
+
+        def start_flash():
+            real_start()
+            machine.flash_seconds = 20.0  # the flash back after the rollback ends as usual
+
+        machine.start_flash = start_flash
+        waits, saves = self.held_flash(idle_after=0)
+        tx_id = self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertRolledBack(tx_id, "firmware", "timeout")
+        took = waits[1] - waits[0]
+        self.assertTrue(tool.FIRMWARE_WAIT + tool.FLASH_GUARD <= took < tool.FIRMWARE_WAIT + tool.FLASH_GUARD + 2 * tool.POLL, took)
+
+    def test_a_backend_that_misses_the_last_look_still_holds_the_flash(self):
+        """The backend does not answer the look at the end of the wait (a
+        slow reply, a restart): what it said last stands. Without it the
+        held flash reads as a timeout, and a good release is taken back and
+        counted bad."""
+        machine = self.machine
+        waits, saves = self.held_flash()
+        real_answer = machine.backend_answer
+
+        def answer():
+            if len(waits) == 1 and waits[0] + tool.FIRMWARE_WAIT - 3 <= machine.mono <= waits[0] + tool.FIRMWARE_WAIT + 3:
+                return None
+            return real_answer()
+
+        machine.backend_answer = answer
+        self.stage("R1", {FIRMWARE: "0.2.21"})
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.last()["firmware"]["result"], "held")
+        self.assertEqual(machine.journal()["bad"], {})
+
     # -- commit --------------------------------------------------------------
 
     def test_a_release_that_only_differs_in_its_name_is_committed_without_an_install(self):
@@ -2485,7 +3062,7 @@ class ApplyTests(InstallerTest):
         self.install("R1", {BACKEND: "1.1.0"})
         tx_id = self.stage("R2", {BACKEND: "1.2.0", WATCHER: "1.2.0"})
         machine.dpkg_fails = lambda fields: fields["Package"] == WATCHER or fields["Version"] == "1.1.0"
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         journal = machine.journal()
         tx = journal["history"][-1]
         self.assertIsNone(journal["active"])
@@ -2623,7 +3200,7 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.failing_release()
                 machine.cut_step = place
-                self.assertIsInstance(machine.run("dial"), PowerCut)
+                self.assertIsInstance(machine.run("idle"), PowerCut)
                 self.assertEqual(machine.place(), place)
                 self.assertEqual(machine.boot(), [0, 0], machine.last_output())
                 self.assertSettled("rolled_back", PLATFORM)
@@ -2639,13 +3216,13 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0", FIRMWARE: "0.2.21"})
                 machine.die_step = place
-                self.assertIsInstance(machine.run("dial"), Killed)
+                self.assertIsInstance(machine.run("idle"), Killed)
                 self.assertEqual(machine.place(), place)
                 machine.calls.clear()
-                self.assertEqual(self.restart("dial"), 0, machine.last_output())
+                self.assertEqual(self.restart("idle"), 0, machine.last_output())
                 self.assertSettled("applied", "R1")
                 tx = machine.last()
-                self.assertEqual((tx["id"], tx["trigger"], self.counters(tx)), (tx_id, "dial", counted))
+                self.assertEqual((tx["id"], tx["trigger"], self.counters(tx)), (tx_id, "idle", counted))
                 self.assertEqual(tx["firmware"]["result"], "applied")
                 if place.split(":")[0] in ("verifying", "committing"):
                     # What started after the packages were installed is not started again.
@@ -2691,7 +3268,7 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
                 machine.die_step = "applying:install"
-                self.assertIsInstance(machine.run("dial"), Killed)
+                self.assertIsInstance(machine.run("idle"), Killed)
                 machine.dying = None
                 machine.failsafe()
                 machine.tick(20)
@@ -2710,7 +3287,7 @@ class RecoveryTableTests(RecoveryTest):
 
                 machine.on_command = note
                 machine.calls.clear()
-                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(len(stopped), 1, stopped)
                 self.assertTrue(earliest <= stopped[0] < latest, stopped)
                 # The wait comes first: an app that fails during it can still be restarted.
@@ -2725,8 +3302,8 @@ class RecoveryTableTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.failing_release()
                 machine.die_step = place
-                self.assertIsInstance(machine.run("dial"), Killed)
-                self.assertEqual(self.restart("dial"), 0, machine.last_output())
+                self.assertIsInstance(machine.run("idle"), Killed)
+                self.assertEqual(self.restart("idle"), 0, machine.last_output())
                 self.assertSettled("rolled_back", PLATFORM)
                 tx = machine.last()
                 self.assertEqual((tx["id"], tx["error"]["reason"], self.counters(tx)), (tx_id, "dpkg", {"rollback": 1}))
@@ -2808,7 +3385,7 @@ class RecoveryTableTests(RecoveryTest):
         machine2 = self.new_machine()
         self.stage("R2", {BACKEND: "1.1.0", DIAL: "1.1.0"})
         machine2.cut_step = "applying:install"
-        self.assertIsInstance(machine2.run("dial"), PowerCut)
+        self.assertIsInstance(machine2.run("idle"), PowerCut)
         machine2.dpkg_fails = lambda fields: fields["Package"] == DIAL and fields["Version"] == "1.1.0"
         self.assertEqual(machine2.boot(apply=False), [0], machine2.last_output())
         tx2 = machine2.journal()["active"]
@@ -2899,7 +3476,7 @@ class LimitTests(RecoveryTest):
         machine = self.machine
         tx_id = self.stage("R1", {DIAL: "1.1.0"})
         machine.cut_step = "verifying:smoke"
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         for count in (1, 2):
             self.assertEqual(machine.boot(apply=False), [0], machine.last_output())
             tx = machine.journal()["active"]
@@ -3082,10 +3659,17 @@ class DelegationTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage()
                 spoil(machine.tree / "tx" / tx_id / "installer")
-                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(machine.spawned, [])
                 self.assertRefusedByTheLauncher(tx_id, "damaged")
-                self.assertEqual(machine.last()["trigger"], "dial")
+                self.assertEqual(machine.last()["trigger"], "idle")
+                # Refused while it waited: shown against what it was staged over.
+                status = machine.status()
+                shown = status["transaction"]
+                self.assertEqual((status["state"], shown["id"], shown["from_release"]), ("refused", tx_id, PLATFORM))
+                self.assertEqual(shown["changes"], [
+                    {"package": BACKEND, "from": "1.0.0", "to": "1.1.0"}, {"package": DIAL, "from": "1.0.0", "to": "1.1.0"},
+                ])
 
     def test_a_copy_damaged_after_the_packages_changed_has_the_release_taken_back(self):
         machine = self.machine
@@ -3122,7 +3706,7 @@ class DelegationTests(RecoveryTest):
                 machine = self.new_machine()
                 tx_id = self.stage()
                 machine.paths.run_fault.write_text(f"exit@{place}\n")
-                self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertFalse(machine.paths.run_fault.exists(), "the fault is used up")
                 self.assertEqual(len(machine.spawned), 1)
                 self.assertIn("exit code 70", machine.last_output())
@@ -3370,7 +3954,7 @@ class BootTests(RecoveryTest):
         machine = self.machine
         self.stage()
         machine.cut_step = "applying:install"
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         with mock.patch.object(tool, "BOOT_BUDGET", 149):
             codes = machine.boot()
         self.assertEqual(codes, [0, 0], machine.last_output())
@@ -3400,7 +3984,7 @@ class BootTests(RecoveryTest):
         machine = self.machine
         self.stage()
         machine.cut_step = "applying:install"
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         machine.mask_works = False
         self.assertEqual(machine.boot(), [0, 0], machine.last_output())
         self.assertEqual([call for call in machine.boot_calls if call[0] == "dpkg"], [])
@@ -3444,7 +4028,7 @@ class ExitTests(RecoveryTest):
                 raise RuntimeError("something nobody foresaw")
 
         machine.on_command = explode
-        self.assertEqual(machine.run("dial", env=DIRECT), 1, machine.last_output())
+        self.assertEqual(machine.run("idle", env=DIRECT), 1, machine.last_output())
         self.assertIn("RuntimeError", machine.last_output())
         self.assertAppsUp()
         self.assertEqual(machine.place(), "applying:install")
@@ -3452,7 +4036,7 @@ class ExitTests(RecoveryTest):
         self.assertIn(["systemctl", "unmask", "--runtime", *APP_UNITS], machine.calls)
         # systemd starts the unit again: the attempt is counted and the install goes on.
         machine.tick(20)
-        self.assertEqual(machine.run("dial", env=DIRECT), 0, machine.last_output())
+        self.assertEqual(machine.run("idle", env=DIRECT), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertEqual((machine.last()["id"], self.counters(machine.last())), (tx_id, {"install": 1}))
 
@@ -3463,7 +4047,7 @@ class ExitTests(RecoveryTest):
         machine.cmd_systemctl(["mask", "--runtime", *APP_UNITS], {})
         machine.cmd_systemctl(["stop", BACKEND_UNIT], {})
         machine.calls.clear()
-        for command in (("run", "--trigger=dial"), ("boot",)):
+        for command in (("run", "--trigger=idle"), ("boot",)):
             with self.subTest(command[0]):
                 with mock.patch.object(tool, "slot_identity", side_effect=RuntimeError("boom")):
                     if command[0] == "boot":
@@ -3633,6 +4217,10 @@ class SlotTests(RecoveryTest):
         (machine.tree / "slot.json").write_text(json.dumps(marker))
         self.assertEqual(machine.run(), 0, machine.last_output())
         self.assertEqual(self.token(), token)
+        # Shown against what it waited to replace on the system that is gone.
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"], shown["from_release"]), (tx_id, "slot_rewritten", "R1"))
+        self.assertEqual(shown["changes"], [{"package": WEB_UI, "from": "1.1.0", "to": "1.2.0"}])
         self.assertReset(tx_id)
         self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
 
@@ -3669,6 +4257,57 @@ class SlotTests(RecoveryTest):
         self.assertReset(tx_id)
         self.assertEqual([call for call in machine.boot_calls if call[0] == "dpkg"], [])
         self.assertEqual(machine.versions(), BASE_VERSIONS)
+        # Shown against what it was being installed over, not the new image.
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["error"]["reason"], shown["from_release"]), (tx_id, "slot_rewritten", "R1"))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": WEB_UI, "from": "1.1.0", "to": "1.0.0"},
+        ])
+
+    def test_a_release_called_back_is_not_shown_against_a_new_image(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                machine = self.new_machine()
+                self.install("R1", {DIAL: "1.1.0"})
+                waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+                self.assertEqual(machine.stage(machine.bundle("R1", {DIAL: "1.1.0"}), "hawkbit"), 0)
+                if legacy:
+                    # Written by a copy of this tool from before `over`: the committed lock is all it has.
+                    journal = machine.journal()
+                    del journal["history"][-1]["over"]
+                    (machine.tree / "journal.json").write_text(json.dumps(journal))
+                changes = [
+                    {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+                ]
+                shown = machine.status()["transaction"]
+                self.assertEqual((shown["id"], shown["from_release"], shown["changes"]), (waiting, "R1", changes))
+                # A full image is written over this slot, with nothing waiting.
+                machine.paths.slot_token.unlink()
+                machine.install_image()
+                self.assertEqual(machine.boot(), [0], machine.last_output())
+                shown = machine.status()["transaction"]
+                self.assertEqual((shown["id"], shown["error"]["reason"]), (waiting, "recalled"))
+                if legacy:
+                    # What it waited to replace is not known any more.
+                    self.assertEqual((shown["from_release"], shown["changes"], shown["restarts"], shown["firmware"]["changed"]),
+                                     (None, [], [], False))
+                else:
+                    self.assertEqual((shown["from_release"], shown["changes"]), ("R1", changes))
+
+    def test_a_release_that_waits_is_not_shown_against_a_new_image_before_the_boot(self):
+        machine = self.machine
+        self.install("R1", {DIAL: "1.1.0"})
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        machine.paths.slot_token.unlink()
+        machine.install_image()
+        # Nothing has looked at the slot since: the journal still has it waiting.
+        self.assertEqual(machine.journal()["staged"]["id"], waiting)
+        self.assertEqual(machine.main("status", "--json"), 0)
+        shown = json.loads(machine.last_output())["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"]), (waiting, "R1"))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"},
+        ])
 
     def test_status_and_attributes_never_touch_the_token(self):
         machine = self.machine
@@ -3710,6 +4349,11 @@ class SlotTests(RecoveryTest):
         self.assertEqual(machine.versions(), BASE_VERSIONS)
         self.assertEqual(machine.events, ["superseded"])
         self.assertEqual(machine.status()["state"], "superseded")
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"]), (tx_id, PLATFORM))
+        self.assertEqual(shown["changes"], [
+            {"package": BACKEND, "from": "1.0.0", "to": "1.1.0"}, {"package": DIAL, "from": "1.0.0", "to": "1.1.0"},
+        ])
 
     def test_an_install_cut_short_is_recovered_whatever_ran_meanwhile(self):
         machine = self.machine
@@ -3787,7 +4431,7 @@ class JournalTests(RecoveryTest):
             machine = self.new_machine()
             prepare()
             machine.effects, machine.cut_at = 0, point
-            result = machine.run("dial")
+            result = machine.run("idle")
             if not isinstance(result, PowerCut):
                 self.assertEqual(result, 0, machine.last_output())
                 self.assertGreater(point, 40)
@@ -3833,7 +4477,7 @@ class JournalTests(RecoveryTest):
                 raise OSError(errno.EIO, os.strerror(errno.EIO))
 
         with mock.patch.object(tool, "checkpoint", once):
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(len(failed), 1)
         self.assertSettled("applied", "R1")
         self.assertEqual(sorted(entry.name for entry in machine.tree.glob("journal.json*")),
@@ -4089,7 +4733,7 @@ class JournalTests(RecoveryTest):
         for env in (DIRECT, None):
             with self.subTest(direct=bool(env)):
                 machine.calls.clear()
-                self.assertEqual(machine.run("dial", env=env), 0, machine.last_output())
+                self.assertEqual(machine.run("idle", env=env), 0, machine.last_output())
                 self.assertEqual((machine.tree / "journal.json").read_bytes(), before)
                 status = machine.status()
                 self.assertEqual((status["state"], status["blocked"]["reason"], status["transaction"]["id"]),
@@ -4100,7 +4744,7 @@ class JournalTests(RecoveryTest):
         # With room again the record on the root filesystem comes home and the release is installed.
         self.assertTrue(machine.paths.journal_fallback.exists())
         machine.write_errors = lambda path: None
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R1")
         self.assertFalse(machine.paths.journal_fallback.exists())
         self.assertIsNone(machine.status()["blocked"])
@@ -4111,7 +4755,7 @@ class JournalTests(RecoveryTest):
         full = []
         machine.on_command = lambda argv: full.append(argv) if argv[:2] == ["dpkg", "--force-confold"] else None
         machine.write_errors = lambda path: errno.ENOSPC if full and path.name == "journal.json.new" else None
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         # No step forward without a record of it: the way back is recorded on the root filesystem.
         record = json.loads(machine.paths.journal_fallback.read_text())
         tx = record["history"][-1]
@@ -4144,7 +4788,7 @@ class JournalTests(RecoveryTest):
         machine.write_errors = lambda path: errno.ENOSPC if full and path.name == "journal.json.new" else None
         machine.cut_step = None
         machine.cut_when = lambda what: "dpkg unpacks" in what and len(full) == 2
-        self.assertIsInstance(machine.run("dial"), PowerCut)
+        self.assertIsInstance(machine.run("idle"), PowerCut)
         self.assertEqual(json.loads(machine.paths.journal_fallback.read_text())["active"]["state"], "rolling_back")
         self.assertEqual(machine.boot(), [0, 0], machine.last_output())
         tx = json.loads(machine.paths.journal_fallback.read_text())["history"][-1]
@@ -4165,7 +4809,7 @@ class JournalTests(RecoveryTest):
             return None
 
         machine.write_errors = nowhere
-        self.assertEqual(machine.run("dial", env=DIRECT), 0, machine.last_output())
+        self.assertEqual(machine.run("idle", env=DIRECT), 0, machine.last_output())
         self.assertEqual(machine.versions(), BASE_VERSIONS)
         self.assertEqual(machine.status()["state"], "rolled_back")
         for unit in APP_UNITS:
@@ -4173,7 +4817,7 @@ class JournalTests(RecoveryTest):
             self.assertTrue(machine.units[unit]["active"])
         # The disks say less than happened; whoever reads them next ends in a state that holds.
         machine.write_errors = lambda path: None
-        self.assertEqual(self.restart("dial", env=DIRECT), 0, machine.last_output())
+        self.assertEqual(self.restart("idle", env=DIRECT), 0, machine.last_output())
         self.assertIsNone(machine.journal()["active"])
         self.assertSettled()
 
@@ -4209,7 +4853,7 @@ class JournalTests(RecoveryTest):
                     return None
 
                 machine.write_errors = refuse
-                result = machine.run("dial", env=env)
+                result = machine.run("idle", env=env)
                 if len(writes) < first:
                     self.assertEqual(result, 0, machine.last_output())
                     break
@@ -4225,7 +4869,7 @@ class JournalTests(RecoveryTest):
                     if then.startswith("boot"):
                         self.assertEqual(set(machine.boot()), {0}, machine.last_output())
                     for _ in range(8):
-                        code = self.restart("dial", env=env)
+                        code = self.restart("idle", env=env)
                         self.assertIn(code, (0, 1), machine.last_output())
                         journal = machine.journal()
                         if code == 0 and journal["active"] is None and journal["staged"] is None:
@@ -4263,7 +4907,7 @@ class NightlyTests(RecoveryTest):
 
     def test_no_other_trigger_restarts_them(self):
         machine = self.old()
-        for trigger in ("dial", "boot", "manual", "nonsense"):
+        for trigger in ("idle", "boot", "manual", "nonsense"):
             self.assertEqual(machine.run(trigger), 0, machine.last_output())
         self.assertEqual(self.restarts(), [])
 
@@ -4314,11 +4958,79 @@ class NightlyTests(RecoveryTest):
         self.assertLess(machine.mono - started, 1)
         fcntl.flock(holder, fcntl.LOCK_UN)
         # The run that held the lock finds the flag when it is done.
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(len(self.restarts()), 1)
         self.assertFalse(machine.paths.nightly_pending.exists())
-        self.assertEqual(machine.run("dial"), 0)
+        self.assertEqual(machine.run("idle"), 0)
         self.assertEqual(len(self.restarts()), 1)
+
+    def test_a_shot_at_night_is_waited_for_a_while_and_never_cut_short(self):
+        for staged in (False, True):
+            for seconds, over in ((90, True), (ENDLESS, False)):
+                with self.subTest(staged=staged, seconds=seconds):
+                    machine = self.old()
+                    tx_id = self.stage() if staged else None
+                    pids = {unit: state["pid"] for unit, state in machine.units.items()}
+                    machine.machine_status = "heating"
+                    ends = machine.mono + seconds
+
+                    def nap(duration, machine=machine, ends=ends, real=machine.sleep):
+                        real(duration)
+                        if machine.mono >= ends:
+                            machine.machine_status = "idle"
+
+                    seen = []
+                    machine.on_command = lambda argv, machine=machine, seen=seen: (
+                        seen.append(machine.machine_status) if argv == ["systemctl", "start", RESTART_UNIT] else None
+                    )
+                    with mock.patch.object(tool, "sleep", nap):
+                        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                    if staged:
+                        # Busy at the look before the claim: it waits for another trigger.
+                        self.assertEqual((machine.journal()["staged"]["id"], machine.status()["state"]), (tx_id, "staged"))
+                        self.assertEqual(machine.status()["blocked"]["reason"], "machine_busy")
+                    self.assertFalse(machine.paths.nightly_pending.exists())
+                    if over:
+                        self.assertEqual(seen, ["idle"], "restarted once the shot was over")
+                    else:
+                        self.assertEqual(seen, [])
+                        self.assertEqual({unit: state["pid"] for unit, state in machine.units.items()}, pids)
+                        self.assertIn("no nightly restart tonight: the machine stayed busy", machine.last_output())
+                    # Never left for a run in the day: the backend may be waiting for that run to end.
+                    machine.machine_status = "idle"
+                    machine.tick(9 * 3600)
+                    before = len(self.restarts())
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
+                    self.assertEqual(len(self.restarts()), before)
+                    if staged:
+                        self.assertSettled("applied", "R1")
+
+    def test_a_shot_after_the_install_at_night_brings_no_second_restart(self):
+        for seconds in (100, 590, ENDLESS):
+            with self.subTest(seconds=seconds):
+                machine = self.old()
+                self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
+                shot = {}
+
+                def start_a_shot(argv, machine=machine, shot=shot, seconds=seconds):
+                    # The install is over and published: a shot starts.
+                    if argv[:3] == ["systemctl", "start", "--no-block"] and ATTRIBUTES_UNIT in argv and not shot:
+                        machine.machine_status = "heating"
+                        shot.update(start=machine.mono, ends=machine.mono + seconds)
+
+                def nap(duration, machine=machine, shot=shot, real=machine.sleep):
+                    real(duration)
+                    if shot and machine.mono >= shot["ends"]:
+                        machine.machine_status = "idle"
+
+                machine.on_command = start_a_shot
+                with mock.patch.object(tool, "sleep", nap):
+                    self.assertEqual(machine.run("timer"), 0, machine.last_output())
+                self.assertSettled("applied", "R1")
+                self.assertEqual(self.restarts(), [])
+                # Their age is looked at before any wait: nothing to wait for.
+                self.assertLess(machine.mono - shot["start"], 60)
+                self.assertIn("started a moment ago", machine.last_output())
 
     def test_the_restart_waits_for_a_flash_and_is_skipped_for_one_that_does_not_end(self):
         machine = self.old()
@@ -4364,6 +5076,22 @@ class ReadOnlyTests(InstallerTest):
     def test_the_api_a_launcher_speaks(self):
         self.assertEqual(self.ask("api"), {"installer_api": [1], "journal_schema": 1})
         self.assertEqual(self.machine.calls, [])
+
+    def test_status_of_a_release_that_was_called_back(self):
+        machine = self.machine
+        self.install("R1", {DIAL: "1.1.0"})
+        waiting = self.stage("R2", {BACKEND: "1.2.0", DIAL: "1.2.0"})
+        self.assertEqual(machine.stage(machine.bundle("R1", {DIAL: "1.1.0"}), "hawkbit"), 0, machine.last_output())
+        self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_installed")
+        changes = [{"package": BACKEND, "from": "1.0.0", "to": "1.2.0"}, {"package": DIAL, "from": "1.1.0", "to": "1.2.0"}]
+        for status in (machine.status(), self.ask("status", "--json")):
+            shown = status["transaction"]
+            self.assertEqual((status["state"], shown["id"], shown["error"]["reason"]), ("superseded", waiting, "recalled"))
+            self.assertEqual((shown["from_release"], shown["to_release"], shown["changes"]), ("R1", "R2", changes))
+            self.assertEqual((shown["restarts"], shown["firmware"]["changed"]), ([BACKEND_UNIT, DIAL_UNIT], False))
+        attributes = self.ask("attributes")
+        self.assertEqual((attributes["app_update_state"], attributes["app_update_from"], attributes["app_update_target"]),
+                         ("superseded", "R1", "R2"))
 
     def test_they_wait_for_no_lock_and_write_nothing(self):
         machine = self.machine
@@ -4606,6 +5334,18 @@ class RestoreTests(RecoveryTest):
         self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "newer_bundle"))
         self.assertEqual(journal["staged"]["to"]["release"], PLATFORM)
 
+    def test_on_the_images_release_it_calls_back_a_release_that_waits(self):
+        machine = self.machine
+        waiting = self.stage("R2", {DIAL: "1.2.0"})
+        self.assertEqual(machine.main("restore", "--base"), 0, machine.last_output())
+        journal = machine.journal()
+        self.assertIsNone(journal["staged"])
+        self.assertEqual((journal["history"][-1]["id"], journal["history"][-1]["error"]["reason"]), (waiting, "recalled"))
+        shown = machine.status()["transaction"]
+        self.assertEqual((shown["id"], shown["from_release"], shown["to_release"]), (waiting, PLATFORM, "R2"))
+        self.assertEqual(shown["changes"], [{"package": DIAL, "from": "1.0.0", "to": "1.2.0"}])
+        self.assertEqual((shown["restarts"], shown["firmware"]["changed"]), ([DIAL_UNIT], False))
+
     def test_its_refusals(self):
         machine = self.machine
         self.assertEqual(machine.main("restore"), 2)
@@ -4711,13 +5451,13 @@ class PowerCutTests(RecoveryTest):
                 machine.die_at = point
             else:
                 machine.cut_at = point
-            result = machine.run("dial")
+            result = machine.run("idle")
             if not isinstance(result, (PowerCut, Killed)):
                 self.assertEqual(result, 0, machine.last_output())
                 break
             with self.subTest(point=point, at=str(result), place=machine.place()):
                 if die:
-                    codes = [self.restart("dial")]
+                    codes = [self.restart("idle")]
                 else:
                     codes = machine.boot()
                 self.assertEqual(set(codes), {0}, machine.last_output())
@@ -4812,13 +5552,13 @@ class PowerCutTests(RecoveryTest):
                         raise machine.dying
 
                 machine.on_command = kill
-                result = machine.run("dial")
+                result = machine.run("idle")
                 if not isinstance(result, Killed):
                     self.assertEqual(result, 0, machine.last_output())
                     break
                 machine.on_command = lambda argv: None
                 with self.subTest(end, index=index, at=seen[-1][:70], place=machine.place()):
-                    self.assertEqual(self.restart("dial"), 0, machine.last_output())
+                    self.assertEqual(self.restart("idle"), 0, machine.last_output())
                     self.assertSettled(end)
                     self.assertLessEqual(sum(self.counters(machine.last()).values()), 1)
             self.assertGreater(index, 40)
@@ -4834,7 +5574,7 @@ class PowerCutTests(RecoveryTest):
                 else:
                     self.stage("R1", {BACKEND: "1.1.0", DIAL: "1.1.0"})
                 machine.cut_step = first
-                self.assertIsInstance(machine.run("dial"), PowerCut)
+                self.assertIsInstance(machine.run("idle"), PowerCut)
                 machine.reboot()
                 machine.effects, machine.cut_at = 0, point
                 codes = [machine.main("boot")]
@@ -5054,9 +5794,9 @@ time.sleep(600)
         tx_id = self.stage()
         self.plant(tx_id, self.REPORTING % 0)
         with self.real_processes() as started:
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         report = json.loads((machine.root / "report.json").read_text())
-        self.assertEqual(report["argv"][:3], ["run", "--delegated", "--trigger=dial"])
+        self.assertEqual(report["argv"][:3], ["run", "--delegated", "--trigger=idle"])
         self.assertRegex(report["argv"][3], r"^--lock-fd=\d+$")
         self.assertEqual(report["argv"][4], "--budget=4500")
         self.assertEqual(report["isolated"], 1)
@@ -5073,7 +5813,7 @@ time.sleep(600)
         tx_id = self.stage()
         self.plant(tx_id, self.REPORTING % 3)
         with self.real_processes() as started:
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(started[0].poll(), 3)
         self.assertSettled("refused", PLATFORM)
         self.assertEqual((machine.last()["error"]["reason"], machine.last()["error"]["detail"]), ("installer_error", "exit"))
@@ -5082,7 +5822,7 @@ time.sleep(600)
         machine = self.machine
         tx_id = self.stage()
         with self.real_processes() as started, mock.patch.object(tool, "PYTHON", str(machine.root / "no-python")):
-            self.assertEqual(machine.run("dial"), 0, machine.last_output())
+            self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(started, [])
         self.assertSettled("refused", PLATFORM)
         self.assertEqual((machine.last()["id"], machine.last()["error"]["detail"]), (tx_id, "damaged"))
@@ -5095,7 +5835,7 @@ time.sleep(600)
                 self.plant(tx_id, self.SLEEPING % stubborn)
                 ready = machine.root / "ready"
                 with self.real_processes(stale=60, wait_for=ready) as started:
-                    self.assertEqual(machine.run("dial"), 0, machine.last_output())
+                    self.assertEqual(machine.run("idle"), 0, machine.last_output())
                 self.assertEqual(started[0].poll(), -signum)
                 # The whole group got the signal, not only the process the launcher knows.
                 self.assertTrue(self.gone(int(ready.read_text())))
@@ -5111,7 +5851,7 @@ class RunTests(RecoveryTest):
         self.install("R1", {WEB_UI: "1.1.0"})
         before = (machine.tree / "journal.json").read_bytes()
         spawned = len(machine.spawned)
-        for trigger in ("dial", "boot", "manual"):
+        for trigger in ("idle", "boot", "manual"):
             self.assertEqual(machine.run(trigger), 0, machine.last_output())
         self.assertEqual(machine.main("boot"), 0)
         self.assertEqual((machine.tree / "journal.json").read_bytes(), before)
@@ -5155,7 +5895,7 @@ class RunTests(RecoveryTest):
                 delivered[0] = machine.stage(mount, "hawkbit")  # RAUC runs the handler while dpkg is at work
 
         machine.on_command = deliver
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(delivered, [0])
         self.assertSettled("applied", "R1")
         journal = machine.journal()
@@ -5163,7 +5903,7 @@ class RunTests(RecoveryTest):
         self.assertEqual(machine.status()["state"], "staged")
         self.assertEqual(machine.events, ["applying", "staged", "verifying", "committing", "applied"])
         # The commit of the first took nothing the second needs.
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertSettled("applied", "R2")
         self.assertEqual((machine.last()["from"]["release"], machine.last()["rollback"]["release"]), ("R1", "R1"))
 
@@ -5184,7 +5924,7 @@ class RunTests(RecoveryTest):
                     delivered.append(machine.stage(mount, "hawkbit"))
 
             machine.on_command = deliver
-            result = machine.run("dial")
+            result = machine.run("idle")
             if not delivered:
                 break
             with self.subTest(index=index, at=seen[index - 1][:60]):
@@ -5216,7 +5956,7 @@ class RunTests(RecoveryTest):
                 delivered[0] = machine.stage(mount, "hawkbit")
 
         machine.on_command = deliver
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(delivered, [0])
         self.assertEqual(json.loads(machine.paths.last_stage.read_text())["reason"], "already_staged")
         self.assertSettled("applied", "R1")
@@ -5231,11 +5971,11 @@ class RunTests(RecoveryTest):
             if argv[:2] == ["dpkg", "--force-confold"] and not second:
                 second.append(None)
                 started = machine.mono
-                second[0] = (machine.run("dial", "--no-wait"), machine.run("timer"), machine.mono - started)
+                second[0] = (machine.run("idle", "--no-wait"), machine.run("timer"), machine.mono - started)
 
         machine.on_command = another
         machine.mono = 5000.0
-        self.assertEqual(machine.run("dial"), 0, machine.last_output())
+        self.assertEqual(machine.run("idle"), 0, machine.last_output())
         self.assertEqual(second[0][:2], (75, 0))
         self.assertGreaterEqual(second[0][2], 120)
         self.assertSettled("applied", "R1")

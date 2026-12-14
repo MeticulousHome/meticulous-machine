@@ -5,10 +5,10 @@ An app release is a set of Debian packages pinned by a lockfile. A RAUC bundle
 brings it to the machine and RAUC runs this file from the bundle as its handler
 ("stage"): it checks the release against the machine and copies it to the data
 partition. Nothing is installed then. A later run (from the 03:00 timer, the
-Dial's approval, or boot) installs the packages, restarts what changed, checks
-the machine, and either commits the release or puts the previous one back.
-Every step is written to a journal before it starts, so the next run picks up
-after a power cut wherever it happened.
+backend once the machine rests, or boot) installs the packages, restarts what
+changed, checks the machine, and either commits the release or puts the
+previous one back. Every step is written to a journal before it starts, so the
+next run picks up after a power cut wherever it happened.
 
 Two copies of this file take part. The one in the root filesystem is the
 launcher: it takes the locks, reads the journal, counts the attempts and
@@ -19,7 +19,7 @@ transaction with its own code: it refuses it or puts the previous release back.
 
     meticulous-app-update stage [--dry-run]     RAUC handler
     meticulous-app-update boot                  before the apps start
-    meticulous-app-update run --trigger={timer,dial,boot,manual} [--no-wait]
+    meticulous-app-update run --trigger={timer,idle,boot,manual} [--no-wait]
     meticulous-app-update status [--json]
     meticulous-app-update attributes            for hawkBit, one JSON object
     meticulous-app-update api
@@ -98,7 +98,7 @@ SMOKE_CHECKS = (
     "backend_service", "dial_service", "dial_ready", "dial_home_ready",
     "backend_initialized", "esp32_responding",
 )
-TRIGGERS = ("timer", "dial", "boot", "manual")
+TRIGGERS = ("timer", "idle", "boot", "manual")
 TERMINAL = ("applied", "rolled_back", "failed", "refused", "superseded")
 
 # What RAUC, and through it hawkBit and the USB script, see when a stage is
@@ -119,8 +119,10 @@ EXIT_FAULT = 70
 APPLY_LOCK_WAIT = 120
 JOURNAL_LOCK_WAIT = {"run": 330, "boot": 30, "stage": 30, "status": 0}
 STAGE_DEADLINE = 300
-DIAL_DEFER_WAIT = 30
+IDLE_DEFER_WAIT = 30
 FLASH_GUARD = 600
+SHOT_WAIT = 600
+IDLE_SETTLE = 30
 DPKG_LOCK_WAIT = {"run": 120, "boot": 30}
 DPKG_LOCK_RETRY = 5
 DPKG_TIMEOUT = {"run": 300, "boot": 120}
@@ -128,6 +130,8 @@ BACKEND_WAIT = 180
 NGINX_WAIT = 60
 RESTART_UNIT_WAIT = 120
 FIRMWARE_WAIT = 600
+FLASH_GRACE = 120
+HELD_GRACE = 150
 SMOKE_WAIT = 180
 SMOKE_CALL_TIMEOUT = 120
 STABILITY_HOLD = 30
@@ -730,6 +734,15 @@ def committed_lock_id(paths):
     return lock_id_of(lock) if lock else None
 
 
+def replaced(paths):
+    """What a transaction replaces: the committed release, as the journal
+    keeps it. None when no lockfile names one."""
+    lock = read_lock(paths.committed_lock)
+    if lock is None:
+        return None
+    return {"release": lock["release"]["version"], "apps": pins_of(lock), "lock_id": lock_id_of(lock)}
+
+
 def release_version(paths):
     """The release the committed lock names. An image from before releases had
     names is its own release: the platform version."""
@@ -1060,6 +1073,42 @@ def backend_state():
     return body if status == 200 and isinstance(body, dict) else None
 
 
+def machine_busy():
+    """Whether the machine is doing something that stopping the apps would cut
+    short: a shot, heating, a purge. It goes by the status the ESP32 last
+    reported. A backend or an ESP32 that does not answer is no reason to wait.
+    Waiting for the click to purge after a shot counts too, for as long as it
+    lasts: the backend writes the shot's debug record only once the machine
+    is idle, and a stop loses it."""
+    state = backend_state()
+    if state is None or state.get("esp32_responding") is not True:
+        return False
+    status = state.get("machine_status")
+    return isinstance(status, str) and status.strip() not in ("", "idle")
+
+
+def wait_for_idle():
+    """Wait, a while at most, for the machine to finish what it does. False
+    when it is still busy after the wait. A machine that was busy has to stay
+    idle for IDLE_SETTLE: the backend writes the shot's debug record in the
+    background as the machine gets idle."""
+    if not machine_busy():
+        return True
+    say("the machine is busy: waiting for it")
+    deadline = monotonic() + SHOT_WAIT
+    idle_since = None
+    while True:
+        sleep(POLL)
+        if machine_busy():
+            idle_since = None
+            if monotonic() >= deadline:
+                return False
+        elif idle_since is None:
+            idle_since = monotonic()
+        elif monotonic() - idle_since >= IDLE_SETTLE:
+            return True
+
+
 def notifications_pending():
     """Whether the Dial has, or would have, a notification on its screen."""
     status, body = http_json(NOTIFICATIONS_URL, 5)
@@ -1100,10 +1149,17 @@ def flash_logged():
 
 
 def flashing_now():
-    """Whether a firmware flash looks to be running: the ESP32 is silent and
-    the backend announced the flash not long ago."""
+    """Whether a firmware flash looks to be running. A backend that reports
+    `firmware_flashing` is taken at its word: it keeps the ESP32 answering
+    with the old firmware while it writes the new one. Otherwise the ESP32
+    is silent and the backend announced a flash not long ago: an older
+    backend's flash, or the ESP32's boot right after one."""
     state = backend_state()
-    return state is not None and state.get("esp32_responding") is False and flash_logged()
+    if state is None:
+        return False
+    if state.get("firmware_flashing") is True:
+        return True
+    return state.get("esp32_responding") is False and flash_logged()
 
 
 def flash_guard():
@@ -1114,10 +1170,26 @@ def flash_guard():
         return True
     say("the backend is flashing the ESP32: waiting for it")
     deadline = monotonic() + FLASH_GUARD
+    booted_by = None
     while monotonic() < deadline:
         sleep(POLL)
         state = backend_state()
-        if state is None or state.get("esp32_responding") is not False:
+        if state is None:
+            return True
+        if state.get("firmware_flashing") is True:
+            booted_by = None
+            continue
+        if "firmware_flashing" in state:
+            # The flash is over and the ESP32 boots the new firmware: silent a
+            # few seconds, then its boot purge. What is done next would read
+            # the first as broken and the second as busy.
+            if state.get("esp32_responding") is not False and state.get("machine_status") != "boot":
+                return True
+            booted_by = booted_by or monotonic() + FLASH_GRACE
+            if monotonic() >= booted_by:
+                return True
+            continue
+        if state.get("esp32_responding") is not False:
             return True
         if not flash_logged():
             break  # the announcement is older than any flash takes
@@ -1306,17 +1378,38 @@ def new_transaction(tx_id, lock_id, origin, lock, installer_sha, stage_baseline)
     }
 
 
-def supersede(record, key, reason, message):
-    """Move the staged or the active transaction to history: something took its place."""
+def supersede(record, key, reason, message, paths=None):
+    """Move the staged or the active transaction to history: something took its
+    place. With paths, one that never installed keeps the committed release as
+    what it waited to replace."""
     tx = record.get(key)
     if tx is None:
         return None
+    if paths is not None:
+        stop_waiting(paths, tx)
     tx.update(state="superseded", step=None, resume=None)
     tx["error"] = make_error(reason, message, code=0)
     tx.setdefault("times", {})["finished"] = clock()
     record["history"].append(tx)
     record[key] = None
     return tx
+
+
+def stop_waiting(paths, tx):
+    """A transaction that never installed ends: what it waited to replace is
+    the release committed now, whatever copy of this tool committed it."""
+    over = replaced(paths)
+    if not isinstance(tx.get("from"), dict) and over is not None:
+        tx["over"] = over
+
+
+def waits_over(paths, record):
+    """A transaction ended: what waits now replaces the committed release as
+    that one left it. A commit, or a way back to the image, changes it."""
+    waiting = record.get("staged")
+    over = replaced(paths)
+    if waiting is not None and over is not None:
+        waiting["over"] = over
 
 
 def one_step_behind(record, paths):
@@ -1436,7 +1529,7 @@ class Journal:
         if "bad" in (main_state, prev_state) or self.used_before():
             say("the journal is lost: starting a new one")
             self.set_aside()
-            # Ids must never come again: the backend remembers the ones it asked about.
+            # Ids must never come again: the backend does not start again one it gave up on.
             record = empty_record(self.slot, seq=clock())
             restore_after_loss(self.paths, self.slot, record)
             self.restored = record["active"] is not None
@@ -1678,23 +1771,32 @@ def differs(first, second):
     return not same_file(first, second)
 
 
-def summarize(tx, committed):
-    """A transaction as status.json shows it."""
+def summarize(tx, committed, current=True):
+    """A transaction as status.json shows it. current says that the committed
+    lock is of the root filesystem the slot's journal is about."""
     to = tx.get("to") or {}
     to_apps = to.get("apps") or {}
     came_from = tx.get("from")
+    if not isinstance(came_from, dict):
+        # Never installed: one that waits replaces the release committed now,
+        # one that ended is compared with what it waited to replace. A
+        # journal from before `over` has only the committed lock to go by,
+        # until reset_slot sets `over` to None: a new image came.
+        committed = committed if current else None
+        if "over" in tx and (tx.get("state") != "staged" or committed is None):
+            came_from = tx["over"]
+        elif committed is not None:
+            came_from = {"release": committed["release"]["version"], "apps": pins_of(committed)}
     if isinstance(came_from, dict):
         from_release, from_apps = came_from.get("release"), came_from.get("apps") or {}
-    elif committed is not None and tx.get("state") == "staged":
-        from_release, from_apps = committed["release"]["version"], pins_of(committed)
+        changes = [
+            {"package": package, "from": (from_apps.get(package) or {}).get("version"),
+             "to": to_apps[package].get("version")}
+            for package in APPS
+            if isinstance(to_apps.get(package), dict) and differs(from_apps.get(package), to_apps[package])
+        ]
     else:
-        from_release, from_apps = None, {}
-    changes = [
-        {"package": package, "from": (from_apps.get(package) or {}).get("version"),
-         "to": to_apps[package].get("version")}
-        for package in APPS
-        if isinstance(to_apps.get(package), dict) and differs(from_apps.get(package), to_apps[package])
-    ]
+        from_release, changes = None, []  # not known what it would change
     services = tx.get("services")
     if not isinstance(services, dict):
         services = service_plan([change["package"] for change in changes])
@@ -1742,8 +1844,16 @@ def build_status(paths, slot, record, blocked, observed=None):
         "state": tx.get("state", "none") if tx else "none",
         "step": tx.get("step") if tx else None,
         "blocked": blocked,
-        "transaction": summarize(tx, committed) if tx else None,
+        "transaction": summarize(tx, committed, slot_current(paths, slot)) if tx else None,
     }
+
+
+def slot_current(paths, slot):
+    """Whether the slot's folder is about the root filesystem that runs: not
+    so after a full image, until slot_identity has been through it."""
+    marker = load_json(paths.slot_dir(slot) / "slot.json") if slot else None
+    token = read_text(paths.slot_token)
+    return isinstance(marker, dict) and bool(TOKEN_RE.match(token)) and marker.get("token") == token
 
 
 def attribute_text(value):
@@ -1860,10 +1970,16 @@ def reset_slot(ctx):
     history stays: it is what happened on this slot."""
     journal = ctx.journal
     record = journal.read()
+    # Without paths: the committed lock is the new image's, not what they replaced.
     gone = [
         supersede(record, key, "slot_rewritten", "The system this update was for has been replaced.")
         for key in ("staged", "active")
     ]
+    for tx in record["history"]:
+        if isinstance(tx, dict) and not isinstance(tx.get("from"), dict):
+            # Written before `over` was: the committed lock is the new image's
+            # now, not what it waited to replace.
+            tx.setdefault("over", None)
     record["bad"] = {}
     journal.write(record)
     for name in ("tx", "cache"):
@@ -1927,6 +2043,7 @@ def slot_switch(ctx, record):
     if before is not None and before != ctx.slot and record["staged"] is not None:
         gone = supersede(
             record, "staged", "slot_switched", "The machine ran its other system since this update arrived.",
+            ctx.paths,
         )
         ctx.journal.write(record)
         ctx.write_status(record, blocked=None)
@@ -2393,7 +2510,9 @@ class Stage:
                     f"Release {self.release} failed on this machine twice in a row and is not installed again.",
                 )
             if done and staged is not None and staged["lock_id"] != lock_id and not self.dry_run:
-                gone = supersede(record, "staged", "recalled", f"Release {self.release} was delivered in its place.")
+                gone = supersede(
+                    record, "staged", "recalled", f"Release {self.release} was delivered in its place.", self.paths,
+                )
                 if not journal.write(record, fallback=False):
                     raise self.write_refusal()
                 ctx.write_status(record, blocked=None)
@@ -2488,7 +2607,7 @@ class Stage:
             self.disarm()
             record = journal.read()
             superseded = supersede(
-                record, "staged", "newer_bundle", "A newer update arrived before this one was installed.",
+                record, "staged", "newer_bundle", "A newer update arrived before this one was installed.", self.paths,
             )
             record["seq"] += 1
             tx_id = f"{record['seq']}-{lock_id[:12]}"
@@ -2500,6 +2619,7 @@ class Stage:
             fsync_dir(ctx.folder / "tx")
             fsync_dir(ctx.folder / "incoming")
             tx = new_transaction(tx_id, lock_id, self.origin, lock, installer_sha, self.stage_baseline())
+            tx["over"] = replaced(self.paths)
             record["staged"] = tx
             if not journal.write(record, fallback=False):
                 fs_rmtree(target)
@@ -2612,8 +2732,11 @@ class Engine:
             record = self.journal.read()
             if (record[holder] or {}).get("id") != tx["id"]:
                 raise Gone()
+            if holder == "staged":
+                stop_waiting(self.paths, tx)
             record[holder] = None
             record["history"].append(tx)
+            waits_over(self.paths, record)
             if state == "applied":
                 record["bad"] = {}
             elif state in ("rolled_back", "failed") and tx.get("origin") != "recovery":
@@ -2652,7 +2775,9 @@ class Engine:
             record["active"] = tx
             gone = record["staged"] is not None
             if gone:
-                supersede(record, "active", "newer_bundle", "A newer update arrived before this one was installed.")
+                supersede(
+                    record, "active", "newer_bundle", "A newer update arrived before this one was installed.", self.paths,
+                )
             else:
                 record["active"], record["staged"] = None, tx
             self.journal.write(record)
@@ -2809,9 +2934,10 @@ class Engine:
         return None
 
     def deferral(self):
-        # The Dial's prompt can be answered while RAUC still closes the
-        # install that brought the release: that passes in seconds.
-        deadline = monotonic() + (DIAL_DEFER_WAIT if self.ctx.trigger == "dial" else 0)
+        # The backend starts the idle trigger as soon as a release is staged
+        # and the machine rests, while RAUC may still be closing the install
+        # that brought the release: that passes in seconds.
+        deadline = monotonic() + (IDLE_DEFER_WAIT if self.ctx.trigger == "idle" else 0)
         while True:
             reason = self.blocked_now()
             if reason not in ("usb_update", "rauc_busy") or monotonic() >= deadline:
@@ -2879,6 +3005,11 @@ class Engine:
                     say("the app units cannot be masked: the apps start first")
                     return LEAVE
             info["baseline"] = self.take_baseline()
+            touched = set(info["services"]["stop"]) | set(info["services"]["restart"])
+            if not self.boot and touched & {BACKEND_UNIT, DIAL_UNIT} and machine_busy():
+                # The last look before the claim: from here on the apps are
+                # stopped within seconds, and a shot must not be cut short.
+                return self.hold("machine_busy")
 
         with self.journal.locked():
             record = self.journal.read()
@@ -2888,6 +3019,10 @@ class Engine:
                 return None
             before = copy.deepcopy(tx)
             tx.update(info)
+            if not claimed:
+                # It leaves staged: what it waited to replace is settled now,
+                # also for a refusal that came before `from` was known.
+                stop_waiting(paths, tx)
             tx.update(
                 state="applying", step="prepare", resume=None, boot_id=boot_id(), smoke=None, error=None,
                 trigger=tx.get("trigger") or ctx.trigger or "manual",
@@ -3015,10 +3150,14 @@ class Engine:
             try:
                 stop = not self.boot and service_plan(packages)["stop"] and unit_active(BACKEND_UNIT)
                 if stop:
-                    # Never stop a backend that is flashing. A transaction
-                    # that is already under way goes on after the wait. The
-                    # wait comes before the mask, which is only for dpkg: a
-                    # masked unit that fails meanwhile is not started again.
+                    # Never stop a backend that is flashing, nor one in a
+                    # shot: a way back, or an install taken up again, never
+                    # had the look before the claim. A transaction that is
+                    # already under way goes on after the waits. They come
+                    # before the mask, which is only for dpkg: a masked unit
+                    # that fails meanwhile is not started again.
+                    if not wait_for_idle():
+                        say("the machine is still busy: the backend is stopped all the same")
                     flash_guard()
                 if not self.mask():
                     if self.boot:
@@ -3113,6 +3252,11 @@ class Engine:
                 errors.append(" ".join(arguments) + ": " + (done.err.strip().splitlines() or ["failed"])[-1][-200:])
 
         if DIAL_UNIT in restart and due(DIAL_UNIT):
+            # A Dial that runs on while dpkg works can start a shot: its
+            # restart is not to cut that short. The packages are in, so it
+            # waits instead of putting the release off.
+            if not self.boot and not wait_for_idle():
+                say("the machine is still busy: the Dial is restarted all the same")
             if notifications_pending():
                 (self.tx.get("baseline") or {})["notification_pending"] = True
             # The Dial first, before the backend is back: it shows its loading
@@ -3165,16 +3309,27 @@ class Engine:
         """Wait until the ESP32 runs the firmware the files hold. The backend
         flashes on any start where the two differ, whether or not this
         release changed the files, so the wait is the same either way; only
-        a firmware this release brought can fail it."""
+        a firmware this release brought can fail it.
+
+        A newer backend holds the flash until the machine rests, and says
+        when it holds and when it flashes. A flash that runs moves the end of
+        the wait, and so does, once, a held flash on an idle machine: it
+        starts once the machine has rested a while. A flash that is still
+        held at the end is "held": the machine is in use, which is no fault
+        of the release. The result is one of applied, unchanged, not_applied,
+        held, timeout and mismatch."""
         outcome = {"result": "unchanged", "reported": None, "flashing_disabled": None}
         if not started:
             return outcome  # no backend start, no flash
         if not changed and (baseline.get("checks") or {}).get("esp32_responding") is False:
             return outcome  # it was silent before: nothing to wait for
-        deadline = monotonic() + FIRMWARE_WAIT
+        start = monotonic()
+        deadline, cap = start + FIRMWARE_WAIT, start + FIRMWARE_WAIT + FLASH_GUARD
+        rest_waited = saved = told = held = False
         while True:
             stamped = firmware_bin_version(self.paths.firmware_bin)
-            state = backend_state() or {}
+            answer = backend_state()
+            state = answer or {}
             reported = state.get("firmware_version") if state.get("esp32_responding") is True else None
             outcome["reported"] = reported if isinstance(reported, str) else None
             if outcome["reported"] and fw_equal(outcome["reported"], stamped):
@@ -3185,8 +3340,31 @@ class Engine:
                 # The user's setting: the files are in place and not flashed.
                 outcome["result"] = "not_applied" if changed else "unchanged"
                 return outcome
+            if answer is not None:
+                # A look without an answer (a restart, a slow reply) keeps
+                # what the backend said last.
+                held = answer.get("firmware_flash_held") is True
+            if held and not told:
+                told = True
+                say("the backend holds the firmware flash until the machine rests")
+            if state.get("firmware_flashing") is True:
+                # Counted from the last look that saw it: the flash, then the
+                # ESP32's boot, during which the backend reports neither.
+                deadline = min(cap, max(deadline, monotonic() + FLASH_GRACE))
+            if monotonic() >= deadline and held and not rest_waited and state.get("machine_status") == "idle":
+                # The backend starts it once the machine has rested a while.
+                rest_waited = True
+                deadline = min(cap, monotonic() + HELD_GRACE)
+            if deadline > start + FIRMWARE_WAIT and not saved:
+                # The launcher stops a delegate that leaves the journal alone
+                # for DELEGATE_STALE: the wait now runs past its usual end.
+                saved = True
+                self.save()
             if monotonic() >= deadline:
-                outcome["result"] = "timeout" if changed else "mismatch"
+                if held:
+                    outcome["result"] = "held"
+                else:
+                    outcome["result"] = "timeout" if changed else "mismatch"
                 return outcome
             sleep(POLL)
 
@@ -3265,6 +3443,7 @@ class Engine:
         firmware = tx["firmware"]
         baseline = tx.get("baseline") or no_baseline()
         firmware.update(self.firmware_wait(bool(firmware.get("changed")), bool(firmware.get("backend_started")), baseline))
+        # A "held" flash goes on to the checks: it waits for the machine.
         if firmware["result"] == "timeout":
             return self.rollback(make_error(
                 "firmware", "The machine's controller did not take the new firmware.", detail="timeout",
@@ -3638,6 +3817,7 @@ def file_ended(ctx):
         if record["active"] is not None and record["active"].get("state") in TERMINAL:
             record["history"].append(record["active"])
             record["active"] = None
+            waits_over(ctx.paths, record)
             journal.write(record)
             ctx.write_status(record)
     return record
@@ -3689,11 +3869,13 @@ def launch(ctx, command):
 def nightly_duty(paths):
     """The restart of backend and Dial that every night has. It is done here,
     after the install, so that it can never land in one, and not at all when
-    an install has just restarted them."""
+    an install has just restarted them. A shot at that hour is waited for a
+    while; one that goes on keeps the apps up and that night has no restart.
+    It is never left for a run in the day: the backend may be waiting for
+    that run to end."""
     fs_unlink(paths.nightly_pending)
-    if not flash_guard():
-        say("no nightly restart: the backend is flashing the ESP32")
-        return
+    # Their age before the waits: a wait must not make an install's restart
+    # look old and bring a second one.
     now = monotonic() * 1000000
     young = 0
     for unit in (BACKEND_UNIT, DIAL_UNIT):
@@ -3703,6 +3885,12 @@ def nightly_duty(paths):
             young += 1
     if young == 2:
         say("no nightly restart: backend and Dial were started a moment ago")
+        return
+    if not wait_for_idle():
+        say("no nightly restart tonight: the machine stayed busy")
+        return
+    if not flash_guard():
+        say("no nightly restart: the backend is flashing the ESP32")
         return
     sh(["systemctl", "start", RESTART_UNIT], timeout=180)
 
@@ -3953,7 +4141,7 @@ def parse(argv):
     boot = commands.add_parser("boot", help="before the apps start: recover, install a waiting release")
     boot.set_defaults(run=cmd_boot)
     run = commands.add_parser("run", help="install the waiting release, or go on with an interrupted one")
-    run.add_argument("--trigger", default="manual", help="timer, dial, boot or manual")
+    run.add_argument("--trigger", default="manual", help="timer, idle, boot or manual")
     run.add_argument("--no-wait", action="store_true", help="exit 75 at once when another run is at work")
     run.set_defaults(run=cmd_run)
     for command in (boot, run):

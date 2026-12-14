@@ -9,6 +9,12 @@ OnFailure=crash-reporter@.service
 Type=oneshot
 ExecStart=/opt/meticulous-venv/bin/python3 /usr/local/bin/meticulous-smoke-report --boot
 TimeoutStartSec=4min
+# A oneshot stopped by systemd dies of SIGTERM, which counts as a failure and
+# makes the crash reporter send a crash. meticulous-app-update restarts this
+# unit after a boot-time apply or rollback, often while the boot run still
+# waits for the Dial; that stop, and one at shutdown, is not a crash. A run
+# that overruns TimeoutStartSec still fails.
+SuccessExitStatus=SIGTERM
 User=root
 
 [Install]
