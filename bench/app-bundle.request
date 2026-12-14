@@ -1,5 +1,5 @@
-release=bench-base
-base-lock-run-id=49374949476
-debs-run-id=
-apps=
+release=bench-platform
+base-lock-run-id=49375028856
+debs-run-id=49375028856
+apps=backend
 db-revision=
