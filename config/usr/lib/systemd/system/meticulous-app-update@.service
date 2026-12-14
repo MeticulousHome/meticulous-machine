@@ -1,5 +1,5 @@
-# The instance name is the trigger: timer (03:00), dial (approved on the Dial),
-# boot (continues what the boot unit began) or manual.
+# The instance name is the trigger: timer (03:00), idle (started by the backend
+# once the machine rests), boot (continues what the boot unit began) or manual.
 #
 # This file is not in system-services/ on purpose: everything there is linked
 # into multi-user.target.wants, and a template cannot be started without an

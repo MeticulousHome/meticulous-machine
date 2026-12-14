@@ -29,6 +29,8 @@ APPLY_UNIT = INSTALLED_ONLY / "meticulous-app-update@.service"
 FAILSAFE_UNIT = INSTALLED_ONLY / "meticulous-app-update-failsafe.service"
 TIMER = BOOT_WANTED / "meticulous-restart.timer"
 RESTART_UNIT = BOOT_WANTED / "meticulous-restart.service"
+SMOKE_REPORT_UNIT = BOOT_WANTED / "meticulous-smoke-report.service"
+APP_UPDATE = REPO_ROOT / "scripts" / "meticulous-app-update"
 FAILSAFE = REPO_ROOT / "scripts" / "meticulous-app-update-failsafe"
 # Where the image build puts scripts/.
 INSTALLED_FAILSAFE = "/usr/local/bin/meticulous-app-update-failsafe"
@@ -216,6 +218,19 @@ class NightlyTimerTests(unittest.TestCase):
             "Type=oneshot\n"
             "ExecStart=/bin/systemctl restart meticulous-backend.service meticulous-dial.service\n",
         )
+
+    def test_a_restart_of_the_smoke_report_is_no_crash(self):
+        # After a boot-time apply or rollback the script restarts the smoke
+        # report, often while the boot run still waits for the Dial. systemd
+        # counts the SIGTERM of a oneshot as a failure unless it is listed, and
+        # the failure reaches Sentry as a crash.
+        self.assertIn('"systemctl", "restart", "--no-block", SMOKE_UNIT', APP_UPDATE.read_text())
+        self.assertIn(f'SMOKE_UNIT = "{SMOKE_REPORT_UNIT.name}"', APP_UPDATE.read_text())
+        self.assertEqual(values(SMOKE_REPORT_UNIT, "Service", "Type"), ["oneshot"])
+        self.assertEqual(values(SMOKE_REPORT_UNIT, "Service", "SuccessExitStatus"), ["SIGTERM"])
+        self.assertEqual(values(SMOKE_REPORT_UNIT, "Unit", "OnFailure"), ["crash-reporter@.service"])
+        # An overrun is still a failure: only the stop is made clean.
+        self.assertEqual(values(SMOKE_REPORT_UNIT, "Service", "TimeoutStartSec"), ["4min"])
 
 
 SYSTEMCTL_STUB = """\

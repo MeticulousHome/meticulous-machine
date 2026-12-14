@@ -5,9 +5,9 @@
 # Plays the scenarios of the app update design on a bench machine, one after
 # the other, and prints PASS or FAIL per item. The assertions run on the
 # machine, in remote/app-bundle-worker.sh; this script delivers the bundles,
-# triggers the apply step the way the Dial, the 03:00 timer and a boot do,
-# takes a snapshot of the machine before and after every scenario and compares
-# slot status and boot environment as check 1 does.
+# triggers the apply step the way the backend (once the machine rests), the
+# 03:00 timer and a boot do, takes a snapshot of the machine before and after
+# every scenario and compares slot status and boot environment as check 1 does.
 #
 # This INSTALLS APP RELEASES on the machine and restarts its backend, Dial and
 # watcher many times. With --allow-reboot it also restarts the machine and
@@ -48,6 +48,10 @@ readonly REBOOT_SCENARIOS="3 11 14 15"
 # the first; the second covers a boot unit that runs into its own limit.
 readonly APPLY_WAIT=2400
 readonly BOOT_WAIT=1200
+# Seconds. The backend starts the apply step by itself once the machine has
+# rested for 120 s. A start that failed or deferred is tried again a minute
+# later, then two, four and so on.
+readonly REST_WAIT=600
 # How long a person has to plug the stick. The tests have nobody.
 readonly STICK_WAIT="${BENCH_APP_STICK_WAIT:-900}"
 # After a boot the transaction is ended by two units, one after the other: the
@@ -334,19 +338,16 @@ function wait_after_boot() {
         { verdict FAIL "transaction $1 did not come to an end after $2"; return 1; }
 }
 
-# skip_prompt <transaction id>: answers the prompt as a press on the Dial does,
-# which is Skip. The backend needs a moment to post it.
-function skip_prompt() {
-    local tries=0
-    until worker has-prompt "$1"; do
-        tries=$((tries + 1))
-        if [ "$tries" -ge 8 ]; then
-            verdict INFO "the backend shows no prompt for $1, so none was skipped"
-            return 0
-        fi
-        sleep 3
-    done
-    worker acknowledge-all
+# mask_idle_trigger: the backend installs a staged release by itself once the
+# machine has rested for two minutes, through meticulous-app-update@idle.service.
+# On a bench the machine nearly always rests, so that would race every
+# scenario that stages a release and then starts the apply step itself. The
+# mask lasts until the machine restarts: it is set again after every restart,
+# at the start of every scenario, and undone at the end. Scenario 2 lifts it.
+function mask_idle_trigger() {
+    worker mask-idle && return 0
+    verdict FAIL "could not mask meticulous-app-update@idle.service: the backend may install a staged release by itself"
+    return 1
 }
 
 # pending_notifications: the backend lists at least one notification nobody
@@ -448,6 +449,8 @@ function reboot_machine() {
         stopped=1
         return 1
     fi
+    # The restart cleared the mask.
+    mask_idle_trigger
 }
 
 # --- The frame of a scenario --------------------------------------------------------
@@ -459,9 +462,10 @@ function begin() {
     mkdir -p "$dir"
     echo
     echo "=== Scenario $1: $2 ==="
-    # Left over from a scenario that ended early: a fault file, and with it an
-    # apply that is still on its way to an end.
+    # Left over from a scenario that ended early: a fault file, the backend's
+    # trigger unmasked, and an apply that is still on its way to an end.
     worker between keep
+    mask_idle_trigger
     worker wait-no-active "$APPLY_WAIT" ||
         verdict FAIL "a transaction of an earlier scenario is still being applied"
 }
@@ -511,7 +515,7 @@ function applied_checks() {
     check expect-installed
     check expect-committed-lock "$1"
     check expect-cache "$5"
-    check expect-notification "app-update-result-$1" 1 Ok
+    check expect-no-update-notification
     check expect-published "$3"
     check expect-boot-smoke "$4"
     check expect-apps-running
@@ -520,7 +524,6 @@ function applied_checks() {
 # --- The scenarios ----------------------------------------------------------------
 
 function scenario_1() {
-    local id
     begin 1 "stage by USB stick"
     to_base || return
     open_scenario || return
@@ -529,48 +532,67 @@ function scenario_1() {
     check expect-tx staged state=staged origin=usb "to.release=$(release_of r1)"
     check expect-usb-done "$stage_since" staged
     check expect-no-os-update-text
-    if id="$(worker tx-id staged)"; then
-        check expect-notification "app-update-prompt-$id" 1 Skip
-    fi
-    observed "the Dial asks whether to install $(release_of r1), with Skip selected"
+    check expect-no-update-notification
+    observed "once the stick's progress was gone, the Dial showed no question and no notice about $(release_of r1)"
     check expect-attr app_update_state=staged "app_update_target=$(release_of r1)" app_update_origin=usb
     check expect-published "$stage_since"
     close_scenario
 }
 
-function scenario_2() {
-    local id sum since
-    begin 2 "approve as the Dial does, then through the REST call"
-    id="$(worker tx-id staged)" || id=""
-    if [ -n "$id" ] && [ "$(worker tx-field staged to.release)" = "$(release_of r1)" ] && worker has-prompt "$id"; then
-        # Scenario 1 left this one staged with its prompt on the Dial.
-        open_scenario keep || return
-    else
-        to_base || return
-        open_scenario || return
-        stage r1 "$delivery" || return
-        id="$staged_tx"
-    fi
+# The two installs of scenario 2. Fails when the scenario cannot go on; a
+# failed item is a verdict already.
+#
+# The backend counts the rest from when the machine went idle, not from the
+# stage: on a machine that has rested it starts the apply step as soon as it
+# sees the release, and that takes the release out of "staged" before the
+# bench has read its id and its lockfile. So each release is staged with the
+# trigger masked. The backend's starts fail meanwhile, at most twice (on the
+# installer's "staged" and on RAUC's end of the run), and it gives up on a
+# release only after three: its next try, one or two minutes later, finds
+# the trigger unmasked.
+function installs_by_itself() {
+    local id sum
+    stage r1 "$delivery" || return 1
+    id="$staged_tx"
+    [ -n "$id" ] || { verdict FAIL "the $(release_of r1) bundle left nothing staged"; return 1; }
     worker record-lock "$id"
     sum="$(worker boot-smoke-sum)"
-    check expect-notification "app-update-prompt-$id" 1 Skip || return
-    since="$(machine_time)"
-    worker approve "$id" || { verdict FAIL "the backend did not take the answer to the prompt"; return; }
-    worker wait-terminal "$id" "$APPLY_WAIT" meticulous-app-update@dial.service ||
-        { verdict FAIL "transaction $id did not come to an end after the approval"; return; }
-    applied_checks "$id" dial "$since" "$sum" meticulous-backend
+    worker unmask-idle || { verdict FAIL "setup: could not unmask meticulous-app-update@idle.service"; return 1; }
+    echo "    waiting up to $REST_WAIT s for the backend's next try, once the machine has rested for 120 s"
+    # Any place after "staged": an apply can be over by the first look.
+    worker wait-state "$id" "$REST_WAIT" applying verifying rolling_back applied rolled_back failed refused ||
+        { verdict FAIL "the backend did not start meticulous-app-update@idle.service for $id within $REST_WAIT s"; return 1; }
+    worker wait-terminal "$id" "$APPLY_WAIT" meticulous-app-update@idle.service ||
+        { verdict FAIL "transaction $id did not come to an end after the backend started it"; return 1; }
+    # From the start of the apply: the publish of the stage came before it.
+    applied_checks "$id" idle "$(worker tx-field "$id" times.started)" "$sum" meticulous-backend
 
-    stage r2 "$delivery" || return
+    # Masked until the call as well, so that it is the call that starts it:
+    # the backend's own start would leave the call nothing staged (409).
+    mask_idle_trigger || return 1
+    stage r2 "$delivery" || return 1
     id="$staged_tx"
+    [ -n "$id" ] || { verdict FAIL "the $(release_of r2) bundle left nothing staged"; return 1; }
     worker record-lock "$id"
-    # The prompt also says the backend saw the release and the machine is idle.
-    check expect-notification "app-update-prompt-$id" 1 Skip || return
-    since="$(machine_time)"
-    check api-apply || return
-    worker wait-terminal "$id" "$APPLY_WAIT" meticulous-app-update@dial.service ||
-        { verdict FAIL "transaction $id did not come to an end after POST /api/v1/update/app/apply"; return; }
-    applied_checks "$id" dial "$since" "$sum" meticulous-dial
-    check expect-notification "app-update-prompt-$id" 0 "" 20
+    worker unmask-idle || { verdict FAIL "setup: could not unmask meticulous-app-update@idle.service"; return 1; }
+    check api-apply || return 1
+    worker wait-terminal "$id" "$APPLY_WAIT" meticulous-app-update@idle.service ||
+        { verdict FAIL "transaction $id did not come to an end after POST /api/v1/update/app/apply"; return 1; }
+    applied_checks "$id" idle "$(worker tx-field "$id" times.started)" "$sum" meticulous-dial
+    return 0
+}
+
+function scenario_2() {
+    begin 2 "installs by itself once the machine rests, then through the REST call"
+    to_base || return
+    open_scenario || return
+    # The one scenario that leaves the apply step to the backend. Whatever
+    # happened, the trigger is masked again for the next one.
+    if ! installs_by_itself; then
+        mask_idle_trigger
+        return
+    fi
+    mask_idle_trigger || return
     close_scenario
 }
 
@@ -602,8 +624,6 @@ function scenario_4() {
     open_scenario || return
     stage r1 "$delivery" || return
     id="$staged_tx"
-    # Answered with Skip, its default: 03:00 applies a skipped release too.
-    skip_prompt "$id"
     since="$(machine_time)"
     run_staged timer "$id" || return
     # The nightly duty follows the apply in the same run.
@@ -642,6 +662,7 @@ function scenario_5() {
     check expect-usb-done "$stage_since" refused
     check expect-refusal-shown
     check expect-no-os-update-text
+    check expect-os-update-idle
     expect "no transaction was created or moved" [ "$(worker journal-summary)" = "$before" ]
     verdict INFO "the failure notification stays on the Dial; scenario 17 uses it"
     close_scenario "$BENCH_APP_REFUSED_ITEMS"
@@ -1060,10 +1081,10 @@ function scenario_evening() {
     open_scenario || return
     stage r1 "$delivery" || return
     id="$staged_tx"
-    check expect-notification "app-update-prompt-$id" 1 Skip
-    # Skip, as a user who wants to go on making coffee.
-    worker acknowledge-all
+    check expect-no-update-notification
     check expect-tx "$id" state=staged
+    # Without the mask the backend would install it once the machine rests.
+    verdict INFO "meticulous-app-update@idle.service stays masked until 'morning' or a restart of the machine, so $(release_of r1) waits for 03:00"
     verdict INFO "leave the machine switched on and alone until 03:10, then run: $0 $MACHINE morning"
     keep_state=1
 }
@@ -1072,13 +1093,15 @@ function scenario_morning() {
     begin morning "the night's 03:00 run"
     check morning
     check expect-apps-running
+    # What "evening" left masked.
+    worker unmask-idle || verdict FAIL "meticulous-app-update@idle.service is still masked"
 }
 
 # --- Run ----------------------------------------------------------------------------
 
 # shellcheck disable=SC2329  # called by the EXIT trap
 function cleanup() {
-    local left
+    local left leave="leave"
     echo
     if [ -n "$stopped" ]; then
         # What this run set up is in the slot the machine was in: a fault
@@ -1089,11 +1112,18 @@ function cleanup() {
         echo "  bash $WORK/worker.sh leave"
         return
     fi
+    # A release left staged on purpose waits for another trigger than the
+    # backend's: 03:00 after "evening", the image install of scenario 13.
+    [ -z "$keep_state" ] || leave="leave hold"
     echo "Cleaning up on $MACHINE"
-    if ! mssh "[ ! -e '$WORK/worker.sh' ] || bash '$WORK/worker.sh' leave"; then
+    if ! mssh "[ ! -e '$WORK/worker.sh' ] || bash '$WORK/worker.sh' $leave"; then
         echo "WARNING: could not clean up on the machine. Once it answers, run there:"
-        echo "  bash $WORK/worker.sh leave"
+        echo "  bash $WORK/worker.sh $leave"
         return
+    fi
+    if [ -n "$keep_state" ]; then
+        echo "meticulous-app-update@idle.service stays masked until the machine restarts, so the backend installs no staged release by itself."
+        echo "To let it: systemctl unmask --runtime meticulous-app-update@idle.service"
     fi
     left="$(worker release-state 2>/dev/null)"
     echo "The machine is left on: ${left:-an unknown release}"
@@ -1129,6 +1159,8 @@ mscp "$HERE/remote/app-bundle-worker.sh" "$WORK/worker.sh" || die "could not cop
 problems="$(worker preflight)" || die "the preflight could not run on the machine"
 [ -z "$problems" ] || die "the machine is not ready:
 $problems"
+# From here on a staged release waits for the trigger of its scenario.
+worker mask-idle || die "could not mask meticulous-app-update@idle.service on the machine"
 
 # Every bundle goes to the machine once, also the ones for the stick: its rauc
 # checks the signature against the machine's keyring and says what is inside.
@@ -1172,6 +1204,7 @@ if [ "$restore" = "restore" ] && [ -z "$keep_state" ] && [ -z "$stopped" ]; then
     echo
     echo "=== Back to the base release ==="
     worker between acknowledge
+    mask_idle_trigger
     # A scenario that stopped early can have left its apply on the way. Base
     # staged behind it would stay staged: that run takes one transaction.
     if worker wait-no-active "$APPLY_WAIT"; then
