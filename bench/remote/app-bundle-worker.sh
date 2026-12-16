@@ -30,6 +30,9 @@ readonly POLL="${BENCH_APP_POLL:-3}"
 # Seconds to watch for a notification that must not come. The backend needs
 # a moment to post one.
 readonly QUIET="${BENCH_APP_QUIET:-20}"
+# Seconds a check waits for what it expects before it fails. Each one ends as
+# soon as that happens.
+readonly STEP_WAIT="${BENCH_APP_STEP_WAIT:-600}"
 
 WORK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly WORK
@@ -495,7 +498,7 @@ function cmd_wait_stage() {
     done
     # An apply started while RAUC is busy or the USB script still holds its
     # flag would be deferred.
-    deadline=$((SECONDS + 30))
+    deadline=$((SECONDS + STEP_WAIT))
     while [ -e "$ROOT/tmp/updating" ] || ! rauc_idle; do
         [ "$SECONDS" -lt "$deadline" ] || break
         sleep 1
@@ -711,7 +714,7 @@ function cmd_expect_installed() {
 # expect-apps-running [<seconds>]: what every exit of the installer has to
 # leave: the three app units unmasked and started.
 function cmd_expect_apps_running() {
-    local unit down deadline=$((SECONDS + ${1:-60}))
+    local unit down deadline=$((SECONDS + ${1:-$STEP_WAIT}))
     while :; do
         down=""
         for unit in $APP_UNITS; do
@@ -865,7 +868,7 @@ function cmd_expect_no_notification() {
 # The refusal reaches the user: a pending notification carries the sentence
 # the handler left, which the USB script sends on.
 function cmd_expect_refusal_shown() {
-    local message deadline=$((SECONDS + 30))
+    local message deadline=$((SECONDS + STEP_WAIT))
     message="$(cmd_stage_field message)"
     until [ -n "$message" ] && notifications | grep -qF "$message"; do
         if [ -z "$message" ] || [ "$SECONDS" -ge "$deadline" ]; then
@@ -909,7 +912,7 @@ function cmd_expect_os_update_idle() {
 # expect-usb-done <since> <staged|refused>: what the USB script has to leave
 # for an app bundle, where a full image leaves the flag and a stopped client.
 function cmd_expect_usb_done() {
-    local since="$1" log deadline=$((SECONDS + 30))
+    local since="$1" log deadline=$((SECONDS + STEP_WAIT))
     until systemctl is-active -q "$UPDATER" || [ "$SECONDS" -ge "$deadline" ]; do
         sleep 1
     done
@@ -956,7 +959,7 @@ function cmd_expect_boot_order() {
 }
 
 function cmd_expect_marked_good() {
-    cmd_wait_marked_good "${1:-120}" >/dev/null
+    cmd_wait_marked_good "${1:-$STEP_WAIT}" >/dev/null
     if marked_good; then
         pass "meticulous-rauc.service ran in this boot: the boot is marked good"
     else
@@ -967,7 +970,7 @@ function cmd_expect_marked_good() {
 # expect-published <since>: the installer asked for the attributes to be
 # published and the publish went through.
 function cmd_expect_published() {
-    local unit="meticulous-hawkbit-attributes.service" deadline=$((SECONDS + 300))
+    local unit="meticulous-hawkbit-attributes.service" deadline=$((SECONDS + STEP_WAIT))
     until [ "$(unit_messages "$unit" "$1" "Finished ")" -gt 0 ]; do
         if [ "$SECONDS" -ge "$deadline" ]; then
             fail "$unit did not finish a run since the state change (is the machine online?)"
@@ -1185,7 +1188,7 @@ function cmd_mask_dial() {
 }
 
 function cmd_unmask_dial() {
-    local deadline=$((SECONDS + 120))
+    local deadline=$((SECONDS + STEP_WAIT))
     [ -e "$WORK/dial-masked" ] || return 0
     systemctl unmask meticulous-dial.service || return 1
     # The failed apply deleted the Dial's ready markers; only a new start

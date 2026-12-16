@@ -510,7 +510,14 @@ How the script gets a machine into these situations:
   file exists, which is a real download.
 - **A busy handler** (12, third part): the worker holds the installer's journal lock for
   25 s, so the handler of the hawkBit delivery waits and RAUC stays busy long enough to
-  plug the stick. The handler gives up on that lock after 30 s.
+  plug the stick. The handler gives up on that lock after 30 s, so the script first waits
+  for Enter from the person holding the stick.
+- **Waits**: a step that waits for the machine fails after 600 s at the least
+  (`STEP_WAIT`); an apply gets 2400 s and a boot 1200 s. A stick gets 900 s
+  (`BENCH_APP_STICK_WAIT`), except in scenario 12, where it is ready before the apply
+  starts and gets 600 s. A prompt to press Enter gives up after the stick's time. A wait
+  ends as soon as what it waits for happens; only the 20 s in which no notification may
+  come always runs out.
 - **A failing check** (7, 11): `systemctl mask meticulous-dial.service` while the Dial
   runs. It keeps running, the restart of the apply fails, the checks fail, the release
   is rolled back. The script unmasks and restarts the Dial afterwards, also when it is

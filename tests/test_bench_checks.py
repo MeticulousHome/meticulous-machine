@@ -1605,7 +1605,8 @@ def main(command, argument=None):
         return apply(argument.split("@")[1].split(".")[0])
     bundle = read(Path(argument))
     if command == "info":
-        print(json.dumps({"compatible": "rauc-meticulous-update", "version": bundle["release"], "images": bundle.get("images", []), "hooks": []}))
+        print(json.dumps({"compatible": "rauc-meticulous-update", "version": bundle["release"], "images": bundle.get("images", []), "hooks": [],
+                          "description": f"Meticulous app release {bundle['release']} for platform {bundle.get('platform', '2026M1602-bench')}"}))
         return 0
     if command == "install":
         origin = "usb" if (RUN / "usb-origin").exists() else "hawkbit" if argument.endswith("bundleVerify.raucb") else "manual"
@@ -2504,6 +2505,7 @@ class AppBundleRunTests(MachineStandIn):
             "r3": {"apps": {"meticulous-backend": "2.0.0", "meticulous-dial": "2.0.0", "meticulous-watcher": "2.0.0"}},
             "base": {"apps": {}},
             "dbgate": {"apps": {"meticulous-backend": "2.0.1"}, "refuse": [26, "db_revision"]},
+            "platform": {"apps": {"meticulous-backend": "2.0.0"}, "platform": "2026M1600-other", "refuse": [21, "platform_mismatch"]},
         }.items():
             (self.bundles / f"rauc_meticulous_app_bench-{role}.raucb").write_text(json.dumps(dict(content, release=f"bench-{role}")))
         # This boot is marked good, the apply step is not running, and the
@@ -2771,6 +2773,65 @@ class AppBundleRunTests(MachineStandIn):
         self.assertIn("CHECK 4: INCOMPLETE", output)
         self.assertIn("rauc_meticulous_app_bench-r1.raucb has to be the only .raucb file on the stick", output)
         self.assertFalse(any(call.startswith("rauc install") for call in self.calls()))
+
+    def plug_stick(self, scenario: str, release: str, built_for: str, machine: str = "2026M1602-bench"):
+        """Leaves, once the scenario waits for the stick, what the handler
+        leaves for a stick with that release built for that platform: the
+        refusal scripts/meticulous-app-update writes."""
+        snapshots = self.stub / "snapshots"
+        stop = threading.Event()
+
+        def plug():
+            while not stop.is_set() and not (snapshots.exists() and f"/out/{scenario}/before" in snapshots.read_text()):
+                time.sleep(0.1)
+            if stop.is_set():
+                return
+            # Later than the delivery's stage-since, however slow the run.
+            outcome = self.run_dir / "last-stage.json"
+            outcome.with_name("last-stage.json.part").write_text(json.dumps({
+                "at": int(time.time()) + 5, "exit_code": 21, "reason": "platform_mismatch", "origin": "usb", "release": release,
+                "message": f"This update is for system {built_for}, this machine runs {machine}."}))
+            os.replace(outcome.with_name("last-stage.json.part"), outcome)
+
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        plugger = threading.Thread(target=plug, daemon=True)
+        plugger.start()
+        self.addCleanup(plugger.join, 5)
+        self.addCleanup(stop.set)
+
+    def test_a_stick_with_a_bundle_of_another_build_is_not_run(self):
+        # The bundles of every build share their names and releases. A stick
+        # left with an older one is refused for its platform, which is the
+        # stick's fault and says nothing about the machine.
+        self.plug_stick("1", "bench-r1", "2026M1599-bench")
+        code, output = self.play("1", BENCH_APP_STICK_WAIT="30", BENCH_APP_STEP_WAIT="1")
+
+        self.assertEqual(code, 2, output)
+        bundle = self.bundles / "rauc_meticulous_app_bench-r1.raucb"
+        self.assertEqual(self.verdicts(), [f"NOTRUN [1] the r1 bundle on the stick is built for 2026M1599-bench, this run's for 2026M1602-bench: "
+                                           f"copy {bundle} to the stick and run the scenario again"])
+        self.assertIn(f">>> copied from {bundle}. The bundles of other builds have the same name.", output)
+
+    def test_a_stick_with_this_runs_bundle_that_is_refused_fails(self):
+        # The run's own bundle, built for this machine, refused for its
+        # platform: that is the machine's fault.
+        self.plug_stick("1", "bench-r1", "2026M1602-bench")
+        code, output = self.play("1", BENCH_APP_STICK_WAIT="30", BENCH_APP_STEP_WAIT="1")
+
+        self.assertEqual(code, 1, output)
+        verdicts = self.verdicts()
+        self.assertIn('FAIL   [1] handler outcome: reason is "platform_mismatch", expected "ok"', verdicts)
+        self.assertFalse([line for line in verdicts if "on the stick is built for" in line], verdicts)
+
+    def test_a_platform_bundle_of_another_build_is_still_refused_as_wanted(self):
+        # The platform bundle is built for another machine on purpose, so one
+        # of an older build on the stick is just as good for scenario 5.
+        self.plug_stick("5", "bench-platform", "2026M1599-other")
+        code, output = self.play("5", BENCH_APP_STICK_WAIT="30", BENCH_APP_STEP_WAIT="1")
+
+        verdicts = self.verdicts()
+        self.assertIn('PASS   [5] handler outcome: reason is "platform_mismatch"', verdicts, output)
+        self.assertFalse([line for line in verdicts if "on the stick is built for" in line], verdicts)
 
     def test_the_slot_rewrite_is_played_in_two_runs_around_the_image_install(self):
         code, output = self.play("13")
