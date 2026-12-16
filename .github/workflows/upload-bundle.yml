@@ -1,90 +1,164 @@
-name: Upload bundle to hawkbit
+name: Upload built image to hawkBit
+
+# Publishes the EMMC bundle of an image that "Build image" already built, without
+# rebuilding it. Use it for a build that ran with "Upload EMMC bundle to hawkBit"
+# off, or whose upload failed.
+#
+# The image and its version come from the bundle itself, so the branch this runs
+# on only decides which misc/hawkbit-upload.py is used and, when run_id is left
+# empty, which branch's latest build is taken.
 
 on:
-  workflow_dispatch:  # Allows manual triggering
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID of the "Build image" run to upload. Empty takes the latest successful build of this branch.
+        type: string
+        default: ''
+      distribution_only:
+        description: Only publish the image, without rollout or auto-assignment. No machine gets it until it is assigned by hand in the console.
+        type: boolean
+        default: false
+      dry_run:
+        description: Only print what would change in hawkBit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+run-name: "Upload ${{ inputs.run_id && format('build run {0}', inputs.run_id) || format('latest {0} build', github.ref_name) }} to hawkBit${{ inputs.dry_run && ' (dry run)' || '' }}"
+
+concurrency:
+  group: hawkbit-upload
+  cancel-in-progress: false
 
 jobs:
   upload-bundle:
-    # needs: build-bundle
+    name: Upload EMMC bundle to hawkBit
     runs-on: ubuntu-24.04
-
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.x'
+      - name: Find the build run
+        id: run
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [[ -z "$RUN_ID" ]]; then
+            RUN_ID="$(gh run list --repo "$REPO" --workflow build-nightly-image.yml \
+              --branch "$BRANCH" --status success --limit 20 \
+              --json databaseId,event --jq '[.[] | select(.event != "schedule" or "'"$BRANCH"'" == "nightly")][0].databaseId // empty')"
+            if [[ -z "$RUN_ID" ]]; then
+              echo "::error::No successful \"Build image\" run found on branch '$BRANCH'. Pass run_id."
+              exit 1
+            fi
+          fi
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::run_id must be the numeric ID of a \"Build image\" run."
+            exit 1
+          fi
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install requests attrs requests-toolbelt
+          run_json="$(gh api "repos/$REPO/actions/runs/$RUN_ID")"
+          path="$(jq -r .path <<<"$run_json")"
+          conclusion="$(jq -r .conclusion <<<"$run_json")"
+          if [[ "$path" != ".github/workflows/build-nightly-image.yml" ]]; then
+            echo "::error::Run $RUN_ID is not a \"Build image\" run (it is $path)."
+            exit 1
+          fi
+          if [[ "$conclusion" != "success" ]]; then
+            echo "::error::Run $RUN_ID did not succeed (conclusion: $conclusion). Only complete builds are uploaded."
+            exit 1
+          fi
 
-    - name: Get latest debian workflow run ID
-      id: get_run_id
-      run: |
-        latest_run_id=$(curl -s \
-          "https://api.github.com/repos/${{ github.repository }}/actions/workflows/build-nightly-image.yml/runs?status=success&per_page=1" \
-          | jq -r '.workflow_runs[0].id')
-        echo "latest_run_id=${latest_run_id}" >> $GITHUB_ENV
+          expired="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name == "emmc-bundle.raucb")][0].expired')"
+          if [[ "$expired" != "false" ]]; then
+            echo "::error::Run $RUN_ID has no downloadable emmc-bundle.raucb artifact (missing or expired). Rebuild the image."
+            exit 1
+          fi
 
-    - name: Download sdcard bundle
-      uses: actions/download-artifact@v4
-      with:
-        run-id: ${{ env.latest_run_id }}
-        name: sdcard-bundle
-        github-token: ${{ secrets.GH_TOKEN }}
-        path: .
+          echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "url=$(jq -r .html_url <<<"$run_json")" >> "$GITHUB_OUTPUT"
 
-    - name: Download emmc bundle
-      uses: actions/download-artifact@v4
-      with:
-        run-id: ${{ env.latest_run_id }}
-        name: emmc-bundle
-        github-token: ${{ secrets.GH_TOKEN }}
-        path: .
+      - name: Download emmc bundle
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.run.outputs.id }}
+          name: emmc-bundle.raucb
+          github-token: ${{ github.token }}
+          path: .
 
-    - name: Read bundle version
-      run: |
-        bundles=( *_emmc_*.raucb )
-        if [[ ${#bundles[@]} -ne 1 || ! -f "${bundles[0]}" ]]; then
-          echo "::error::Expected exactly one EMMC bundle"
-          exit 1
-        fi
-        bundle_version="${bundles[0]#*_emmc_nightly_}"
-        bundle_version="${bundle_version%.raucb}"
-        if [[ ! "$bundle_version" =~ ^[0-9]{4}M[0-9]+-nightly$ ]]; then
-          echo "::error::Unexpected nightly bundle version: $bundle_version"
-          exit 1
-        fi
-        echo "BUNDLE_VERSION=$bundle_version" >> "$GITHUB_ENV"
-    
-    - name: Upload sdcard bundle
-      run: |
-        python misc/hawkbit-upload.py \
-          "${{ secrets.HAWKBIT_SERVER }}" \
-          "${{ secrets.HAWKBIT_PORT }}" \
-          *_sdcard_*.raucb \
-          ${{ secrets.HAWKBIT_USER }} \
-          ${{ secrets.HAWKBIT_PASSWORD }} \
-          "Nightly SDCard" \
-          "Rootfs SDCard" \
-          "$BUNDLE_VERSION" \
-          "nightly" \
-          "sdcard"
+      - name: Read image and version from the bundle
+        id: bundle
+        run: |
+          shopt -s nullglob
+          bundles=( rauc_meticulous_emmc_*.raucb )
+          if [[ ${#bundles[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one EMMC bundle, found ${#bundles[@]}."
+            exit 1
+          fi
+          bundle="${bundles[0]}"
 
-    - name: Upload emmc bundle
-      run: |
-        python misc/hawkbit-upload.py \
-          "${{ secrets.HAWKBIT_SERVER }}" \
-          "${{ secrets.HAWKBIT_PORT }}" \
-          *_emmc_*.raucb \
-          ${{ secrets.HAWKBIT_USER }} \
-          ${{ secrets.HAWKBIT_PASSWORD }} \
-          "Nightly EMMC" \
-          "Rootfs EMMC" \
-          "$BUNDLE_VERSION" \
-          "nightly" \
-          "emmc"
+          # rauc_meticulous_emmc_<image>_<year>M<build>-<image>.raucb
+          if [[ ! "$bundle" =~ ^rauc_meticulous_emmc_(.+)_([0-9]{4}M[0-9]+-(.+))\.raucb$ ]] ||
+             [[ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[3]}" ]]; then
+            echo "::error::Unexpected bundle name: $bundle"
+            exit 1
+          fi
+          image="${BASH_REMATCH[1]}"
+          version="${BASH_REMATCH[2]}"
+          if [[ ! "$image" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Unexpected image name in bundle: $image"
+            exit 1
+          fi
+
+          {
+            echo "file=$bundle"
+            echo "image=$image"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${{ inputs.dry_run && 'Dry run: would upload' || 'Uploading' }} \`$version\`"
+            echo "- Image / update channel: \`$image\`"
+            echo "- Bundle: \`$bundle\`"
+            echo "- Built by: ${{ steps.run.outputs.url }}"
+            echo "- Rollout: ${{ inputs.distribution_only && 'none, the image is only published for manual assignment' || 'standard rollout and auto-assignment for the channel' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests attrs requests-toolbelt
+
+      # Same call as the "Upload EMMC image to hawkbit" job of build-image-channel.yml.
+      - name: Upload emmc bundle
+        env:
+          IMAGE: ${{ steps.bundle.outputs.image }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+          BUNDLE: ${{ steps.bundle.outputs.file }}
+        run: |
+          python misc/hawkbit-upload.py \
+            "${{ secrets.HAWKBIT_SERVER }}" \
+            "${{ secrets.HAWKBIT_PORT }}" \
+            "$BUNDLE" \
+            ${{ secrets.HAWKBIT_USER }} \
+            ${{ secrets.HAWKBIT_PASSWORD }} \
+            "$IMAGE EMMC" \
+            "$IMAGE Rootfs EMMC" \
+            "$VERSION" \
+            "$IMAGE" \
+            "emmc" \
+            ${{ inputs.distribution_only && '--distribution-only' || '' }} \
+            ${{ inputs.dry_run && '--dry-run' || '' }}
