@@ -1,0 +1,9 @@
+# Started when the apply step gave up for good. It only unmasks and starts the
+# apps; it never restarts one.
+[Unit]
+Description=Meticulous app update: make sure the apps are started
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/meticulous-app-update-failsafe run
+User=root

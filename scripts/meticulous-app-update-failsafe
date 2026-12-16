@@ -1,0 +1,39 @@
+#!/bin/sh
+# usage: meticulous-app-update-failsafe boot|run
+#
+# Whatever happened to an app update, the apps must end up unmasked and
+# started. The update tool sees to that itself; this script does it again from
+# outside, for the case where the tool crashed, hung or was killed.
+#
+# It never stops or restarts anything, so running it at any moment is harmless.
+
+mode="${1:-run}"
+changed=0
+units="meticulous-backend.service meticulous-dial.service meticulous-watcher.service"
+
+# The tool masks the apps in /run while dpkg runs. Only that mask is undone: a
+# unit somebody masked for good in /etc stays masked.
+for u in $units; do
+    if [ "$(readlink "/run/systemd/system/$u" 2>/dev/null)" = /dev/null ]; then
+        systemctl unmask --runtime "$u" && changed=1
+    fi
+done
+[ "$changed" = 1 ] && systemctl daemon-reload
+
+if [ "$mode" = boot ]; then
+    # meticulous-rauc.service requires the apps, so a mask during boot can take
+    # its start job away, and without it the boot is never marked good.
+    units="$units meticulous-rauc.service"
+    # meticulous-restart.service runs at every boot and fails when it meets a
+    # masked unit; that failure says nothing once the apps are queued again.
+    systemctl reset-failed meticulous-restart.service 2>/dev/null
+fi
+
+for u in $units; do
+    systemctl is-active -q "$u" && continue
+    systemctl reset-failed "$u" 2>/dev/null
+    # Never wait for a start: at boot the apps are ordered after the unit that
+    # runs this script.
+    systemctl start --no-block "$u"
+done
+exit 0

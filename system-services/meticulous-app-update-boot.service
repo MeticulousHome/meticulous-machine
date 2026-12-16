@@ -1,0 +1,24 @@
+[Unit]
+Description=Meticulous app update: recovery and staged apply before the apps start
+# Nothing to do on a machine that never staged an app update: the second
+# condition skips the unit, so its boot costs nothing.
+ConditionKernelCommandLine=rauc.slot
+ConditionPathIsDirectory=/meticulous-user/.app-update
+After=local-fs.target
+# Ordering only, never Requires=: if this unit fails or times out the apps
+# still start, and the apply step then continues with them running.
+Before=meticulous-backend.service meticulous-dial.service meticulous-watcher.service
+OnFailure=meticulous-app-update@boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/bin/meticulous-app-update boot
+# However the tool ended, the apps must be left unmasked and queued to start.
+ExecStopPost=-/usr/local/bin/meticulous-app-update-failsafe boot
+# Room for one install and two rollback targets, so the apps never start on a
+# set of packages dpkg still has to change.
+TimeoutStartSec=9min
+User=root
+
+[Install]
+WantedBy=multi-user.target

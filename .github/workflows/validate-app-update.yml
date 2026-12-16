@@ -1,0 +1,93 @@
+name: Validate app update
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/validate-app-update.yml"
+      - "scripts/meticulous-app-update"
+      - "scripts/meticulous-app-update-failsafe"
+      - "scripts/usb_updater/**"
+      - "system-services/meticulous-app-update-boot.service"
+      - "system-services/meticulous-restart.timer"
+      - "config/usr/lib/systemd/system/meticulous-app-update*.service"
+      - "make-app-bundle.sh"
+      - "generate-app-lock.py"
+      - "tests/test_app_update_*.py"
+  push:
+    branches:
+      - beta
+      - nightly
+    paths:
+      - ".github/workflows/validate-app-update.yml"
+      - "scripts/meticulous-app-update"
+      - "scripts/meticulous-app-update-failsafe"
+      - "scripts/usb_updater/**"
+      - "system-services/meticulous-app-update-boot.service"
+      - "system-services/meticulous-restart.timer"
+      - "config/usr/lib/systemd/system/meticulous-app-update*.service"
+      - "make-app-bundle.sh"
+      - "generate-app-lock.py"
+      - "tests/test_app_update_*.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pick:
+    uses: MeticulousHome/office-runners-pick/.github/workflows/pick-runner.yml@main
+    secrets:
+      OFFICE_RUNNERS_READER_KEY: ${{ secrets.OFFICE_RUNNERS_READER_KEY }}
+
+  validate:
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    steps:
+      - name: Checkout meticulous-machine
+        uses: actions/checkout@v4
+
+      # The installer runs on the machine's own interpreter, so the tests must
+      # not pass thanks to anything a newer Python brings.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # The pieces of the app update land one by one, so every step takes the
+      # files that are there and does not fail on the ones still to come.
+      - name: Compile the installer
+        run: |
+          if [ -f scripts/meticulous-app-update ]; then
+            python -m py_compile scripts/meticulous-app-update
+          else
+            echo "scripts/meticulous-app-update is not here yet"
+          fi
+
+      - name: Parse the shell scripts
+        run: |
+          shopt -s nullglob
+          # The failsafe script runs under /bin/sh on the machine.
+          for script in scripts/meticulous-app-update-failsafe; do
+            if [ -f "${script}" ]; then
+              echo "sh -n ${script}"
+              sh -n "${script}"
+            fi
+          done
+          for script in make-app-bundle.sh scripts/usb_updater/*.sh; do
+            if [ -f "${script}" ]; then
+              echo "bash -n ${script}"
+              bash -n "${script}"
+            fi
+          done
+
+      # No machine: dpkg, systemctl, RAUC and the backend are stand-ins inside
+      # the tests.
+      - name: Run the app update tests
+        run: |
+          shopt -s nullglob
+          tests=(tests/test_app_update_*.py)
+          if [ "${#tests[@]}" -eq 0 ]; then
+            echo "No tests/test_app_update_*.py yet"
+            exit 0
+          fi
+          python -m unittest -v "${tests[@]}"

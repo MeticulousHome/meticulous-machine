@@ -34,6 +34,39 @@ update-flags.txt:no update flag left behind
 app-packages.txt:app packages unchanged
 app-files.txt:app files unchanged"
 
+# --- Check 4: app bundles ----------------------------------------------------
+
+# Where the installer keeps its journal, staged releases and cache, one subtree
+# per slot. The name starts with a dot so that a factory reset leaves it alone.
+# shellcheck disable=SC2034
+readonly BENCH_APP_TREE="/meticulous-user/.app-update"
+# Its status, locks and the outcome of the last handler run. Gone after a boot.
+# shellcheck disable=SC2034
+readonly BENCH_APP_RUN="/run/meticulous-app-update"
+# Where check-app-bundle.sh keeps its worker and the bundles on the machine.
+# shellcheck disable=SC2034
+readonly BENCH_APP_WORK="/meticulous-user/bench-app-bundle"
+
+# The items of a snapshot that check-app-bundle.sh requires to be the same
+# before and after every scenario: an app release never touches a slot or the
+# boot environment, whether it is applied, refused or rolled back.
+# shellcheck disable=SC2034
+readonly BENCH_APP_COMPARED_ITEMS="\
+rauc-status.json:slot status unchanged (rauc status)
+central-raucs.txt:slot status file unchanged (central.raucs)
+boot-counters.txt:BOOT_ORDER and BOOT_x_LEFT unchanged
+fw-printenv.txt:whole U-Boot environment unchanged
+cmdline.txt:booted slot unchanged
+blkid.txt:slot labels and UUIDs unchanged
+scheduled-shutdown.txt:no shutdown scheduled"
+
+# On top of those, for a scenario in which the handler has to refuse.
+# shellcheck disable=SC2034
+readonly BENCH_APP_REFUSED_ITEMS="\
+image-identity.txt:image version and installed lockfile unchanged
+app-packages.txt:app packages unchanged
+app-files.txt:app files unchanged"
+
 # One connection for the whole run, so a password is typed once at most. Not
 # BatchMode: the root password shown on the Dial is a normal way in.
 BENCH_SSH_OPTIONS=(

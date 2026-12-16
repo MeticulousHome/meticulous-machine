@@ -45,6 +45,21 @@ SENTRY_TIMEOUT = 10
 DIAL_CHECKS = ("dial_service", "dial_ready", "dial_home_ready")
 UNRESOLVED_PLACEHOLDER = re.compile(r"__[A-Z0-9_]+__")
 
+# The app update tool reports the app release and the last app update. It runs
+# on the image's own python3 and isolated, as its units run it: the python3 of
+# this script can be a virtualenv that an app package owns.
+APP_UPDATE_PYTHON = "/usr/bin/python3"
+APP_UPDATE_TOOL = Path("/usr/local/bin/meticulous-app-update")
+APP_UPDATE_TIMEOUT = 30
+APP_ATTRIBUTE_KEY = re.compile(r"[a-z0-9_]{1,128}")
+# hawkBit refuses the whole PUT, every other attribute included, when one value
+# is longer than this or has a character outside its set. A version such as
+# 1.106.0~beta.3 has one.
+HAWKBIT_VALUE_LENGTH = 128
+HAWKBIT_FORBIDDEN_CHARACTER = re.compile(
+    r"""[^a-zA-Z0-9_\-!@#$%^&*()+=\[\]{}|;:'",.<>/\\?\s]""", re.ASCII
+)
+
 # Marks a machine as reporting its own attributes. The server-side
 # hawkbit-attribute-refresher is retired per channel once every online
 # target in that channel carries this attribute, so it must be published
@@ -159,19 +174,61 @@ def boot_checks():
 
 
 def wait_for_boot_checks(timeout):
+    # The checks run before the clock is read: a timeout of 0 asks for the
+    # state right now, and no evaluation at all would read as a pass.
     deadline = time.monotonic() + timeout
-    checks = {}
-    backend_status = {}
-    while time.monotonic() <= deadline:
+    while True:
         checks, backend_status = boot_checks()
-        if all(checks.values()):
-            break
-        time.sleep(3)
-    return checks, backend_status
+        remaining = deadline - time.monotonic()
+        if all(checks.values()) or remaining <= 0:
+            return checks, backend_status
+        # The last evaluation is at the deadline, not up to a pause after it.
+        time.sleep(min(3, remaining))
 
 
-def make_boot_attributes(timeout):
+def check_result(checks, backend_status):
+    """The verdict of one run of the checks, for a caller that decides on it."""
+    failed = [name for name, passed in checks.items() if not passed]
+    return {
+        "schema": 1,
+        "at": int(time.time()),
+        "status": "pass" if not failed else "fail",
+        "checks": {name: bool(passed) for name, passed in checks.items()},
+        "failed_checks": failed,
+        "firmware_version": string_value(backend_status.get("firmware_version")),
+        "machine_status": string_value(backend_status.get("machine_status")),
+    }
+
+
+def write_result_file(path, result):
+    """Write the verdict so a reader sees the old file or the new one, never a
+    part of it. False when it could not be written."""
+    # Not with_name(): it raises for a path that names no file, such as an
+    # empty argument, and that is a failed write like any other.
+    temp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(temp_path, "w", encoding="utf-8") as temp_file:
+            temp_file.write(json.dumps(result, sort_keys=True) + "\n")
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, path)
+        return True
+    except Exception as exc:
+        print(f"Failed to write {path}: {exc}", file=sys.stderr)
+    # The verdict of an earlier run must not pass for this one.
+    for stale in (temp_path, path):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    return False
+
+
+def make_boot_attributes(timeout, result_file=None):
     checks, backend_status = wait_for_boot_checks(timeout)
+    if result_file is not None:
+        write_result_file(result_file, check_result(checks, backend_status))
     failed = [name for name, passed in checks.items() if not passed]
 
     attributes = {
@@ -255,6 +312,63 @@ def make_device_attributes():
         attributes["update_channel"] = channel
 
     return attributes
+
+
+def hawkbit_value(value):
+    return HAWKBIT_FORBIDDEN_CHARACTER.sub("_", value)[:HAWKBIT_VALUE_LENGTH]
+
+
+def read_app_attributes():
+    if not APP_UPDATE_TOOL.exists():
+        raise RuntimeError(f"{APP_UPDATE_TOOL} is not installed")
+    done = subprocess.run(
+        [APP_UPDATE_PYTHON, "-I", str(APP_UPDATE_TOOL), "attributes"],
+        capture_output=True,
+        text=True,
+        timeout=APP_UPDATE_TIMEOUT,
+        check=False,
+    )
+    if done.returncode != 0:
+        # The last line a failing tool wrote says why; of a traceback it is
+        # the exception.
+        reason = "".join(done.stderr.strip().splitlines()[-1:])[-200:]
+        raise RuntimeError(
+            f"{APP_UPDATE_TOOL.name} exited {done.returncode}"
+            + (f": {reason}" if reason else "")
+        )
+    reported = json.loads(done.stdout)
+    if not isinstance(reported, dict):
+        raise RuntimeError(f"{APP_UPDATE_TOOL.name} did not print a JSON object")
+
+    attributes = {}
+    for key, value in reported.items():
+        if isinstance(value, bool):
+            value = bool_string(value)
+        elif isinstance(value, int):
+            value = str(value)
+        if isinstance(value, str) and APP_ATTRIBUTE_KEY.fullmatch(key):
+            value = hawkbit_value(value)
+            # As for the device attributes: an empty value would overwrite a
+            # good one on the server.
+            if value:
+                attributes[key] = value
+                continue
+        print(f"Skipping app update attribute {key!r}", file=sys.stderr)
+    return attributes
+
+
+def make_app_attributes():
+    """The app release this machine runs and the outcome of its last app update.
+
+    The tool owns the content. Here it only has to be kept from costing the
+    other attributes their publish: a failing tool reports nothing, and a pair
+    hawkBit would refuse is dropped or made acceptable.
+    """
+    try:
+        return read_app_attributes()
+    except Exception as exc:
+        print(f"Skipping app update attributes: {exc}", file=sys.stderr)
+        return {}
 
 
 def make_shot_attributes():
@@ -500,12 +614,42 @@ def main():
         action="store_true",
         help="publish device attributes without waiting for boot checks",
     )
-    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=180,
+        help="seconds to wait for the checks to pass; 0 evaluates them once",
+    )
+    parser.add_argument(
+        "--no-publish",
+        action="store_true",
+        help="run the checks and print their result; publish, store and report nothing",
+    )
+    parser.add_argument(
+        "--result-file",
+        type=Path,
+        help="also write the result of the checks to this file",
+    )
     args = parser.parse_args()
 
+    boot_mode = args.boot or not (args.shot or args.attributes)
+    if args.result_file is not None and not (boot_mode or args.no_publish):
+        parser.error("--result-file needs a run of the checks: --boot or --no-publish")
+
+    if args.no_publish:
+        # For a caller that wants the verdict only, such as an app update
+        # deciding whether to keep what it installed. The result of the boot
+        # and everything hawkBit holds stay as they are.
+        checks, backend_status = wait_for_boot_checks(args.timeout)
+        result = check_result(checks, backend_status)
+        print(json.dumps(result, sort_keys=True))
+        if args.result_file is not None and not write_result_file(args.result_file, result):
+            return 1
+        return 0
+
     attributes = {}
-    if args.boot or not (args.shot or args.attributes):
-        attributes.update(make_boot_attributes(args.timeout))
+    if boot_mode:
+        attributes.update(make_boot_attributes(args.timeout, args.result_file))
         store_boot_attributes(attributes)
     else:
         # Evaluated once per boot, sent again on every later publish.
@@ -514,6 +658,7 @@ def main():
     # synchronisation, so a machine that reaches hawkBit at all reports a
     # complete, current set.
     attributes.update(make_device_attributes())
+    attributes.update(make_app_attributes())
     attributes.update(make_shot_attributes())
 
     try:
