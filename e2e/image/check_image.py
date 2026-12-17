@@ -203,6 +203,60 @@ def check_firmware(args):
     return commit.startswith(found.group(1).decode()), f"firmware.bin `{version}`, built from `{commit[:12]}`"
 
 
+def app_lock_differences(lock: dict, installed: dict[str, list], image: dict[str, str]) -> list[str]:
+    """Where /opt/app-lock.json and the image disagree. `installed` is
+    {package: [version, architecture]}, None for a package dpkg has not installed."""
+    differences = [
+        f"image {key} `{lock.get('image', {}).get(key)}`, the image says `{value}`"
+        for key, value in image.items()
+        if lock.get("image", {}).get(key) != value
+    ]
+    for package, entry in lock.get("apps", {}).items():
+        got = installed.get(package)
+        if entry.get("packaged") and got != [entry.get("version"), entry.get("architecture")]:
+            differences.append(f"{package}: lockfile `{entry.get('version')}`, dpkg `{got[0] if got else 'not installed'}`")
+        elif not entry.get("packaged") and got:
+            differences.append(f"{package}: not packaged in the lockfile, dpkg `{got[0]}`")
+    return differences
+
+
+def check_app_lock(args):
+    # Reported only, for now: the lockfile does not decide anything yet, so
+    # nothing about it may fail the run either.
+    try:
+        return compare_app_lock(args)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return None, f"WARNING: /opt/app-lock.json could not be compared to the image: {error!r}"
+
+
+def compare_app_lock(args):
+    lock_file = args.rootfs / "opt/app-lock.json"
+    if not lock_file.is_file():
+        return None, "no /opt/app-lock.json"
+    lock = json.loads(lock_file.read_text())
+    installed = {}
+    for package in lock.get("apps", {}):
+        done = inside("dpkg-query", "--show", "--showformat=${Version} ${Architecture} ${db:Status-Status}", package)
+        fields = done.stdout.split() if done.returncode == 0 else []
+        installed[package] = fields[:2] if fields[2:] == ["installed"] else None
+    # make-rootfs.sh writes null for a file the build did not have.
+    image = {
+        key: file.read_text().strip() or None if file.is_file() else None
+        for key, file in (
+            ("channel", args.rootfs / "opt/image-build-channel"),
+            ("version", args.rootfs / "opt/image-build-version"),
+        )
+    }
+    differences = app_lock_differences(lock, installed, image)
+    if differences:
+        return None, "WARNING: " + "; ".join(differences)
+    plain = sorted(package for package, entry in lock["apps"].items() if not entry.get("packaged"))
+    seen = f"{len(lock['apps']) - len(plain)} apps installed from the packages /opt/app-lock.json lists"
+    if plain:
+        seen += f" (without a package: {', '.join(plain)})"
+    return True, seen
+
+
 def check_update_channel(args):
     # ota.py: a machine that boots an image it has not run before (a new one,
     # or one just updated) follows that image's channel.
@@ -401,6 +455,7 @@ CHECKS = [
     ("The image is the channel it was built for", check_identity),
     ("Every component as images/<channel>.versions.sh, or config.sh for nightly, pins it", check_versions),
     ("It carries the firmware it was built with", check_firmware),
+    ("Every app is the package its lockfile lists", check_app_lock),
     ("A new machine follows its image's update channel", check_update_channel),
     ("Its RAUC accepts this build's update bundle", check_rauc_bundle),
     ("The Dial is installed", check_dial),

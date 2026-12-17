@@ -94,7 +94,13 @@ readonly DASH_GIT="git@github.com:MeticulousHome/meticulous-frontend"
 export   DASH_BRANCH="nightly"
 export   DASH_REV="HEAD"
 
+# What build-components.sh leaves in the build folders of the apps
+# package-app-deb.sh packages (web, plotter, crash reporter, firmware). Part of
+# their CI cache keys: bump it when that layout changes.
+readonly APP_BUILD_LAYOUT="1"
+
 readonly WEB_APP_SRC_DIR="${COMPONENTS_DIR}/meticulous-web-ui"
+readonly WEB_APP_BUILD_DIR="${COMPONENTS_DIR}/meticulous-web-ui-build"
 readonly WEB_APP_GIT="git@github.com:MeticulousHome/meticulous-web-ui"
 export   WEB_APP_BRANCH="nightly"
 export   WEB_APP_REV="HEAD"
@@ -139,11 +145,13 @@ readonly PIPER_VOICE_BASE_URL="https://huggingface.co/rhasspy/piper-voices/resol
 readonly PIPER_SEMAINE="en/en_GB/semaine/medium/en_GB-semaine-medium.onnx"
 
 readonly PLOTTER_UI_SRC_DIR="${COMPONENTS_DIR}/meticulous-plotter-ui"
+readonly PLOTTER_UI_BUILD_DIR="${COMPONENTS_DIR}/meticulous-plotter-ui-build"
 readonly PLOTTER_UI_GIT="git@github.com:MeticulousHome/ProfilePlotter.git"
 export   PLOTTER_UI_BRANCH="nightly"
 export   PLOTTER_UI_REV="HEAD"
 
 readonly CRASH_REPORTER_SRC_DIR="${COMPONENTS_DIR}/crash-reporter"
+readonly CRASH_REPORTER_BUILD_DIR="${COMPONENTS_DIR}/crash-reporter-build"
 readonly CRASH_REPORTER_GIT="https://github.com/MeticulousHome/systemd-crash-reporter.git"
 export   CRASH_REPORTER_BRANCH="nightly"
 export   CRASH_REPORTER_REV="HEAD"
