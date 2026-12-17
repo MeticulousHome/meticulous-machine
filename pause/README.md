@@ -21,6 +21,8 @@ machine through a direct hawkBit assignment.
 - Does not run the boot smoke report, which would publish every boot as failed
   and report a Dial boot failure to Sentry.
 - Ignores USB updates (udev trigger removed, `usb-rauc-install` masked).
+- Has no local web UI or `/health` route: nginx does not start, because the
+  backend's start step creates its log folder.
 - Marks its slot good without the backend (`meticulous-rauc.service` is
   replaced). With the stock unit U-Boot would fall back to the other slot after
   three boots.
@@ -64,6 +66,12 @@ Assign the current stable distribution set to the target twice, the same way,
 and remove the tag.
 
 ## Check on a lab machine first
+
+The pause QML can be checked without a machine: chroot into the build's
+`meticulous-rootfs.tar.gz` with `qemu-aarch64-static` and run
+`/usr/bin/meticulous-dial-qt --qml-dir /usr/share/meticulous-pause/qml` with
+`QT_QPA_PLATFORM=xcb` on an Xvfb display. Build `2026M1629-pause` rendered the
+screen this way. What still needs a machine:
 
 - The pause screen shows, upright and inside the round display.
 - The machine stays on Wi-Fi and polls hawkBit with channel `hold`.
