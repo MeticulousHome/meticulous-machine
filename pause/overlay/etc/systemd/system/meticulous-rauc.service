@@ -1,0 +1,19 @@
+[Unit]
+Description=RAUC Good-marking Service (pause image)
+ConditionKernelCommandLine=|rauc.slot
+StartLimitInterval=20000
+StartLimitBurst=5
+
+# The pause image never starts the backend, so this replaces the stock unit,
+# which requires it. Without mark-good U-Boot would fall back to the other slot
+# after three boots.
+After=meticulous-watcher.service rauc.service
+OnFailure=crash-reporter@.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/rauc status mark-good
+
+[Install]
+WantedBy=multi-user.target

@@ -203,6 +203,11 @@ function b_copy_components() {
     echo "Cleaning"
     systemd-nspawn -D ${ROOTFS_DIR} bash -lc "rm -rf /root/.cache"
     systemd-nspawn -D ${ROOTFS_DIR} bash -lc "apt autoclean -y"
+
+    if [ -f ./image-build-channel ] && [ "$(cat ./image-build-channel)" = "pause" ]; then
+        echo "Applying pause overlay"
+        ./pause/apply-pause.sh ${ROOTFS_DIR}
+    fi
 }
 
 function c_pack_tar() {
