@@ -18,14 +18,14 @@
 # an item was not run or not observed).
 #
 # usage: check-app-bundle.sh [options] <ip> <scenario>[,<scenario>...]
-#   <scenario>       1 to 18 as in the README, "evening", "morning", or "all"
-#                    (1 to 18 without 13, which needs an image install by hand)
+#   <scenario>       1 to 19 as in the README, "evening", "morning", or "all"
+#                    (1 to 19 without 13, which needs an image install by hand)
 #   --bundles <dir>  the bundles of build-app-bundle.yml, one per role, named
 #                    rauc_meticulous_app_bench-<role>[-<anything>].raucb.
-#                    Roles: r1 r2 r3 base platform dbgate firmware
+#                    Roles: r1 r2 r3 base platform dbgate dbnext firmware
 #   --stick          deliver every bundle by USB stick. Default: only where
 #                    the scenario is about the stick; "rauc install" elsewhere
-#   --allow-reboot   run the scenarios that restart the machine (3, 11, 14, 15)
+#   --allow-reboot   run the scenarios that restart the machine (3, 11, 14, 15, 19)
 #   --no-restore     leave the machine on the release of the last scenario
 #   --yes            do not ask before starting
 #   --out <dir>      where snapshots and verdicts go.
@@ -41,9 +41,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib.sh"
 
 readonly WORK="$BENCH_APP_WORK"
-readonly ROLES="r1 r2 r3 base platform dbgate firmware"
-readonly ALL_SCENARIOS="1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 17 18"
-readonly REBOOT_SCENARIOS="3 11 14 15"
+readonly ROLES="r1 r2 r3 base platform dbgate dbnext firmware"
+readonly ALL_SCENARIOS="1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 17 18 19"
+readonly REBOOT_SCENARIOS="3 11 14 15 19"
 # Seconds. An apply with a firmware wait and a rollback behind it stays below
 # the first; the second covers a boot unit that runs into its own limit.
 readonly APPLY_WAIT=2400
@@ -54,6 +54,10 @@ readonly BOOT_WAIT=1200
 readonly REST_WAIT=600
 # How long a person has to plug the stick. The tests have nobody.
 readonly STICK_WAIT="${BENCH_APP_STICK_WAIT:-900}"
+# Seconds any other step may take before it fails. Generous: they all end as
+# soon as what they wait for happens, and a stick the computer is slow to
+# eject has to make it too.
+readonly STEP_WAIT=600
 # After a boot the transaction is ended by two units, one after the other: the
 # boot unit, before the apps start, and the apply step it hands over to.
 readonly BOOT_UNITS="meticulous-app-update-boot.service meticulous-app-update@boot.service"
@@ -99,6 +103,7 @@ function roles_of() {
     9) echo "r1 r3" ;;
     10) echo "firmware" ;;
     17) echo "r1 r2 platform" ;;
+    19) echo "dbnext" ;;
     morning) ;;
     *) return 1 ;;
     esac
@@ -140,7 +145,7 @@ fi
 
 needed_roles=""
 for name in $scenarios; do
-    roles="$(roles_of "$name")" || die "not a scenario: $name (1 to 18, evening, morning, all)"
+    roles="$(roles_of "$name")" || die "not a scenario: $name (1 to 19, evening, morning, all)"
     # Asked for by name, a scenario that restarts the machine needs the flag;
     # as part of "all" it is left out and reported as not run.
     if restarts_machine "$name" && [ -z "$allow_reboot" ]; then
@@ -236,6 +241,22 @@ function release_of() {
     cat "$out/bundles/$1.release"
 }
 
+# source_of <file>: its absolute path, which tells the builds apart where the
+# file names do not.
+function source_of() {
+    printf '%s/%s' "$(cd "$(dirname "$1")" && pwd)" "$(basename "$1")"
+}
+
+# platform_of <role>: the platform the role's bundle is built for, as the
+# description make-app-bundle.sh writes names it. Empty if it names none.
+function platform_of() {
+    python3 -c '
+import json, sys
+description = json.load(open(sys.argv[1])).get("description") or ""
+print(description.rpartition(" for platform ")[2] if " for platform " in description else "")
+' "$out/bundles/$1.rauc-info.json" 2>/dev/null
+}
+
 # --- What only a person can do or see -----------------------------------------
 
 # observed <statement>: PASS or FAIL by what the person at the machine says.
@@ -253,6 +274,18 @@ function observed() {
     n | N | no) verdict FAIL "not seen: $1" ;;
     *) verdict NOTRUN "not observed: $1" ;;
     esac
+}
+
+# ready <prompt>: until the person at the machine presses Enter, so that a step
+# with a short window starts when they are ready. Fails after STICK_WAIT
+# seconds without an answer. Without a terminal it goes on at once.
+function ready() {
+    [ -t 0 ] || return 0
+    # An Enter typed earlier would start the window at once. /bin/bash on a
+    # Mac reads -t in whole seconds only.
+    while read -r -t 1 _; do :; done
+    printf '>>> %s ' "$1"
+    read -r -t "$STICK_WAIT" _ || { echo; return 1; }
 }
 
 # noted <question>: an answer that is recorded, not judged.
@@ -277,13 +310,14 @@ stage_reason=""
 # role's bundle to RAUC on the machine and waits for the handler's outcome,
 # whatever it is. Sets stage_since, the machine's time before the delivery.
 function deliver() {
-    local role="$1" how="$2" limit="${3:-$STICK_WAIT}" file release
+    local role="$1" how="$2" limit="${3:-$STICK_WAIT}" file release built_for stick_for machine_runs
     file="$(bundle_of "$role")" || return 1
     stage_since="$(worker stage-since)" || { verdict FAIL "the machine does not answer"; return 1; }
     case "$how" in
     stick)
         echo
-        echo ">>> USB STICK: $(basename "$file") has to be the only .raucb file on the stick."
+        echo ">>> USB STICK: $(basename "$file") has to be the only .raucb file on the stick,"
+        echo ">>> copied from $(source_of "$file"). The bundles of other builds have the same name."
         echo ">>> Plug it into the machine now. Waiting up to $limit s for the machine to see it."
         if ! worker wait-stage "$stage_since" "$limit"; then
             verdict NOTRUN "no USB stick with a bundle was seen within $limit s"
@@ -292,8 +326,13 @@ function deliver() {
         echo ">>> Unplug the stick."
         ;;
     ssh | hawkbit)
-        worker rauc-install "$WORK/bundles/$role.raucb" "$how" | sed 's/^/    /'
-        if ! worker wait-stage "$stage_since" 60; then
+        # The worker refuses before RAUC runs, for one, when a hawkBit
+        # download is in the way: no handler outcome will come.
+        if ! worker rauc-install "$WORK/bundles/$role.raucb" "$how" | sed 's/^/    /'; then
+            verdict FAIL "the $role bundle never reached RAUC"
+            return 1
+        fi
+        if ! worker wait-stage "$stage_since" "$STEP_WAIT"; then
             verdict FAIL "rauc install of the $role bundle left no handler outcome"
             return 1
         fi
@@ -304,6 +343,20 @@ function deliver() {
     if [ -n "$release" ] && [ "$release" != "$(release_of "$role")" ]; then
         verdict FAIL "the handler saw release $release, this step delivers $(release_of "$role"): wrong bundle on the stick?"
         return 1
+    fi
+    # A bundle of another build has the same name and release. When this
+    # run's bundle is built for this machine and the one on the stick is not,
+    # the refusal is about the stick, not the machine. The platform bundle is
+    # built for another machine on purpose: its scenarios judge the refusal.
+    if [ "$how" = "stick" ] && [ "$(worker stage-field reason)" = "platform_mismatch" ]; then
+        built_for="$(platform_of "$role")"
+        # scripts/meticulous-app-update: "This update is for system <bundle>, this machine runs <machine>."
+        stick_for="$(worker stage-field message | sed -n 's/^This update is for system \(.*\), this machine runs \(.*\)\.$/\1/p')"
+        machine_runs="$(worker stage-field message | sed -n 's/^This update is for system \(.*\), this machine runs \(.*\)\.$/\2/p')"
+        if [ -n "$built_for" ] && [ "$built_for" = "$machine_runs" ] && [ -n "$stick_for" ] && [ "$stick_for" != "$built_for" ]; then
+            verdict NOTRUN "the $role bundle on the stick is built for $stick_for, this run's for $built_for: copy $(source_of "$file") to the stick and run the scenario again"
+            return 1
+        fi
     fi
 }
 
@@ -423,7 +476,7 @@ function reboot_machine() {
     # U-Boot lowers the boot counter on every start and only this unit puts it
     # back. A cut before that, three times in a row, sends the machine to its
     # other slot.
-    if ! worker wait-marked-good 180; then
+    if ! worker wait-marked-good "$STEP_WAIT"; then
         verdict FAIL "this boot is not marked good yet; not restarting the machine on top of that"
         return 1
     fi
@@ -493,7 +546,7 @@ function close_scenario() {
     [ -z "${1:-}" ] || items="$items
 $1"
     # After a restart the boot counter is one short until this unit ran.
-    worker wait-marked-good 180 >/dev/null
+    worker wait-marked-good "$STEP_WAIT" >/dev/null
     "$HERE/snapshot-state.sh" "$MACHINE" "$dir/after" "@$scenario_since" >/dev/null ||
         { verdict FAIL "the snapshot after the scenario is incomplete; slot status and boot environment were not compared"; return 1; }
     while IFS=: read -r item text; do
@@ -611,7 +664,7 @@ function scenario_3() {
     check expect-marked-good
     check expect-installed
     check expect-committed-lock "$id"
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
     check expect-no-notification "app-update-*"
     noted "Did the splash screen show 'Installing update' during the boot"
     close_scenario
@@ -647,7 +700,7 @@ function scenario_4() {
     check expect-starts "$since" 1 meticulous-backend.service meticulous-dial.service
     check expect-no-notification "app-update-*"
     check expect-journal staged= active=
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
     verdict INFO "the real night is not part of this scenario: run 'evening' today and 'morning' tomorrow"
     close_scenario
 }
@@ -669,7 +722,7 @@ function scenario_5() {
 }
 
 function scenario_6() {
-    local before
+    local before revision
     begin 6 "database gate"
     if ! worker history-revision >/dev/null; then
         verdict NOTRUN "the machine has no history database, so the gate has nothing to refuse; pull a shot first"
@@ -678,9 +731,12 @@ function scenario_6() {
     to_base || return
     open_scenario || return
     before="$(worker journal-summary)"
+    revision="$(worker history-revision)"
     deliver dbgate "$delivery" || return
     check expect-stage "$stage_since" 26 db_revision
     expect "no transaction was created or moved" [ "$(worker journal-summary)" = "$before" ]
+    # Neither backend knows the revision, so there is nothing to convert with.
+    expect "the history database is at the revision it was at" [ "$(worker history-revision)" = "$revision" ]
     close_scenario "$BENCH_APP_REFUSED_ITEMS"
 }
 
@@ -702,7 +758,7 @@ function scenario_7() {
     # Versions back: dpkg at the pins of the lockfile, which is still r1's.
     check expect-installed
     check expect-status "release=$(release_of r1)"
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
     close_scenario
 }
 
@@ -815,7 +871,7 @@ function power_cut_at() {
     wait_after_boot "$id" "the power loss at $place" || return 1
     check expect-tx "$id" "state=$2"
     check expect-installed
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
     check expect-marked-good
 }
 
@@ -847,7 +903,7 @@ function scenario_11() {
     [ -z "$stopped" ] || return
     worker unmask-dial || verdict FAIL "the Dial is still masked or does not start"
     check expect-installed
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
 
     echo "  -- the installer dies at applying:install"
     to_base || return
@@ -857,7 +913,7 @@ function scenario_11() {
     run_staged manual "$id" || return
     check expect-tx "$id" state=rolled_back
     check expect-installed
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
     close_scenario
 }
 
@@ -871,7 +927,7 @@ function scenario_12() {
     stage r1 "$delivery" || return
     first="$staged_tx"
     worker trigger manual
-    worker wait-state "$first" 300 "applying" "verifying" || { verdict FAIL "the apply did not start"; return; }
+    worker wait-state "$first" "$STEP_WAIT" "applying" "verifying" || { verdict FAIL "the apply did not start"; return; }
     deliver r2 ssh || return
     check expect-stage "$stage_since" 0 ok
     worker wait-terminal "$first" "$APPLY_WAIT" || { verdict FAIL "transaction $first did not come to an end"; return; }
@@ -887,12 +943,15 @@ function scenario_12() {
 
     echo "  -- a stick is plugged during an apply"
     to_base || return
+    # The stick has to arrive while the apply runs: it is ready before that starts.
+    echo ">>> USB STICK: get the stick ready with $(source_of "$(bundle_of r2)") as its only .raucb file. You are told when to plug it."
+    ready "Press Enter once the stick is ready and out of the computer" ||
+        { verdict NOTRUN "nobody got the stick ready within $STICK_WAIT s"; return; }
     stage r1 ssh || return
     first="$staged_tx"
-    echo ">>> USB STICK: get the stick with $(basename "$(bundle_of r2)") ready. You are told when to plug it."
     worker trigger manual
-    worker wait-state "$first" 300 "applying" "verifying" || { verdict FAIL "the apply did not start"; return; }
-    deliver r2 stick 120 || return
+    worker wait-state "$first" "$STEP_WAIT" "applying" "verifying" || { verdict FAIL "the apply did not start"; return; }
+    deliver r2 stick "$STEP_WAIT" || return
     check expect-stage "$stage_since" 0 ok usb
     worker wait-terminal "$first" "$APPLY_WAIT" || { verdict FAIL "transaction $first did not come to an end"; return; }
     check expect-tx "$first" state=applied origin=manual
@@ -905,11 +964,15 @@ function scenario_12() {
 
     echo "  -- a stick is plugged while the handler of a hawkBit delivery runs"
     to_base || return
+    # The window is the hold below, which the handler's 30 s on the journal
+    # lock caps. It cannot be longer, so it starts once the person is ready.
+    ready "USB STICK: the same stick again. Press Enter with it in your hand, then plug it in within 15 s" ||
+        { verdict NOTRUN "nobody was ready with the stick within $STICK_WAIT s"; return; }
     since="$(machine_time)"
-    echo ">>> USB STICK: the same stick again. PLUG IT IN NOW, within 15 s."
+    echo ">>> PLUG IT IN NOW, within 15 s."
     # The hold keeps the first handler, and with it RAUC, busy for that long.
     worker rauc-install "$WORK/bundles/r1.raucb" hawkbit 25 | sed 's/^/    /'
-    if ! worker wait-staged "$(release_of r2)" 180; then
+    if ! worker wait-staged "$(release_of r2)" "$STEP_WAIT"; then
         verdict NOTRUN "the stick was not seen; repeat the scenario"
         return
     fi
@@ -980,7 +1043,7 @@ function scenario_14() {
     wait_after_boot "$id" "the third power loss" || return
     check expect-tx "$id" state=rolled_back
     check expect-installed
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
     check expect-marked-good
     verdict INFO "what the boot unit did in the third boot is in $dir/after/app-update-units-journal.txt"
     close_scenario
@@ -998,7 +1061,7 @@ function scenario_15() {
     wait_after_boot "$id" "the boot" || return
     check expect-tx "$id" state=rolled_back trigger=boot error.reason=installer_error
     check expect-installed
-    check expect-apps-running 120
+    check expect-apps-running "$STEP_WAIT"
     check expect-marked-good
     close_scenario
 }
@@ -1016,7 +1079,7 @@ function scenario_16() {
     check expect-superseded "$id" recalled
     check expect-journal staged= active=
     worker trigger manual
-    worker wait-unit meticulous-app-update@manual.service 300
+    worker wait-unit meticulous-app-update@manual.service "$STEP_WAIT"
     # Nothing was applied: the recalled transaction is still the newest.
     check expect-tx last "id=$id"
     check expect-status "release=$(release_of r1)" release_match=true
@@ -1071,6 +1134,78 @@ function scenario_18() {
     deliver r2 stick || return
     check expect-stage "$stage_since" 0 ok usb
     check expect-tx staged state=staged origin=usb "to.release=$(release_of r2)"
+    close_scenario
+}
+
+# base_staged: stages the image's release over the one with the newer database.
+# Sets staged_tx.
+function base_staged() {
+    worker restore-base | sed 's/^/    /' || { verdict FAIL "restore --base refused"; return 1; }
+    staged_tx="$(worker tx-id staged)" || { verdict FAIL "restore --base staged nothing"; return 1; }
+}
+
+function scenario_19() {
+    local id old new shots
+    begin 19 "a newer history database and back"
+    if ! worker history-revision >/dev/null; then
+        verdict NOTRUN "the machine has no history database, so there is nothing to convert; pull a shot first"
+        return
+    fi
+    if [ "$(worker db-migration)" != "yes" ]; then
+        verdict NOTRUN "this image's installer cannot convert the history database: it needs an image built with the backend downgrade path"
+        return
+    fi
+    to_base || return
+    old="$(worker history-revision)"
+    open_scenario || return
+    shots="$(worker history-shots)" || { verdict FAIL "setup: the shots of the history database cannot be counted"; return; }
+
+    echo "  -- up, taken back: the installer dies during the checks"
+    stage dbnext "$delivery" || return
+    id="$staged_tx"
+    worker set-fault run exit@verifying:smoke
+    run_staged manual "$id" || return
+    check expect-tx "$id" state=rolled_back "db.current=$old" db.migration=up
+    new="$(worker tx-field "$id" db.target)"
+    check expect-history "$old" "$shots"
+    check expect-installed
+
+    echo "  -- up"
+    stage dbnext "$delivery" || return
+    id="$staged_tx"
+    run_staged manual "$id" || return
+    check expect-tx "$id" state=applied db.migration=up
+    check expect-history "$new" "$shots" with-note
+    check expect-kept-copy none
+    check expect-installed
+
+    echo "  -- down, taken back: the installer dies once the database is converted"
+    base_staged || return
+    id="$staged_tx"
+    worker set-fault run exit@applying:install
+    run_staged manual "$id" || return
+    check expect-tx "$id" state=rolled_back "db.current=$new" "db.target=$old" db.migration=down
+    # The note is what the older revision has no place for: only the copy had it.
+    check expect-history "$new" "$shots" with-note
+    check expect-installed
+
+    echo "  -- down, with a power loss once the database is converted"
+    base_staged || return
+    id="$staged_tx"
+    worker set-fault run hang@applying:install || { verdict FAIL "setup: could not set the fault"; return; }
+    worker trigger manual
+    worker wait-hang applying:install "$APPLY_WAIT" || { verdict FAIL "the installer never stopped at applying:install"; return; }
+    expect "the outgoing backend took the history database down before dpkg replaced it" [ "$(worker history-revision)" = "$old" ]
+    reboot_machine power || return
+    wait_after_boot "$id" "the power loss at applying:install" || return
+    check expect-tx "$id" state=applied db.migration=down
+    check expect-history "$old" "$shots"
+    check expect-kept-copy "$new" "$shots"
+    check expect-installed
+    check expect-apps-running "$STEP_WAIT"
+    check expect-marked-good
+    expect "the machine is on its base release again" [ "$(worker release-state)" = "base" ]
+    verdict INFO "the packed copy of the database stays in /meticulous-user/history until the next app release is installed"
     close_scenario
 }
 
