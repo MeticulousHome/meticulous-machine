@@ -21,6 +21,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import lzma
 import os
 import re
 import shutil
@@ -948,7 +949,7 @@ class AppBundleCheckTests(unittest.TestCase):
         return re.findall(r"^\| (\d+) \|", section, re.M)
 
     def test_every_scenario_of_the_procedure_has_its_function(self):
-        numbers = [str(number) for number in range(1, 19)]
+        numbers = [str(number) for number in range(1, 20)]
         self.assertEqual(self.scenario_table(), numbers)
         for name in [*numbers, "evening", "morning"]:
             self.assertIn(f"\nfunction scenario_{name}() {{\n", self.script)
@@ -958,7 +959,7 @@ class AppBundleCheckTests(unittest.TestCase):
         self.assertEqual(everything, [number for number in numbers if number != "13"])
 
     def test_an_unknown_scenario_is_refused(self):
-        for wanted in ("19", "0", "1,nightly", "reboot"):
+        for wanted in ("20", "0", "1,nightly", "reboot"):
             with self.subTest(wanted=wanted):
                 done = self.check(self.MACHINE, wanted)
                 self.assertEqual(done.returncode, 1)
@@ -966,7 +967,7 @@ class AppBundleCheckTests(unittest.TestCase):
 
     def test_a_scenario_that_restarts_the_machine_needs_its_flag(self):
         restarting = re.search(r'REBOOT_SCENARIOS="([^"]+)"', self.script).group(1).split()
-        self.assertEqual(restarting, ["3", "11", "14", "15"])
+        self.assertEqual(restarting, ["3", "11", "14", "15", "19"])
         for name in restarting:
             with self.subTest(scenario=name):
                 self.assertIn("reboot_machine ", shell_function(APP_CHECK, f"scenario_{name}") + shell_function(APP_CHECK, "power_cut_at"))
@@ -1014,7 +1015,7 @@ class AppBundleCheckTests(unittest.TestCase):
         self.assertEqual(units, ["meticulous-app-update-boot.service", "meticulous-app-update@boot.service"])
         self.assertIn('worker wait-terminal "$1" "$APPLY_WAIT" $BOOT_UNITS', shell_function(APP_CHECK, "wait_after_boot"))
         # Every restart is followed by that wait or by a wait for the fault.
-        for name in ("scenario_3", "scenario_11", "scenario_14", "scenario_15", "power_cut_at"):
+        for name in ("scenario_3", "scenario_11", "scenario_14", "scenario_15", "scenario_19", "power_cut_at"):
             body = shell_function(APP_CHECK, name)
             if "reboot_machine" in body:
                 self.assertIn("wait_after_boot", body, name)
@@ -1032,6 +1033,18 @@ class AppBundleCheckTests(unittest.TestCase):
         # release staged meanwhile would be left staged by that run.
         end = self.script.split('\nscenario="end"\n')[1]
         self.assertLess(end.index('worker wait-no-active "$APPLY_WAIT"'), end.index("to_base"))
+
+    def test_the_backend_of_the_database_scenario_is_the_patched_one(self):
+        patch = (BENCH / "backend-next-revision.patch").read_text()
+        self.assertEqual(set(re.findall(r'\+pub const DB_VERSION_REQUIRED: &str = "(\w+)"', patch)), {"be4c40000001"})
+        self.assertIn("`be4c40000001`", (BENCH / "README.md").read_text())
+        # What the worker looks for, so that a downgrade has something to lose.
+        self.assertIn("CREATE TABLE bench_note", patch)
+        self.assertIn("SELECT count(*) FROM bench_note", APP_WORKER.read_text())
+        # Down with a power loss between the conversion and dpkg, and nowhere before it.
+        body = shell_function(APP_CHECK, "scenario_19")
+        self.assertLess(body.index("hang@applying:install"), body.index("reboot_machine power"))
+        self.assertEqual(body.count("reboot_machine"), 1)
 
     def test_the_firmware_scenario_first_puts_back_what_an_earlier_run_left(self):
         # With flashing still switched off its first half could only fail.
@@ -1085,7 +1098,7 @@ class AppBundleCheckTests(unittest.TestCase):
         self.assertIn(f"cannot ssh to root@{self.MACHINE}", done.stderr)
         self.assertEqual(len((self.folder / "ssh.log").read_text().splitlines()), 1)
         # Every role a scenario asks for is a role there is.
-        for name in [*map(str, range(1, 19)), "evening", "morning"]:
+        for name in [*map(str, range(1, 20)), "evening", "morning"]:
             listed = run("bash", "-c", f'eval "$(sed -n "/^function roles_of/,/^}}/p" "{APP_CHECK}")"; roles_of {name}')
             self.assertEqual(listed.returncode, 0, name)
             self.assertLessEqual(set(listed.stdout.split()), set(roles), name)
@@ -1229,6 +1242,7 @@ class FakeBackend:
         self.settings = {"disallow_firmware_flashing": False}
         self.os_status = {"status": "IDLE", "progress": 0}
         self.smoke = {"esp32_responding": True, "firmware_version": "0.2.24-491-g7220545c"}
+        self.history_stats = (200, {"totalSavedShots": 3, "byProfile": [], "mileage": None})
         backend = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1251,6 +1265,8 @@ class FakeBackend:
                     self.answer(200, backend.os_status)
                 elif self.path == "/api/v1/smoke-validation":
                     self.answer(200, backend.smoke)
+                elif self.path == "/api/v1/history/stats":
+                    self.answer(*backend.history_stats)
                 else:
                     self.answer(404, {"error": "no such route"})
 
@@ -1415,7 +1431,7 @@ echo "app-update $*" >>"$STUB/calls"
 case "$1" in
 status) cat "$STUB/status.json" ;;
 attributes) cat "$STUB/attributes.json" ;;
-api) echo '{"installer_api":[1],"journal_schema":1}' ;;
+api) cat "$STUB/api.json" 2>/dev/null || echo '{"installer_api":[1],"journal_schema":1}' ;;
 restore)
     [ ! -x "$STUB/bin/fake-machine" ] || exec "$STUB/bin/fake-machine" restore
     exit "$(cat "$STUB/restore-exit" 2>/dev/null || echo 0)"
@@ -2126,6 +2142,64 @@ class AppBundleWorkerTests(MachineStandIn):
 
     # --- The backend ---
 
+    def history(self, path, revision, shots, note=False):
+        path.parent.mkdir(exist_ok=True)
+        path.unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as database:
+            database.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+            database.execute("INSERT INTO alembic_version VALUES (?)", (revision,))
+            database.execute("CREATE TABLE history (id INTEGER)")
+            database.executemany("INSERT INTO history VALUES (?)", [(number,) for number in range(shots)])
+            if note:
+                database.execute("CREATE TABLE bench_note (note TEXT)")
+                database.execute("INSERT INTO bench_note VALUES ('only the newer revision has this')")
+            database.commit()
+        return path
+
+    def test_the_history_database_is_whole_and_the_backend_uses_it(self):
+        self.environment["BENCH_APP_STEP_WAIT"] = "0"
+        path = self.root / "meticulous-user" / "history" / "history.sqlite"
+        self.history(path, "c4d2e9f1a7b3", 3)
+        self.assertEqual(self.worker("history-shots").stdout.strip(), "3")
+        self.assertEqual(self.assert_passes("expect-history", "c4d2e9f1a7b3", "3").count("PASS "), 4)
+        # A shot more is none lost; one less is, and so is another revision.
+        self.assert_passes("expect-history", "c4d2e9f1a7b3", "2")
+        output = self.assert_fails("expect-history", "be4c40000001", "4", "with-note")
+        for text in ("is at revision 'c4d2e9f1a7b3', expected 'be4c40000001'", "has '3' shots, there were 4",
+                     "lost what only the newer revision has a place for", "the backend does not list the 4 shots"):
+            self.assertIn(text, output)
+        self.history(path, "be4c40000001", 3, note=True)
+        self.assertEqual(self.assert_passes("expect-history", "be4c40000001", "3", "with-note").count("PASS "), 5)
+        # What the backend answers on a database that does not fit it.
+        self.backend.history_stats = (500, {"error": "no such column"})
+        self.addCleanup(setattr, self.backend, "history_stats", (200, {"totalSavedShots": 3}))
+        self.assertIn("the backend does not list the 3 shots: HTTP 500", self.assert_fails("expect-history", "be4c40000001", "3"))
+        path.write_bytes(b"not a database, " * 100)
+        self.assertIn("the history database is damaged or cannot be read", self.assert_fails("expect-history", "be4c40000001", "3"))
+
+    def test_the_copy_of_before_a_downgrade_is_packed_and_complete(self):
+        self.environment["BENCH_APP_STEP_WAIT"] = "0"
+        folder = self.root / "meticulous-user" / "history"
+        packed = folder / "history.before-downgrade.sqlite.xz"
+        self.history(folder / "history.sqlite", "c4d2e9f1a7b3", 3)
+        self.assertEqual(self.assert_passes("expect-kept-copy", "none").count("PASS "), 2)
+        self.assertIn("there is no packed copy", self.assert_fails("expect-kept-copy", "be4c40000001", "3"))
+
+        plain = self.history(folder / "history.before-downgrade.sqlite", "be4c40000001", 3, note=True)
+        packed.write_bytes(lzma.compress(plain.read_bytes()))
+        self.assertIn("left next to the history database", self.assert_fails("expect-kept-copy", "be4c40000001", "3"))
+        plain.unlink()
+        self.assertEqual(self.assert_passes("expect-kept-copy", "be4c40000001", "3").count("PASS "), 5)
+        self.assertIn("a copy is kept that nothing needs", self.assert_fails("expect-kept-copy", "none"))
+        (folder / "history.update-A-7-3fa9c1d2e4b6.sqlite").write_bytes(b"")
+        self.assertIn("history.update-A-7-3fa9c1d2e4b6.sqlite", self.assert_fails("expect-kept-copy", "be4c40000001", "3"))
+        (folder / "history.update-A-7-3fa9c1d2e4b6.sqlite").unlink()
+        # A copy of the wrong database is no copy of before.
+        self.history(plain, "c4d2e9f1a7b3", 3)
+        packed.write_bytes(lzma.compress(plain.read_bytes()))
+        plain.unlink()
+        self.assert_fails("expect-kept-copy", "be4c40000001", "3")
+
     def test_the_gates_of_two_scenarios_are_read_from_the_machine(self):
         # The database gate has nothing to refuse without a history database.
         self.assertEqual(self.worker("history-revision").returncode, 1)
@@ -2138,6 +2212,22 @@ class AppBundleWorkerTests(MachineStandIn):
             database.execute("INSERT INTO alembic_version VALUES ('c4d2e9f1a7b3')")
             database.commit()
         self.assertEqual(self.worker("history-revision").stdout.strip(), "c4d2e9f1a7b3")
+
+        # With the backend down, a conversion can still be in the write-ahead log alone.
+        path, log = history / "history.sqlite", history / "history.sqlite-wal"
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as database:
+            database.execute("PRAGMA journal_mode=WAL").fetchall()
+            database.execute("PRAGMA wal_autocheckpoint=0").fetchall()
+            database.execute("UPDATE alembic_version SET version_num = 'be4c40000001'")
+            files = {file: file.read_bytes() for file in (path, log)}
+        for file, data in files.items():
+            file.write_bytes(data)
+        self.assertEqual(self.worker("history-revision").stdout.strip(), "be4c40000001")
+
+        # A downgrade needs an image whose installer can convert the database.
+        self.assertEqual(self.worker("db-migration").stdout.strip(), "no")
+        (self.stub / "api.json").write_text('{"installer_api": [1], "journal_schema": 1, "db_migration": true}')
+        self.assertEqual(self.worker("db-migration").stdout.strip(), "yes")
 
         # The firmware scenario has nothing to wait for without an ESP32.
         done = self.worker("esp-responding")
@@ -2549,6 +2639,7 @@ class AppBundleRunTests(MachineStandIn):
         self.assertIn('PASS   [6] handler outcome: exit_code is "26"', verdicts)
         self.assertIn('PASS   [6] handler outcome: reason is "db_revision"', verdicts)
         self.assertIn("PASS   [6] no transaction was created or moved", verdicts)
+        self.assertIn("PASS   [6] the history database is at the revision it was at", verdicts)
         # Slots and boot environment, and for a refusal the packages too.
         for text in ("BOOT_ORDER and BOOT_x_LEFT unchanged", "slot status unchanged (rauc status)", "app packages unchanged"):
             self.assertIn(f"PASS   [6] {text}", verdicts)

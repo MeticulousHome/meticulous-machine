@@ -45,6 +45,7 @@ readonly BASE_LOCK="$ROOT/opt/meticulous-base-debs/app-lock.json"
 # for hawkBit's when this file exists.
 readonly HAWKBIT_BUNDLE="$ROOT/meticulous-user/bundleVerify.raucb"
 readonly UPDATER="rauc-hawkbit-updater.service"
+readonly HISTORY="$ROOT/meticulous-user/history"
 readonly APPS="meticulous-backend meticulous-dial meticulous-watcher meticulous-web-ui meticulous-plotter-ui meticulous-crash-reporter meticulous-firmware"
 readonly APP_UNITS="meticulous-backend.service meticulous-dial.service meticulous-watcher.service"
 readonly TERMINAL_STATES="applied rolled_back failed refused superseded"
@@ -402,6 +403,12 @@ function cmd_booted_slot() {
     slot
 }
 
+# Whether the image's installer can convert the history database: yes or no.
+function cmd_db_migration() {
+    tool api >"$TMP/api.json" 2>/dev/null
+    if [ "$(js get "$TMP/api.json" db_migration)" = "true" ]; then echo yes; else echo no; fi
+}
+
 # What the machine runs: "base", the version of an app release, or "unsettled"
 # while a transaction is staged or active or dpkg does not match the lockfile.
 function cmd_release_state() {
@@ -447,20 +454,33 @@ function cmd_boot_smoke_sum() {
     js sha256 "$ROOT/run/meticulous-boot-smoke-attributes.json" || echo absent
 }
 
-# The revision of the history database. Fails when there is none, and then
-# the database gate has nothing to refuse.
-function cmd_history_revision() {
-    python3 -I - "$ROOT/meticulous-user/history/history.sqlite" <<'PY'
+# history_query <database> <SQL>: the first column of the first row. Fails when
+# there is none. With the backend down nobody keeps the write-ahead log open,
+# and only a writer may open a database that has one.
+function history_query() {
+    python3 -I - "$1" "$2" <<'PY'
 import sqlite3, sys
-try:
-    connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
-    row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
-except sqlite3.Error:
-    row = None
+for mode in ("ro", "rw"):
+    try:
+        connection = sqlite3.connect(f"file:{sys.argv[1]}?mode={mode}", uri=True, timeout=10)
+        row = connection.execute(sys.argv[2]).fetchone()
+        break
+    except sqlite3.Error:
+        row = None
 if not row:
     sys.exit(1)
 print(row[0])
 PY
+}
+
+# The revision of the history database. Fails when there is none, and then
+# the database gate has nothing to refuse.
+function cmd_history_revision() {
+    history_query "$HISTORY/history.sqlite" "SELECT version_num FROM alembic_version"
+}
+
+function cmd_history_shots() {
+    history_query "$HISTORY/history.sqlite" "SELECT count(*) FROM history"
 }
 
 # Succeeds, and prints the version the ESP32 reports, when it answers.
@@ -773,6 +793,69 @@ function cmd_expect_plan() {
         return 0
     fi
     js plan "$TMP/tx.json" "$@"
+}
+
+# sound_history <database> <what it is> <revision> <shots> [with-note]: the
+# database is whole, at the revision and has at least so many shots. The note
+# is in the table only the revision of the dbnext bundle has.
+function sound_history() {
+    local found
+    found="$(history_query "$1" "PRAGMA integrity_check")"
+    if [ "$found" = "ok" ]; then pass "$2 is whole"; else fail "$2 is damaged or cannot be read: $found"; fi
+    found="$(history_query "$1" "SELECT version_num FROM alembic_version")"
+    if [ "$found" = "$3" ]; then pass "$2 is at revision $3"; else fail "$2 is at revision '$found', expected '$3'"; fi
+    found="$(history_query "$1" "SELECT count(*) FROM history")"
+    if [ "${found:-0}" -ge "$4" ]; then pass "$2 has its $4 shots"; else fail "$2 has '$found' shots, there were $4"; fi
+    [ "${5:-}" = "with-note" ] || return 0
+    if [ "$(history_query "$1" "SELECT count(*) FROM bench_note")" = "1" ]; then
+        pass "$2 has what only the newer revision has a place for"
+    else
+        fail "$2 lost what only the newer revision has a place for"
+    fi
+}
+
+# expect-history <revision> <shots> [with-note]: the history database, and that
+# the running backend uses it: it answers 500 on one that does not fit.
+function cmd_expect_history() {
+    local deadline=$((SECONDS + STEP_WAIT)) total
+    sound_history "$HISTORY/history.sqlite" "the history database" "$@"
+    while :; do
+        api GET /api/v1/history/stats
+        [ "$api_code" != "200" ] && [ "$SECONDS" -lt "$deadline" ] || break
+        sleep "$POLL"
+    done
+    printf '%s' "$api_body" >"$TMP/history-stats.json"
+    total="$(js get "$TMP/history-stats.json" totalSavedShots)"
+    if [ "$api_code" = "200" ] && [ "${total:-0}" -ge "$2" ]; then
+        pass "the backend lists the shots"
+    else
+        fail "the backend does not list the $2 shots: HTTP $api_code, totalSavedShots '$total'"
+    fi
+}
+
+# expect-kept-copy none|<revision> <shots>: the copy of the history database
+# that a downgrade leaves, packed, and no other copy next to the database. The
+# packing follows the end of the transaction.
+function cmd_expect_kept_copy() {
+    local deadline=$((SECONDS + STEP_WAIT)) packed="$HISTORY/history.before-downgrade.sqlite.xz" left
+    while :; do
+        left="$(find "$HISTORY" -maxdepth 1 \( -name "history.update-*" -o -name "history.before-downgrade.*" \) ! -name "$(basename "$packed")" | tr '\n' ' ')"
+        if [ -z "$left" ] && { [ "$1" = "none" ] || [ -e "$packed" ]; }; then break; fi
+        [ "$SECONDS" -lt "$deadline" ] || break
+        sleep "$POLL"
+    done
+    if [ -z "$left" ]; then pass "no copy of the history database is left lying around"; else fail "left next to the history database: $left"; fi
+    if [ "$1" = "none" ]; then
+        if [ ! -e "$packed" ]; then pass "no copy of an older history database is kept"; else fail "a copy is kept that nothing needs: $packed"; fi
+        return 0
+    fi
+    if ! python3 -I -c 'import lzma, shutil, sys; shutil.copyfileobj(lzma.open(sys.argv[1]), open(sys.argv[2], "wb"))' "$packed" "$TMP/kept.sqlite" 2>/dev/null; then
+        fail "there is no packed copy of the history database of before ($packed), or it does not unpack"
+        return 0
+    fi
+    info "the copy of before takes $(wc -c <"$packed" | tr -d ' ') bytes, $(wc -c <"$TMP/kept.sqlite" | tr -d ' ') unpacked"
+    sound_history "$TMP/kept.sqlite" "the kept copy" "$1" "$2" with-note
+    rm -f "$TMP/kept.sqlite"
 }
 
 # expect-superseded <transaction id> <reason>
