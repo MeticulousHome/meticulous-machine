@@ -37,11 +37,13 @@ machine through a direct hawkBit assignment.
        --font ../meticulous-dial/src/assets/fonts/abc-diatype-regular.otf
    ```
 
-2. Keep this branch on top of `stable`, so the build scripts match the stable
-   components. Run the `Build image` workflow on it with `image` = `pause` and
-   leave `skip_emmc_upload_to_hawkbit` checked. `make-rootfs.sh` applies
-   `pause/apply-pause.sh` when the build channel is `pause`. The bundle is the
-   `emmc-bundle.raucb` artifact (`rauc_meticulous_emmc_pause_*.raucb`).
+2. Keep the `pause` branch on top of `stable`, so the build scripts match the
+   stable components. Run the `Build image` workflow on the `pause` branch (the
+   branch name is the image name) and leave `upload_emmc_to_hawkbit`
+   unchecked. `make-rootfs.sh` applies `pause/apply-pause.sh` when the build
+   channel is `pause`. On this branch the build pushes no tags to the component
+   repos and asks meticulous-integration for no image journeys. The bundle is
+   the `emmc-bundle.raucb` artifact (`rauc_meticulous_emmc_pause_*.raucb`).
 
 ## Deliver to one machine
 

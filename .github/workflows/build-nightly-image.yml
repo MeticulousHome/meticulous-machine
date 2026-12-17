@@ -65,7 +65,8 @@ jobs:
   tag-controlled-repos:
     name: Tag controlled component repos
     needs: build-image
-    if: ${{ needs.build-image.outputs.skipped != 'true' }}
+    # The pause image (pause/README.md) is a one-off for a single machine: no build tags in the component repos.
+    if: ${{ needs.build-image.outputs.skipped != 'true' && github.ref_name != 'pause' }}
     runs-on: ubuntu-24.04
     env:
       IMAGE: ${{ github.ref_name }}

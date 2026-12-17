@@ -107,6 +107,8 @@ jobs:
 
   journeys:
     name: Ask meticulous-integration for the image journeys
+    # The pause image never starts the backend, so its journeys could only fail.
+    if: ${{ inputs.image != 'pause' }}
     runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
