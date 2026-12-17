@@ -1,6 +1,6 @@
 #!/bin/bash
 # Throwaway bench image for app updates; never merged. Drop a line once its PR is in nightly.
-export BACKEND_BRANCH="feat/app-update-approval";               export BACKEND_REV="HEAD"   # backend #496 on #495 and #491
+export BACKEND_BRANCH="feat/db-downgrade-command";              export BACKEND_REV="HEAD"   # backend downgrade path on #496, #495 and #491
 export DIAL_BRANCH="fix/ready-before-notifications-nightly";    export DIAL_REV="HEAD"      # dial #685
 export WATCHER_BRANCH="feat/real-app-version";                  export WATCHER_REV="HEAD"   # watcher #21
 export WEB_APP_BRANCH="feat/real-app-version";                  export WEB_APP_REV="HEAD"   # web-ui #34
