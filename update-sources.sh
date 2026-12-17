@@ -47,10 +47,19 @@ function get_git_src() {
         target=${2}
     fi
 
-    git fetch --depth 2 ${repo_remote} --recurse-submodules ${target}
-    git checkout FETCH_HEAD -B ${2} -f --recurse-submodules
-    git reset --hard ${4}
-    git submodule update --init
+    if [ ${metadata_only} -eq 1 ]; then
+        # History and trees only: no file contents, no working tree, no
+        # submodules. Point the branch at the fetched commit without checking
+        # it out, since a checkout would download every file.
+        git fetch --depth 2 --filter=blob:none ${repo_remote} ${target}
+        git update-ref refs/heads/${2} "$(git rev-parse 'FETCH_HEAD^{commit}')"
+        git symbolic-ref HEAD refs/heads/${2}
+    else
+        git fetch --depth 2 ${repo_remote} --recurse-submodules ${target}
+        git checkout FETCH_HEAD -B ${2} -f --recurse-submodules
+        git reset --hard ${4}
+        git submodule update --init
+    fi
 
     {
         echo "Repository: $(basename ${3})"
@@ -61,7 +70,7 @@ function get_git_src() {
         git log -1 --pretty=format:"%h - %s (%cr) <%an>"
         echo
         echo "Modified files:"
-        git diff --name-only HEAD~1
+        git diff --name-only HEAD~1 HEAD
     } > repository-info.txt
 
     echo "Generated repository information at: $(pwd)/repository-info.txt"
@@ -145,9 +154,11 @@ function update_dial() {
     get_git_src ${DIAL_GIT} ${DIAL_BRANCH} \
         ${DIAL_SRC_DIR} ${DIAL_REV}
     # The Dial's package version counts the commits (qt/scripts/package-deb.sh).
-    pushd ${DIAL_SRC_DIR}
-    git fetch --unshallow || true
-    popd
+    if [ ${metadata_only} -eq 0 ]; then
+        pushd ${DIAL_SRC_DIR}
+        git fetch --unshallow || true
+        popd
+    fi
 }
 
 
@@ -161,9 +172,11 @@ function update_firmware() {
     echo "Cloning / Updating Firmware Repository"
     get_git_src ${FIRMWARE_GIT} ${FIRMWARE_BRANCH} \
         ${FIRMWARE_SRC_DIR} ${FIRMWARE_REV}
-    pushd ${FIRMWARE_SRC_DIR}
-    git fetch --unshallow
-    popd 
+    if [ ${metadata_only} -eq 0 ]; then
+        pushd ${FIRMWARE_SRC_DIR}
+        git fetch --unshallow
+        popd
+    fi
 }
 
 function update_plotter() {
@@ -247,6 +260,10 @@ Specific components can be fetched and updated by passing their names as options
 Available options:
     --all                           Checkout / Update All repositories except for the firmware
     --image [IMAGE]                 Checkout a specific image version / pinning
+    --metadata-only                 Fetch only commits and trees, without file contents
+                                    or a working tree (enough for generate-build-info.sh).
+                                    Meant for fresh directories: an existing checkout is
+                                    left out of sync with its branch.
 
     --install_ubuntu_dependencies   Install dependencies for Ubuntu
 
@@ -271,6 +288,7 @@ EOF
 
 any_selected=0
 all_selected=0
+metadata_only=0
 firmware_selected=0
 mobile_selected=0
 install_ubuntu_dependencies_selected=0
@@ -326,6 +344,7 @@ while [[ $# -gt 0 ]]; do
 
         # Enable all steps via special case
         --all) all_selected=1 ;;
+        --metadata-only) metadata_only=1 ;;
         *)
             echo "Invalid option: $arg"
             show_help

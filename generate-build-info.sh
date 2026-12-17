@@ -42,16 +42,22 @@ deepen_history_for_range() {
     local old_rev="$1"
     local new_rev="$2"
 
-    while ! git cat-file -e "${old_rev}^{commit}" 2>/dev/null; do
+    # Deepen only the history behind new_rev. A bare `git fetch --deepen`
+    # deepens every branch of the remote, which on linux-fika means hundreds
+    # of megabytes for a changelog that needs a handful of commits.
+    # GIT_NO_LAZY_FETCH keeps a partial clone (update-sources.sh
+    # --metadata-only) from fetching old_rev on its own, outside new_rev's
+    # history, which would hide that the history still has to be deepened.
+    while ! GIT_NO_LAZY_FETCH=1 git cat-file -e "${old_rev}^{commit}" 2>/dev/null; do
         [[ "$(git rev-parse --is-shallow-repository)" == "true" ]] || return 1
         echo "Fetching deeper history to find ${old_rev}..." >&2
-        git fetch --deepen=200 2>/dev/null || return 1
+        git fetch --deepen=200 origin "${new_rev}" 2>/dev/null || return 1
     done
 
     while [[ "$(git rev-parse --is-shallow-repository)" == "true" ]] &&
         range_has_shallow_boundary "$old_rev" "$new_rev"; do
         echo "Fetching deeper history to complete ${old_rev}..${new_rev}..." >&2
-        git fetch --deepen=200 2>/dev/null || return 1
+        git fetch --deepen=200 origin "${new_rev}" 2>/dev/null || return 1
     done
 }
 
@@ -117,7 +123,7 @@ for i in "${!COMPONENT_NAMES[@]}"; do
             git log -1 --pretty=format:"%h - %s (%cr) <%an>"
             echo
             echo "Modified files:"
-            git diff --name-only HEAD~1 2>/dev/null || echo "(shallow clone, no parent)"
+            git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "(shallow clone, no parent)"
         } > repository-info.txt
 
         # Copy into the report directory

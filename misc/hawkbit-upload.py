@@ -1332,8 +1332,51 @@ class HawkbitMgmtClient:
         dist_type: str = "os",
         os_bundle_name: str = None,
     ):
+        # This exact version may already be in hawkBit, e.g. published earlier with
+        # --distribution-only. Use it as it is: uploading it again would replace its
+        # artifact and then fail to create a distribution set that already exists.
+        existing_dist = next(
+            (
+                dist
+                for dist in self.get_distributionsets_by_name(distribution_name) or []
+                if str(dist.get("version")) == str(self.version)
+            ),
+            None,
+        )
+        if existing_dist and os_bundle_name is not None:
+            module = next(
+                (
+                    mod
+                    for mod in existing_dist.get("modules", [])
+                    if mod.get("name") == softwaremodule_name
+                ),
+                None,
+            )
+            artifacts = (
+                self.get(f"softwaremodules/{module['id']}/artifacts")
+                if module and not module.get("deleted")
+                else []
+            )
+            if not artifacts:
+                print(
+                    f"Distribution set '{distribution_name}' version {self.version} "
+                    f"(id={existing_dist['id']}) already exists but its software module "
+                    "has no artifact. Delete that distribution set in hawkBit and run "
+                    "this again."
+                )
+                return None, None, None
+            print(
+                f"Distribution set '{distribution_name}' version {self.version} already "
+                f"exists as id={existing_dist['id']} with its artifact. Using it as it is."
+            )
+            self.id["newDistributionset"] = existing_dist["id"]
+            self.id["newSoftwaremodule"] = module["id"]
+            self.id["artifact"] = artifacts[0]["id"]
+            return existing_dist["id"], module["id"], str(artifacts[0]["id"])
+
         # Create the corresponding software "OS" Module
         new_module_id = self.push_new_os_softwaremodule(softwaremodule_name)
+        module_created_here = self.id.get("newSoftwaremodule") == new_module_id
 
         # define the corresponding data for the distribution set
         modules_list = [new_module_id]
@@ -1364,15 +1407,18 @@ class HawkbitMgmtClient:
             self.id["newDistributionset"] = response[0]["id"]
             return (
                 self.id["newDistributionset"],
-                self.id["newSoftwaremodule"],
+                new_module_id,
                 str(new_artifact_id),
             )
         except Exception as e:
-            # in case the upload of the arftifact fails, delete the software module
             print(
-                f"Error uploading the artifact {os.path.basename(os_bundle_name)} for module {software_module_name}, deleting module"
+                f"Error publishing {os.path.basename(os_bundle_name)} for module {softwaremodule_name}: {e}"
             )
-            self.delete_softwaremodule(new_module_id)
+            # Only clean up a module this call created. One that was already there may
+            # belong to a distribution set, and deleting it would break that set.
+            if module_created_here:
+                print(f"Deleting software module {new_module_id}")
+                self.delete_softwaremodule(new_module_id)
             return None, None, None
 
     def purge_distributionsets(self, distributionset_ids: list):
@@ -1692,6 +1738,15 @@ if __name__ == "__main__":
         help="Print planned Hawkbit changes without creating, updating, deleting, uploading, assigning, or cancelling anything.",
     )
     parser.add_argument(
+        "--distribution-only",
+        action="store_true",
+        help=(
+            "Only publish the bundle as a distribution set. No rollout, target filter or "
+            "auto-assignment is created or changed and no action is cancelled, so no machine "
+            "receives the image until someone assigns it by hand."
+        ),
+    )
+    parser.add_argument(
         "--rollout-manager-url",
         help=(
             "Base URL of the Rollout Manager admin API. Defaults to the /rollout-manager "
@@ -1764,6 +1819,15 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"error purging distribution sets: {e}")
         print("please remove the distributions manually")
+    if args.distribution_only:
+        prefix = "[DRY RUN] Would leave" if args.dry_run else "Leaving"
+        print(
+            f"\n{prefix} rollouts, target filters and auto-assignment of channel "
+            f"'{args.channel}' untouched (--distribution-only). Assign "
+            f"'{distribution_name}' version '{args.version}' to a target by hand."
+        )
+        exit(0)
+
     # Fetch all existing rollouts
     print("\nFetching existing rollouts...")
     existing_rollouts = client.getAllRollouts() or []
