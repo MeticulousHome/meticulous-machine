@@ -10,6 +10,14 @@ changed, checks the machine, and either commits the release or puts the
 previous one back. Every step is written to a journal before it starts, so the
 next run picks up after a power cut wherever it happened.
 
+A backend runs on one revision of the shot database. Only the newer of two
+backends can convert it between theirs, so a release with an older one has the
+installed backend take the database down before dpkg replaces it. One with a
+newer backend needs nothing: that converts the database when it starts. Either
+way a copy of the database is kept until the release is committed or taken
+back, and after a downgrade longer: it alone still has what the older revision
+has no place for.
+
 Two copies of this file take part. The one in the root filesystem is the
 launcher: it takes the locks, reads the journal, counts the attempts and
 watches over the work. The work itself is done by the copy the bundle brought,
@@ -153,6 +161,13 @@ BAD_LIMIT = 2
 NIGHTLY_SKIP_YOUNGER = 600
 DB_TRIES = 3
 DB_TIMEOUT = 10
+DB_MIGRATE_TIMEOUT = 120
+# The copy, what SQLite writes beside the database while it is converted or put
+# back, and the copy packed next to the plain one: each up to its size.
+DB_ROOM = 3
+# xz finds the most with a window as large as the file, and needs eleven times
+# the window in memory.
+PACK_WINDOW = 16 << 20
 ROOT_HEADROOM = 64 << 20
 USER_HEADROOM = 33 << 20
 
@@ -197,6 +212,11 @@ class LockTimeout(Exception):
 
 class DbBusy(Exception):
     """The history database stayed locked: its revision is not known now."""
+
+
+class DbError(Exception):
+    """The history database could not be copied, converted or put back. It is
+    as it was before."""
 
 
 class Degraded(Exception):
@@ -412,6 +432,7 @@ class Paths:
         self.base_lock = self.base_dir / "app-lock.json"
         self.firmware_bin = at("/opt/meticulous-firmware/esp32-s3/firmware.bin")
         self.crash_reporter = at("/opt/meticulous-crash-reporter")
+        self.backend_binary = at("/usr/bin/meticulous-backend")
         self.dial_binary = at("/usr/bin/meticulous-dial-qt")
         self.tool = at("/usr/local/bin/meticulous-app-update")
         self.smoke_report = at("/usr/local/bin/meticulous-smoke-report")
@@ -426,6 +447,9 @@ class Paths:
         self.booted = self.tree / "booted.json"
         self.hawkbit_bundle = self.user / "bundleVerify.raucb"
         self.history_db = self.user / "history" / "history.sqlite"
+        # Next to the database, so that a factory reset takes them as well.
+        self.kept_copy = self.history_db.with_name("history.before-downgrade.sqlite")
+        self.packed_copy = self.history_db.with_name("history.before-downgrade.sqlite.xz")
         self.run_dir = at("/run/meticulous-app-update")
         self.apply_lock = self.run_dir / "apply.lock"
         self.journal_lock = self.run_dir / "journal.lock"
@@ -1210,6 +1234,13 @@ def wait_for_boot_restart():
         sleep(POLL)
 
 
+def logged(database):
+    """Whether a database has a write-ahead log with something in it."""
+    with contextlib.suppress(OSError):
+        return database.with_name(database.name + "-wal").stat().st_size > 0
+    return False
+
+
 def db_revision(paths):
     """The revision the shot history database is at. None when there is no
     database to speak of: the backend then creates one at its own revision.
@@ -1245,9 +1276,11 @@ def db_revision(paths):
             kind = kind_of(error)
             if kind == "open":
                 # A database in WAL mode that nobody has open cannot be read
-                # read-only; it can as a file nobody writes.
+                # read-only; it can as a file nobody writes. That overlooks
+                # what a power cut left in the write-ahead log, such as a whole
+                # conversion: with one, SQLite has to take it in first.
                 try:
-                    return query(uri + "&immutable=1")
+                    return query(uri[:-2] + "rw" if logged(path) else uri + "&immutable=1")
                 except sqlite3.Error as second:
                     kind = kind_of(second)
                     if kind == "open" and not path.is_file():
@@ -1260,6 +1293,223 @@ def db_revision(paths):
                     detail="db_unreadable",
                 ) from error
     raise DbBusy()
+
+
+# Every revision a backend's package knows, oldest first. Only packages whose
+# backend has the command `migrate-db` state it.
+DB_CHAIN = "Meticulous-Db-Revisions"
+
+
+def chain_of(text):
+    chain = str(text or "").split()
+    sound = all(DB_REVISION_RE.match(revision) for revision in chain) and len(set(chain)) == len(chain)
+    return chain if sound else []
+
+
+def deb_chain(deb):
+    """The database revisions the backend in a package file knows; none when
+    the package does not say."""
+    try:
+        return chain_of(deb_fields(deb, [DB_CHAIN]).get(DB_CHAIN))
+    except OSError:
+        return []
+
+
+def installed_chain():
+    """The database revisions the installed backend knows."""
+    done = sh(["dpkg-query", "-W", f"-f=${{db:Status-Abbrev}}\\t${{{DB_CHAIN}}}\\n", BACKEND], timeout=60)
+    status, _separator, chain = done.out.strip("\n").partition("\t")
+    return chain_of(chain) if done.ok and status == "ii " else []
+
+
+def precedes(chain, older, newer):
+    return older in chain and newer in chain and chain.index(older) < chain.index(newer)
+
+
+def reads(chain, required, revision):
+    """Whether a backend that needs the database at `required` runs on one at
+    `revision`: between revisions it knows it converts the database itself
+    when it starts."""
+    return revision == required or (required in chain and revision in chain)
+
+
+def database_move(current, target, incoming, installed):
+    """How the database gets from one revision to another when a backend
+    replaces the installed one, from the revisions each of them knows. "up":
+    the incoming one converts it when it starts. "down": the installed one has
+    to, before it is gone. None when neither knows how."""
+    if precedes(incoming, current, target):
+        return "up"
+    if precedes(installed, target, current):
+        return "down"
+    return None
+
+
+def open_database(path, options):
+    import sqlite3
+
+    uri = "file:" + urllib.parse.quote(str(path)) + "?" + options
+    return sqlite3.connect(uri, uri=True, timeout=DB_TIMEOUT, isolation_level=None)
+
+
+@contextlib.contextmanager
+def database_errors(doing):
+    """SQLite's errors and the disk's, as the one kind the callers handle."""
+    import sqlite3
+
+    try:
+        yield
+    except (sqlite3.Error, OSError) as error:
+        raise DbError(f"{doing}: {error}") from error
+
+
+def copy_revision(path):
+    """The revision of a copy of the database; None when there is no copy."""
+    if not path.is_file():
+        return None
+    with database_errors(f"{path.name} cannot be read"):
+        with contextlib.closing(open_database(path, "mode=ro&immutable=1")) as connection:
+            return connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+
+
+def copy_database(paths, target):
+    """Write a copy of the history database to `target`, whole or not at all.
+    SQLite copies it, so it has what is still in the write-ahead log."""
+    temporary = target.with_name(target.name + ".tmp")
+    with database_errors("the shot database cannot be copied"):
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            fs_unlink(temporary.with_name(temporary.name + suffix))
+        checkpoint(f"copy {target}")
+        with contextlib.closing(open_database(paths.history_db, "mode=rw")) as source, \
+                contextlib.closing(open_database(temporary, "mode=rwc")) as copied:
+            source.backup(copied)
+            copied.execute("PRAGMA journal_mode=DELETE").fetchall()  # one file, with nothing beside it
+            damage = copied.execute("PRAGMA quick_check").fetchall()
+        if damage != [("ok",)]:
+            raise OSError(errno.EIO, f"it is damaged: {damage[0][0]}")
+        os.chmod(temporary, 0o600)
+        with open(temporary, "rb") as file:
+            os.fsync(file.fileno())
+        fs_replace(temporary, target)
+        fsync_dir(target.parent)
+
+
+def restore_database(paths, source):
+    """Put a copy back as the history database. One SQLite transaction: a
+    power cut leaves the database of before or the copy. It fails while
+    anything else has the database open."""
+    with database_errors("the copy of the shot database cannot be put back"):
+        checkpoint(f"restore {paths.history_db}")
+        with contextlib.closing(open_database(source, "mode=ro&immutable=1")) as copied, \
+                contextlib.closing(open_database(paths.history_db, "mode=rw")) as database:
+            database.execute("PRAGMA locking_mode=EXCLUSIVE").fetchall()
+            database.execute("PRAGMA synchronous=EXTRA")
+            database.execute("BEGIN EXCLUSIVE")
+            database.execute("COMMIT")
+            copied.backup(database)
+
+
+def migrate_database(paths, revision):
+    """Have the installed backend convert the history database. It does so in
+    one transaction, and not while anything else has the database open."""
+    done = sh(
+        [paths.backend_binary, "migrate-db", revision], timeout=DB_MIGRATE_TIMEOUT,
+        env={"HISTORY_PATH": str(paths.history_db.parent)},
+    )
+    if not done.ok:
+        why = (done.err.strip().splitlines() or [f"exit code {done.code}"])[-1][-300:]
+        raise DbError(f"the installed backend did not convert it to {revision}: {why}")
+    found = db_revision(paths)
+    if found != revision:
+        raise DbError(f"it is at {found} after the installed backend converted it to {revision}")
+
+
+def update_copy(paths, slot, tx_id):
+    """Where a transaction keeps its copy of the database. Both slots share the
+    database and its folder, each with transactions of its own."""
+    return paths.history_db.with_name(f"history.update-{slot}-{tx_id}.sqlite")
+
+
+def update_copies(paths, slot):
+    """The copies a slot's transactions made, and what one left half written."""
+    prefix = f"history.update-{slot}-"
+    return [entry for entry in entries(paths.history_db.parent) if entry.name.startswith(prefix)]
+
+
+def packing(paths):
+    return paths.packed_copy.with_name(paths.packed_copy.name + ".tmp")
+
+
+def keep_copy(paths, source):
+    """Keep the copy of before a downgrade, in place of an older one."""
+    fs_replace(source, paths.kept_copy)
+    fs_unlink(paths.packed_copy)
+    fsync_dir(paths.kept_copy.parent)
+
+
+def drop_copies(paths, slot, named=()):
+    """Clear away the copies of transactions the journal does not know. Only
+    a lost journal leaves a whole one, and that may be all there is of what a
+    conversion dropped: it is kept as after a downgrade."""
+    known = {update_copy(paths, slot, tx_id) for tx_id in named}
+    for entry in update_copies(paths, slot):
+        if entry in known:
+            continue
+        if entry.suffix == ".sqlite":
+            keep_copy(paths, entry)
+        else:
+            remove(entry)
+
+
+def forget_copy(paths):
+    for path in (paths.kept_copy, paths.packed_copy, packing(paths)):
+        fs_unlink(path)
+
+
+def pack_copy(paths):
+    """Compress the kept copy as far as xz goes. It takes a while on the
+    machine, so it happens once the release is committed and the apps run; a
+    copy that could not be packed stays as it is until the next run."""
+    temporary = packing(paths)
+    nice = None
+    try:
+        import lzma
+
+        with contextlib.suppress(OSError):
+            nice = os.getpriority(os.PRIO_PROCESS, 0)
+            os.setpriority(os.PRIO_PROCESS, 0, 19)
+        size = paths.kept_copy.stat().st_size
+        # Text with few numbers in it: literals go by the character before.
+        filters = [{
+            "id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME,
+            "dict_size": min(max(size, 1 << 16), PACK_WINDOW), "lc": 4, "lp": 0, "pb": 0,
+        }]
+        checkpoint(f"pack {paths.kept_copy}")
+        with open(paths.kept_copy, "rb") as plain, \
+                lzma.open(temporary, "wb", check=lzma.CHECK_SHA256, filters=filters) as packed:
+            shutil.copyfileobj(plain, packed, 1 << 20)
+        with open(temporary, "rb") as file:
+            os.fsync(file.fileno())
+        digest = hashlib.sha256()
+        with lzma.open(temporary, "rb") as packed:
+            for chunk in iter(lambda: packed.read(1 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != sha256_file(paths.kept_copy):
+            raise OSError(errno.EIO, "it does not unpack to the same file")
+        os.chmod(temporary, 0o600)
+        packed_size = temporary.stat().st_size
+        fs_replace(temporary, paths.packed_copy)
+        fsync_dir(paths.packed_copy.parent)
+        fs_unlink(paths.kept_copy)
+        say(f"the shot database of before the downgrade is kept, packed from {size} to {packed_size} bytes")
+    except Exception as error:
+        say(f"the kept copy of the shot database stays unpacked: {error!r}")
+        with contextlib.suppress(OSError):
+            fs_unlink(temporary)
+    finally:
+        if nice is not None:
+            with contextlib.suppress(OSError):
+                os.setpriority(os.PRIO_PROCESS, 0, nice)
 
 
 def smoke_run(paths, result_file):
@@ -1672,6 +1922,10 @@ def restore_after_loss(paths, slot, record):
     record["seq"] += 1
     lock_id = lock_id_of(lock)
     tx = new_transaction(f"{record['seq']}-{lock_id[:12]}", lock_id, "recovery", lock, None, None)
+    copies = [entry for entry in update_copies(paths, slot) if entry.suffix == ".sqlite"]
+    if copies:
+        # The lost transaction had a copy of the database: it is this one's now.
+        fs_replace(max(copies, key=lambda entry: entry.stat().st_mtime), update_copy(paths, slot, tx["id"]))
     release = lock["release"]["version"]
     tx.update(
         state="rolling_back", step="install", plan=[],
@@ -1680,7 +1934,7 @@ def restore_after_loss(paths, slot, record):
             "target": target, "fallback": "base" if target == "from" else None, "tried": [],
             "release": release, "plan": plan,
         },
-        db={"current": None, "target": None, "migration": "none"},
+        db={"current": None, "target": None, "migration": "none", "moved": bool(copies)},
         firmware={
             "changed": False, "pinned": pins[FIRMWARE]["version"], "flashing_disabled": None,
             "reported": None, "result": None,
@@ -1963,6 +2217,7 @@ def cleanup(ctx, record):
         if entry.name not in named:
             remove(entry)
     clear_incoming(ctx.folder)
+    drop_copies(ctx.paths, ctx.slot, named)
 
 
 def reset_slot(ctx):
@@ -1985,6 +2240,7 @@ def reset_slot(ctx):
     for name in ("tx", "cache"):
         fs_rmtree(journal.folder / name)
     clear_incoming(journal.folder)
+    drop_copies(ctx.paths, ctx.slot)
     if any(gone):
         ctx.event("superseded")
     say("this slot holds a new system: what was kept for the previous one is dropped")
@@ -2135,28 +2391,36 @@ def rollback_entries(paths, folders, packages, pins):
     return plan
 
 
-def rollback_choice(paths, folders, installs, to_apps, committed, base, db_current, db_known):
+def rollback_choice(paths, folders, installs, to_apps, committed, base, db_current, db_known, chains=()):
     """What to put back when the release fails, decided before anything
     changes: the committed release first, the image's own release second.
     `db_known` is None when nobody could ask the database and the question
-    comes again before the install."""
+    comes again before the install. `chains` are the database revisions known
+    to the backends that can be installed when the second one is needed."""
 
-    def allowed(pins):
-        # A backend only runs on the database revision it was built for, and
-        # nothing here can take the database to another one.
+    def allowed(pins, plan, alone):
+        # The way back leads to the database of before the update, whether the
+        # release converts it or not: the backend put back must run on that.
         if same_file(pins[BACKEND], to_apps[BACKEND]) or db_known is None:
             return True
-        return db_known and (db_current is None or pins[BACKEND].get("db_revision") == db_current)
+        if not db_known:
+            return False
+        required = pins[BACKEND].get("db_revision")
+        if db_current is None or reads(plan_chain(plan), required, db_current):
+            return True
+        # An older one can have the database taken down for it, by a backend
+        # that may then be half installed: good for a second way back only.
+        return not alone and any(precedes(chain, required, db_current) for chain in chains)
 
     options = []
     if committed is not None:
         pins = pins_of(committed)
-        plan = rollback_entries(paths, folders, installs, pins) if allowed(pins) else None
-        if plan is not None:
+        plan = rollback_entries(paths, folders, installs, pins)
+        if plan is not None and allowed(pins, plan, alone=True):
             options.append(("from", committed["release"]["version"], plan))
     pins = pins_of(base)
-    plan = rollback_entries(paths, [], APPS, pins) if allowed(pins) else None
-    if plan is not None:
+    plan = rollback_entries(paths, [], APPS, pins)
+    if plan is not None and allowed(pins, plan, alone=not options):
         options.append(("base", base["release"]["version"], plan))
     if not options:
         raise Refusal(
@@ -2168,6 +2432,33 @@ def rollback_choice(paths, folders, installs, to_apps, committed, base, db_curre
         "target": target, "fallback": "base" if target == "from" and len(options) > 1 else None,
         "tried": [], "release": release, "plan": plan,
     }
+
+
+def plan_chain(plan):
+    """The database revisions known to the backend a plan installs."""
+    for entry in plan:
+        if entry["package"] == BACKEND and entry.get("file"):
+            return deb_chain(entry["file"])
+    return []
+
+
+def launcher_api(paths):
+    """What the copy of this tool in the root filesystem says it can do."""
+    done = sh([PYTHON, "-I", str(paths.tool), "api"], timeout=30)
+    try:
+        answer = json.loads(done.out) if done.ok else {}
+    except ValueError:
+        answer = {}
+    return answer if isinstance(answer, dict) else {}
+
+
+def database_room(paths):
+    """What converting the database takes on the data partition."""
+    size = 0
+    for path in (paths.history_db, paths.history_db.with_name(paths.history_db.name + "-wal")):
+        with contextlib.suppress(OSError):
+            size += path.stat().st_size
+    return DB_ROOM * size
 
 
 def check_space(paths, copy_bytes, install_bytes):
@@ -2216,16 +2507,30 @@ def assess(paths, slot, to_apps, payload, rollback_dir, info, db_wait=True, copy
     info["db"] = {"current": current, "target": target, "migration": "none"}
     if not known:
         info["db"]["busy"] = True
+    chains = (plan_chain(plan), installed_chain()) if BACKEND in installs else ()
     if BACKEND in installs and known and current is not None and target != current:
-        raise Refusal(
-            "db_revision",
-            "This update needs another version of the shot database than the machine has, and cannot be installed yet.",
-            detail="db_mismatch",
-        )
+        move = database_move(current, target, *chains)
+        if move is None:
+            raise Refusal(
+                "db_revision",
+                "This update needs another version of the shot database than the machine has, and neither its "
+                "backend nor the installed one can convert it.",
+                detail="db_mismatch",
+            )
+        # The launcher ends the transaction when the release's installer
+        # cannot, and then has to bring the database back.
+        if launcher_api(paths).get("db_migration") is not True:
+            raise Refusal(
+                "db_revision",
+                "This update converts the shot database, and this machine's system is too old to undo that.",
+                detail="db_launcher",
+            )
+        info["db"]["migration"] = move
+        copy_bytes += database_room(paths)
 
     folders = [folder for folder in (rollback_dir, cache) if folder is not None]
     info["rollback"] = rollback_choice(
-        paths, folders, installs, to_apps, committed, base, current, known or (None if not db_wait else False),
+        paths, folders, installs, to_apps, committed, base, current, known or (None if not db_wait else False), chains,
     )
 
     try:
@@ -2440,6 +2745,9 @@ class Stage:
             for entry in plan:
                 where = f" ({entry['file']})" if entry["file"] else ""
                 say(f"plan: {entry['package']} {entry['action']} from {entry['source']}{where}")
+            db = info["db"]
+            if db["migration"] != "none":
+                say(f"plan: the shot database goes {db['migration']} from {db['current']} to {db['target']}")
             say(f"plan: on failure back to {info['rollback']['target']} ({info['rollback']['release']})")
             return "ok", f"Release {self.release} can be staged. Nothing was changed."
 
@@ -2450,11 +2758,7 @@ class Stage:
     def check_launcher(self):
         """The installed copy of this tool starts this one later, and must speak
         the same protocol."""
-        done = sh([PYTHON, "-I", str(self.paths.tool), "api"], timeout=30)
-        try:
-            speaks = json.loads(done.out)["installer_api"] if done.ok else []
-        except (ValueError, KeyError, TypeError):
-            speaks = []
+        speaks = launcher_api(self.paths).get("installer_api")
         if not isinstance(speaks, list) or INSTALLER_API not in speaks:
             raise Refusal(
                 "not_capable",
@@ -2636,15 +2940,6 @@ class Stage:
 # ---------------------------------------------------------------------------
 
 
-def migrate_database(tx, direction):
-    """Where a later version takes the shot database to the revision the other
-    backend needs: forward before the outgoing backend is replaced, back before
-    the incoming one is. This version installs no release that needs it."""
-    migration = (tx.get("db") or {}).get("migration", "none")
-    if migration != "none":
-        raise RuntimeError(f"this installer cannot migrate the database ({direction}: {migration})")
-
-
 _FAULT = re.compile(r"^(exit|hang)@([a-z_]+):([a-z_]+)$")
 
 
@@ -2717,7 +3012,20 @@ class Engine:
         fault_hook(self.ctx, state, step)
         if state != "rolling_back" and before != (state, step) and self.journal.degraded:
             # The step is on record, on the root filesystem, and not begun.
-            raise Degraded(clean=before in (("applying", "prepare"), ("applying", "migrate")))
+            raise Degraded(clean=self.unchanged(*before))
+
+    def converts(self):
+        """Whether the release needs the shot database at another revision."""
+        return (self.tx.get("db") or {}).get("migration", "none") != "none"
+
+    def unchanged(self, state=None, step=None):
+        """Whether the transaction had changed nothing on the machine when the
+        journal said so: where it is now unless told otherwise. There is
+        something to the step `migrate` only when the release converts the
+        database."""
+        if state is None:
+            state, step = self.tx.get("state"), self.tx.get("step")
+        return state == "applying" and (step == "prepare" or (step == "migrate" and not self.converts()))
 
     def finish(self, state, error=None, holder="active"):
         """End the transaction: it goes to the history, its folder goes away."""
@@ -2728,6 +3036,7 @@ class Engine:
         tx.setdefault("times", {})["finished"] = clock()
         if state == "failed":
             tx["observed_final"] = dict(dpkg_observed(), firmware_file=firmware_bin_version(self.paths.firmware_bin))
+        self.end_copy(state)
         with self.journal.locked():
             record = self.journal.read()
             if (record[holder] or {}).get("id") != tx["id"]:
@@ -2831,11 +3140,11 @@ class Engine:
 
     def _conclude(self, error):
         tx = self.tx
-        state, step = tx.get("state"), tx.get("step")
+        state = tx.get("state")
         if state == "staged":
             tx["trigger"] = tx.get("trigger") or self.ctx.trigger
             return self.finish("refused", error, holder="staged")
-        if state == "applying" and step in ("prepare", "migrate"):
+        if self.unchanged():
             return self.finish("refused", error)
         if state == "committing":
             # The verdict was passed; what is left is bookkeeping.
@@ -2861,7 +3170,7 @@ class Engine:
             if self.rollback_ready() and self.next_target():
                 return self.rollback_install(recovering=False)
             return self.finish("failed", self.rollback_failed())
-        if state == "applying" and step in ("prepare", "migrate"):
+        if self.unchanged():
             return self.finish("refused", make_error(
                 "installer_error", "The update's installer failed, so the update was not installed.",
                 detail="attempts",
@@ -2880,10 +3189,10 @@ class Engine:
         state, step = tx.get("state"), tx.get("step")
         forward = state in ("applying", "verifying")
         if forward and self.journal.degraded:
-            raise Degraded(clean=step in ("prepare", "migrate") and state == "applying")
-        if state == "applying" and step in ("prepare", "migrate"):
-            return self.prepare(claimed=True)  # nothing was changed: look at the machine again
-        if state == "applying" and step == "install":
+            raise Degraded(clean=self.unchanged())
+        if self.unchanged():
+            return self.prepare(claimed=True)  # look at the machine again
+        if state == "applying" and step in ("migrate", "install"):
             return self.install(recovering=True)
         if forward and isinstance(tx.get("plan"), list) and (step == "start" or state == "verifying"):
             pins = {package: tx["to"]["apps"][package] for package in install_names(tx["plan"])}
@@ -3048,7 +3357,6 @@ class Engine:
         if not installs:
             return self.commit()  # the same packages under another release name
         self.enter("applying", "migrate")
-        migrate_database(tx, "forward")
         return self.install(recovering=False)
 
     def link_rollback(self):
@@ -3112,11 +3420,14 @@ class Engine:
                 return done
             sleep(DPKG_LOCK_RETRY)
 
-    def install_set(self, plan, pins, folders, proof, recovering):
+    def install_set(self, plan, pins, folders, proof, recovering, database=None):
         """Have dpkg bring the planned packages to their pins. True when they
         all are, False when not (`problem` says why), LEAVE when this is not
         the moment. `proof(package)` says whether finding a package at its
-        pin shows that an earlier run of this very step put it there."""
+        pin shows that an earlier run of this very step put it there.
+        `database(deb)` is called with the backend down, right before dpkg
+        replaces it by the one in that package: whatever an earlier run or a
+        backend that ran since left the database at, it fits then."""
         paths = self.paths
         packages = install_names(plan)
         by_package = {entry["package"]: entry for entry in plan}
@@ -3166,6 +3477,10 @@ class Engine:
                     say("the app units could not be masked: the Dial may restart early")
                 if stop:
                     sh(["systemctl", "stop", BACKEND_UNIT], timeout=120)
+                if database is not None and BACKEND in todo:
+                    database(files[todo.index(BACKEND)])
+                if self.tx["step"] == "migrate":
+                    self.enter(self.tx["state"], "install")
                 say("dpkg installs " + ", ".join(f"{package} {pins[package]['version']}" for package in todo))
                 done = self.dpkg(files)
                 if not done.ok:
@@ -3194,13 +3509,19 @@ class Engine:
 
     def install(self, recovering):
         tx = self.tx
-        self.enter("applying", "install")
+        if not self.converts():
+            self.enter("applying", "install")
+        elif recovering:
+            self.enter("applying", "migrate")  # whatever ran since may have converted it back
         before = tx.get("observed") or {}
-        outcome = self.install_set(
-            tx["plan"], tx["to"]["apps"], [self.tx_dir / "debs", self.cache, self.paths.base_dir],
-            lambda package: (before.get(package) or {}).get("version") != tx["to"]["apps"][package]["version"],
-            recovering,
-        )
+        try:
+            outcome = self.install_set(
+                tx["plan"], tx["to"]["apps"], [self.tx_dir / "debs", self.cache, self.paths.base_dir],
+                lambda package: (before.get(package) or {}).get("version") != tx["to"]["apps"][package]["version"],
+                recovering, self.database_forward if self.converts() else None,
+            )
+        except (DbError, DbBusy, Refusal) as error:
+            return self.database_failed(error, recovering)
         if outcome is LEAVE:
             return LEAVE
         if not outcome:
@@ -3211,6 +3532,162 @@ class Engine:
         if self.boot:
             return self.hand_off("verifying", "firmware")
         return self.start_and_verify()
+
+    # -- the shot database ---------------------------------------------------
+
+    def database_forward(self, deb):
+        """Bring the database to where the release's backend, the one in the
+        package, takes it from there. Until the copy is complete and recorded,
+        nothing is converted."""
+        tx, paths = self.tx, self.paths
+        db, target = tx["db"], tx["to"]["apps"][BACKEND].get("db_revision")
+        mine = update_copy(paths, self.ctx.slot, tx["id"])
+        current = db_revision(paths)
+        if current is None:
+            return
+        if current == target:
+            # Converted by an earlier run, which may not have got to record it.
+            db["moved"] = db["migration"] == "down" and mine.is_file()
+            return
+        move = database_move(current, target, deb_chain(deb), installed_chain())
+        if move is None:
+            raise DbError(f"nothing on the machine takes it from {current} to {target}")
+        if db.get("moved") and mine.is_file():
+            # An earlier run had taken it down, and the installed backend ran
+            # again since and took it back up: without what the older revision
+            # has no place for, which only that run's copy still has. Keep it,
+            # and copy the database as it is now for the way back.
+            keep_copy(paths, mine)
+            db["kept"] = True
+        copy_database(paths, mine)
+        db["moved"] = move == "down"
+        self.save()
+        if move == "down":
+            say(f"the installed backend converts the shot database from {current} to {target}")
+            migrate_database(paths, target)
+
+    def database_failed(self, error, recovering):
+        """The database could not be converted for the release."""
+        say(f"the shot database cannot be converted: {error}")
+        tx = self.tx
+        problem = make_error(
+            "db_revision", "The shot database could not be converted for the update, so the update was not installed.",
+            detail="db_conversion", step=f"{tx['state']}:{tx['step']}",
+        )
+        if not recovering:
+            # dpkg has not run, and a conversion is whole or not at all.
+            with contextlib.suppress(DbBusy, Refusal):
+                if db_revision(self.paths) == tx["db"]["current"]:
+                    tx["db"]["moved"] = False
+                    return self.finish("refused", problem)
+        return self.rollback(problem)
+
+    def database_back(self, deb):
+        """Bring the database to where the backend that is put back, the one
+        in the package, can use it. A failure stops nothing: the machine is
+        better off with the backend of before on a database it has trouble
+        with than with a release that does not work, and what is in the
+        database stays there for a later release."""
+        rollback = self.tx["rollback"]
+        rollback.pop("database", None)
+        try:
+            self.take_database_back(deb)
+        except (DbError, DbBusy, Refusal) as error:
+            say(f"the shot database does not fit release {rollback.get('release')}: {error}")
+            rollback["database"] = "failed"
+
+    def take_database_back(self, deb):
+        tx, paths = self.tx, self.paths
+        db = tx.get("db") or {}
+        required, chain = self.rollback_pins()[BACKEND].get("db_revision"), deb_chain(deb)
+        # What ran before the update goes back to the database it ran on.
+        before = db.get("current") if tx["rollback"].get("target") == "from" else None
+        current = db_revision(paths)
+        if current is None:
+            return
+
+        def fits(revision):
+            return revision == before or reads(chain, required, revision)
+
+        def put_back():
+            say(f"putting the shot database of before the update back ({copied}, it is at {current})")
+            restore_database(paths, mine)
+            db["moved"] = False
+            self.save()
+
+        mine = update_copy(paths, self.ctx.slot, tx["id"])
+        try:
+            copied = copy_revision(mine)
+        except DbError as error:
+            say(str(error))
+            copied = None
+        usable = copied is not None and fits(copied)
+        if usable and precedes(chain, current, copied):
+            # It was taken down for the release. The backend of before would
+            # take it up again, but only the copy has everything it had.
+            try:
+                return put_back()
+            except DbError as error:
+                say(str(error))
+        if fits(current):
+            return
+        wanted = before or required
+        if {current, wanted} <= set(installed_chain()):
+            if copied is None:
+                copy_database(paths, mine)
+            if copied != wanted:
+                # Back to the image's release, older than the one that ran
+                # before: a downgrade as well, and the copy is kept after it.
+                db["moved"] = True
+                self.save()
+            # Converting it back, unlike the copy, keeps what was recorded since.
+            try:
+                say(f"the installed backend converts the shot database back from {current} to {wanted}")
+                return migrate_database(paths, wanted)
+            except DbError as error:
+                say(str(error))
+        if not usable:
+            raise DbError(f"nothing on the machine takes it from {current} to {wanted}")
+        put_back()
+
+    def database_problem(self):
+        """Why the release does not pass, when its backend did not get the
+        database to the revision it needs. The backend only logs that and runs
+        on, with a database its queries do not fit."""
+        tx = self.tx
+        came_from = ((tx.get("from") or {}).get("apps") or {}).get(BACKEND) or {}
+        if not self.converts() or came_from.get("db_revision") != tx["db"]["current"]:
+            return None  # the backend of before had not got it to its own revision either
+        target = tx["to"]["apps"][BACKEND].get("db_revision")
+        deadline = monotonic() + APP_CHECK_WAIT
+        while True:
+            try:
+                found = db_revision(self.paths)
+            except (DbBusy, Refusal):
+                found = "unreadable"
+            if found in (None, target):
+                return None
+            if monotonic() >= deadline:
+                say(f"the shot database is at {found}, the release's backend needs {target}")
+                return make_error(
+                    "db_revision", "The update could not convert the shot database.", detail="db_not_converted",
+                )
+            sleep(POLL)
+
+    def end_copy(self, state):
+        """What becomes of the copy of the database as the transaction ends.
+        After a downgrade it is kept, for it alone has what the older revision
+        has no place for, until the next release is installed."""
+        paths, db = self.paths, self.tx.get("db") or {}
+        mine = update_copy(paths, self.ctx.slot, self.tx["id"])
+        try:
+            if state == "applied" and not db.get("moved"):
+                forget_copy(paths)
+            if mine.is_file() and (db.get("moved") or state == "failed") and not db.get("kept"):
+                keep_copy(paths, mine)
+            fs_unlink(mine)
+        except OSError as error:
+            say(f"the copy of the shot database could not be put away: {error}")
 
     def hand_off(self, state, step):
         """At boot the apps are not up, so nothing can be checked yet: leave
@@ -3469,6 +3946,8 @@ class Engine:
             failed = [package for package, passed in smoke["app_checks"].items() if not passed]
             if failed:
                 error = make_error("app_check", "An app did not work with the update.", detail=",".join(failed))
+        if error is None:
+            error = self.database_problem()
         smoke["status"] = "fail" if error else "pass"
         tx["smoke"] = smoke
         if error is not None:
@@ -3578,8 +4057,6 @@ class Engine:
         if not self.rollback_ready():
             return self.finish("failed", self.rollback_failed())
         say(f"{tx['id']}: taking the release back ({(tx.get('error') or {}).get('reason')})")
-        self.enter("rolling_back", "migrate")
-        migrate_database(tx, "back")
         return self.rollback_install(recovering=False)
 
     def resume_rollback(self):
@@ -3597,16 +4074,20 @@ class Engine:
 
     def rollback_install(self, recovering):
         tx = self.tx
+        if tx.get("step") == "migrate":
+            # dpkg had not begun: a package at its pin was never replaced, and
+            # the database that goes with the backend is still to be put back.
+            recovering = False
         while True:
             rollback = tx["rollback"]
-            self.enter("rolling_back", "install")
+            self.enter("rolling_back", "migrate")
             pins = self.rollback_pins()
             outcome = False
             if pins is not None:
                 outcome = self.install_set(
                     rollback["plan"], pins, [self.tx_dir / "rollback", self.cache, self.paths.base_dir],
                     lambda package: tx["to"]["apps"][package]["version"] != pins[package]["version"],
-                    recovering,
+                    recovering, self.database_back,
                 )
             if outcome is LEAVE:
                 return LEAVE
@@ -4031,6 +4512,9 @@ def cmd_run(paths, options):
                     cleanup(ctx, ctx.journal.read())
                 announce_restore(ctx)
                 launch(ctx, "run")
+            if paths.kept_copy.is_file():
+                units_up(paths, boot=False)  # they do not wait for the packing
+                pack_copy(paths)
         except Terminated:
             say("terminated")
             code, terminated = 1, True
@@ -4112,7 +4596,12 @@ def cmd_attributes(paths, _options):
 
 
 def cmd_api(_paths, _options):
-    print(json.dumps({"installer_api": LAUNCHER_APIS, "journal_schema": JOURNAL_SCHEMA}, sort_keys=True), flush=True)
+    answer = {
+        "installer_api": LAUNCHER_APIS, "journal_schema": JOURNAL_SCHEMA,
+        # Whether it can end a transaction that converts the shot database.
+        "db_migration": True,
+    }
+    print(json.dumps(answer, sort_keys=True), flush=True)
     return 0
 
 

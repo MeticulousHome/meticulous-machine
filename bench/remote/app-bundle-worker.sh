@@ -30,6 +30,9 @@ readonly POLL="${BENCH_APP_POLL:-3}"
 # Seconds to watch for a notification that must not come. The backend needs
 # a moment to post one.
 readonly QUIET="${BENCH_APP_QUIET:-20}"
+# Seconds a check waits for what it expects before it fails. Each one ends as
+# soon as that happens.
+readonly STEP_WAIT="${BENCH_APP_STEP_WAIT:-600}"
 
 WORK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly WORK
@@ -42,6 +45,7 @@ readonly BASE_LOCK="$ROOT/opt/meticulous-base-debs/app-lock.json"
 # for hawkBit's when this file exists.
 readonly HAWKBIT_BUNDLE="$ROOT/meticulous-user/bundleVerify.raucb"
 readonly UPDATER="rauc-hawkbit-updater.service"
+readonly HISTORY="$ROOT/meticulous-user/history"
 readonly APPS="meticulous-backend meticulous-dial meticulous-watcher meticulous-web-ui meticulous-plotter-ui meticulous-crash-reporter meticulous-firmware"
 readonly APP_UNITS="meticulous-backend.service meticulous-dial.service meticulous-watcher.service"
 readonly TERMINAL_STATES="applied rolled_back failed refused superseded"
@@ -399,6 +403,12 @@ function cmd_booted_slot() {
     slot
 }
 
+# Whether the image's installer can convert the history database: yes or no.
+function cmd_db_migration() {
+    tool api >"$TMP/api.json" 2>/dev/null
+    if [ "$(js get "$TMP/api.json" db_migration)" = "true" ]; then echo yes; else echo no; fi
+}
+
 # What the machine runs: "base", the version of an app release, or "unsettled"
 # while a transaction is staged or active or dpkg does not match the lockfile.
 function cmd_release_state() {
@@ -444,20 +454,33 @@ function cmd_boot_smoke_sum() {
     js sha256 "$ROOT/run/meticulous-boot-smoke-attributes.json" || echo absent
 }
 
-# The revision of the history database. Fails when there is none, and then
-# the database gate has nothing to refuse.
-function cmd_history_revision() {
-    python3 -I - "$ROOT/meticulous-user/history/history.sqlite" <<'PY'
+# history_query <database> <SQL>: the first column of the first row. Fails when
+# there is none. With the backend down nobody keeps the write-ahead log open,
+# and only a writer may open a database that has one.
+function history_query() {
+    python3 -I - "$1" "$2" <<'PY'
 import sqlite3, sys
-try:
-    connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10)
-    row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
-except sqlite3.Error:
-    row = None
+for mode in ("ro", "rw"):
+    try:
+        connection = sqlite3.connect(f"file:{sys.argv[1]}?mode={mode}", uri=True, timeout=10)
+        row = connection.execute(sys.argv[2]).fetchone()
+        break
+    except sqlite3.Error:
+        row = None
 if not row:
     sys.exit(1)
 print(row[0])
 PY
+}
+
+# The revision of the history database. Fails when there is none, and then
+# the database gate has nothing to refuse.
+function cmd_history_revision() {
+    history_query "$HISTORY/history.sqlite" "SELECT version_num FROM alembic_version"
+}
+
+function cmd_history_shots() {
+    history_query "$HISTORY/history.sqlite" "SELECT count(*) FROM history"
 }
 
 # Succeeds, and prints the version the ESP32 reports, when it answers.
@@ -495,7 +518,7 @@ function cmd_wait_stage() {
     done
     # An apply started while RAUC is busy or the USB script still holds its
     # flag would be deferred.
-    deadline=$((SECONDS + 30))
+    deadline=$((SECONDS + STEP_WAIT))
     while [ -e "$ROOT/tmp/updating" ] || ! rauc_idle; do
         [ "$SECONDS" -lt "$deadline" ] || break
         sleep 1
@@ -711,7 +734,7 @@ function cmd_expect_installed() {
 # expect-apps-running [<seconds>]: what every exit of the installer has to
 # leave: the three app units unmasked and started.
 function cmd_expect_apps_running() {
-    local unit down deadline=$((SECONDS + ${1:-60}))
+    local unit down deadline=$((SECONDS + ${1:-$STEP_WAIT}))
     while :; do
         down=""
         for unit in $APP_UNITS; do
@@ -770,6 +793,69 @@ function cmd_expect_plan() {
         return 0
     fi
     js plan "$TMP/tx.json" "$@"
+}
+
+# sound_history <database> <what it is> <revision> <shots> [with-note]: the
+# database is whole, at the revision and has at least so many shots. The note
+# is in the table only the revision of the dbnext bundle has.
+function sound_history() {
+    local found
+    found="$(history_query "$1" "PRAGMA integrity_check")"
+    if [ "$found" = "ok" ]; then pass "$2 is whole"; else fail "$2 is damaged or cannot be read: $found"; fi
+    found="$(history_query "$1" "SELECT version_num FROM alembic_version")"
+    if [ "$found" = "$3" ]; then pass "$2 is at revision $3"; else fail "$2 is at revision '$found', expected '$3'"; fi
+    found="$(history_query "$1" "SELECT count(*) FROM history")"
+    if [ "${found:-0}" -ge "$4" ]; then pass "$2 has its $4 shots"; else fail "$2 has '$found' shots, there were $4"; fi
+    [ "${5:-}" = "with-note" ] || return 0
+    if [ "$(history_query "$1" "SELECT count(*) FROM bench_note")" = "1" ]; then
+        pass "$2 has what only the newer revision has a place for"
+    else
+        fail "$2 lost what only the newer revision has a place for"
+    fi
+}
+
+# expect-history <revision> <shots> [with-note]: the history database, and that
+# the running backend uses it: it answers 500 on one that does not fit.
+function cmd_expect_history() {
+    local deadline=$((SECONDS + STEP_WAIT)) total
+    sound_history "$HISTORY/history.sqlite" "the history database" "$@"
+    while :; do
+        api GET /api/v1/history/stats
+        [ "$api_code" != "200" ] && [ "$SECONDS" -lt "$deadline" ] || break
+        sleep "$POLL"
+    done
+    printf '%s' "$api_body" >"$TMP/history-stats.json"
+    total="$(js get "$TMP/history-stats.json" totalSavedShots)"
+    if [ "$api_code" = "200" ] && [ "${total:-0}" -ge "$2" ]; then
+        pass "the backend lists the shots"
+    else
+        fail "the backend does not list the $2 shots: HTTP $api_code, totalSavedShots '$total'"
+    fi
+}
+
+# expect-kept-copy none|<revision> <shots>: the copy of the history database
+# that a downgrade leaves, packed, and no other copy next to the database. The
+# packing follows the end of the transaction.
+function cmd_expect_kept_copy() {
+    local deadline=$((SECONDS + STEP_WAIT)) packed="$HISTORY/history.before-downgrade.sqlite.xz" left
+    while :; do
+        left="$(find "$HISTORY" -maxdepth 1 \( -name "history.update-*" -o -name "history.before-downgrade.*" \) ! -name "$(basename "$packed")" | tr '\n' ' ')"
+        if [ -z "$left" ] && { [ "$1" = "none" ] || [ -e "$packed" ]; }; then break; fi
+        [ "$SECONDS" -lt "$deadline" ] || break
+        sleep "$POLL"
+    done
+    if [ -z "$left" ]; then pass "no copy of the history database is left lying around"; else fail "left next to the history database: $left"; fi
+    if [ "$1" = "none" ]; then
+        if [ ! -e "$packed" ]; then pass "no copy of an older history database is kept"; else fail "a copy is kept that nothing needs: $packed"; fi
+        return 0
+    fi
+    if ! python3 -I -c 'import lzma, shutil, sys; shutil.copyfileobj(lzma.open(sys.argv[1]), open(sys.argv[2], "wb"))' "$packed" "$TMP/kept.sqlite" 2>/dev/null; then
+        fail "there is no packed copy of the history database of before ($packed), or it does not unpack"
+        return 0
+    fi
+    info "the copy of before takes $(wc -c <"$packed" | tr -d ' ') bytes, $(wc -c <"$TMP/kept.sqlite" | tr -d ' ') unpacked"
+    sound_history "$TMP/kept.sqlite" "the kept copy" "$1" "$2" with-note
+    rm -f "$TMP/kept.sqlite"
 }
 
 # expect-superseded <transaction id> <reason>
@@ -865,7 +951,7 @@ function cmd_expect_no_notification() {
 # The refusal reaches the user: a pending notification carries the sentence
 # the handler left, which the USB script sends on.
 function cmd_expect_refusal_shown() {
-    local message deadline=$((SECONDS + 30))
+    local message deadline=$((SECONDS + STEP_WAIT))
     message="$(cmd_stage_field message)"
     until [ -n "$message" ] && notifications | grep -qF "$message"; do
         if [ -z "$message" ] || [ "$SECONDS" -ge "$deadline" ]; then
@@ -909,7 +995,7 @@ function cmd_expect_os_update_idle() {
 # expect-usb-done <since> <staged|refused>: what the USB script has to leave
 # for an app bundle, where a full image leaves the flag and a stopped client.
 function cmd_expect_usb_done() {
-    local since="$1" log deadline=$((SECONDS + 30))
+    local since="$1" log deadline=$((SECONDS + STEP_WAIT))
     until systemctl is-active -q "$UPDATER" || [ "$SECONDS" -ge "$deadline" ]; do
         sleep 1
     done
@@ -956,7 +1042,7 @@ function cmd_expect_boot_order() {
 }
 
 function cmd_expect_marked_good() {
-    cmd_wait_marked_good "${1:-120}" >/dev/null
+    cmd_wait_marked_good "${1:-$STEP_WAIT}" >/dev/null
     if marked_good; then
         pass "meticulous-rauc.service ran in this boot: the boot is marked good"
     else
@@ -967,7 +1053,7 @@ function cmd_expect_marked_good() {
 # expect-published <since>: the installer asked for the attributes to be
 # published and the publish went through.
 function cmd_expect_published() {
-    local unit="meticulous-hawkbit-attributes.service" deadline=$((SECONDS + 300))
+    local unit="meticulous-hawkbit-attributes.service" deadline=$((SECONDS + STEP_WAIT))
     until [ "$(unit_messages "$unit" "$1" "Finished ")" -gt 0 ]; do
         if [ "$SECONDS" -ge "$deadline" ]; then
             fail "$unit did not finish a run since the state change (is the machine online?)"
@@ -1185,7 +1271,7 @@ function cmd_mask_dial() {
 }
 
 function cmd_unmask_dial() {
-    local deadline=$((SECONDS + 120))
+    local deadline=$((SECONDS + STEP_WAIT))
     [ -e "$WORK/dial-masked" ] || return 0
     systemctl unmask meticulous-dial.service || return 1
     # The failed apply deleted the Dial's ready markers; only a new start
