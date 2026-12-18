@@ -125,9 +125,10 @@ def read_records(folder: Path) -> list[dict]:
     return sorted(records, key=lambda record: record["published"], reverse=True)
 
 
-def read_listing(file: Path) -> dict[str, str]:
+def read_listing(file: Path, unresolved_ok: bool = False) -> dict[str, str | None]:
     """{config.sh repository name: commit}, with this repository as "machine",
-    from what scripts/image-fingerprint.sh lists."""
+    from what scripts/image-fingerprint.sh lists. An app whose commit could not
+    be resolved stops, or with `unresolved_ok` is listed as None: unknown."""
     commits = {}
     try:
         lines = file.read_text(encoding="utf-8").splitlines()
@@ -140,7 +141,11 @@ def read_listing(file: Path) -> dict[str, str]:
             commits[match[1]] = match[2]
     for package, (_, repo) in APPS.items():
         if not COMMIT.fullmatch(commits.get(repo, "")):
-            raise Stop(f"{file}: the commit of {package} ({repo}) could not be resolved")
+            problem = f"{file}: the commit of {package} ({repo}) could not be resolved"
+            if not unresolved_ok:
+                raise Stop(problem)
+            print(f"{problem}, so the next app release builds it again", file=sys.stderr)
+            commits[repo] = None
     return commits
 
 
@@ -463,6 +468,8 @@ def platform_record(
     for package, (_, repo) in APPS.items():
         # A branch can move between listing its commit and building it. An app
         # without a known commit counts as changed, which is always safe.
+        if commits[repo] is None:
+            continue
         if not made_from((lock.get("apps") or {}).get(package) or {}, commits[repo]):
             print(f"{package}: its package does not say that it was built from {commits[repo][:12]}", file=sys.stderr)
             commits[repo] = None
@@ -488,7 +495,9 @@ def command_record_platform(args):
     if backend is None:
         raise Stop(f"{args.debs} does not hold the backend package the lockfile pins")
     record = platform_record(
-        args.channel, read_listing(args.listing), lock, args.release, args.run_id,
+        # The image is built already. A commit the listing lacks only makes the
+        # next app release build that app again.
+        args.channel, read_listing(args.listing, unresolved_ok=True), lock, args.release, args.run_id,
         db_revisions=db_revisions(backend), db_migration=installer_api().get("db_migration") is True,
     )
     write_json(record, args.output)
