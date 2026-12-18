@@ -129,7 +129,10 @@ jobs:
             git push origin HEAD:main
           fi
 
+  # The github-pages environment only deploys from these branches. Another
+  # branch's changelog is on main all the same and goes out with the next deploy.
   deploy-changelog:
     name: Deploy changelog to GitHub Pages
     needs: commit-changelog
+    if: ${{ contains(fromJSON('["main", "nightly", "beta", "stable"]'), github.ref_name) }}
     uses: meticuloushome/meticulous-machine/.github/workflows/deploy-changelog.yml@main
