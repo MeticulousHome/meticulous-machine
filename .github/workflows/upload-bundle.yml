@@ -1,90 +1,249 @@
-name: Upload bundle to hawkbit
+name: Upload built image to hawkBit
+
+# Publishes what "Build image" already built, a full image or an app release,
+# without rebuilding it. Use it for a build that ran without publishing, or whose
+# upload failed, and to release an app release of beta or stable: those are held
+# in hawkBit until this is run for their build.
+#
+# The image and the version come from the bundle itself, so the branch this runs
+# on only decides which misc/hawkbit-upload.py is used and, when run_id is left
+# empty, which branch's latest build is taken.
 
 on:
-  workflow_dispatch:  # Allows manual triggering
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID of the "Build image" run to publish. Empty takes the latest successful build of this branch.
+        type: string
+        default: ''
+      distribution_only:
+        description: Only publish it, without rollout or auto-assignment. No machine gets it until it is assigned by hand in the console.
+        type: boolean
+        default: false
+      dry_run:
+        description: Only print what would change in hawkBit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+run-name: "Upload ${{ inputs.run_id && format('build run {0}', inputs.run_id) || format('latest {0} build', github.ref_name) }} to hawkBit${{ inputs.dry_run && ' (dry run)' || '' }}"
+
+concurrency:
+  group: hawkbit-upload
+  cancel-in-progress: false
 
 jobs:
   upload-bundle:
-    # needs: build-bundle
+    name: Upload bundle to hawkBit
     runs-on: ubuntu-24.04
-
+    outputs:
+      run-id: ${{ steps.run.outputs.id }}
+      record: ${{ steps.record.outputs.publish }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.x'
+      - name: Find the build run
+        id: run
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # The bundle artifact of a run that can still be downloaded, if any.
+          # A run that found nothing to release has none.
+          function bundle_of() {
+            gh api "repos/$REPO/actions/runs/$1/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name == "emmc-bundle.raucb" or .name == "app-bundle") | select(.expired == false)][0].name // empty'
+          }
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install requests attrs requests-toolbelt
+          if [[ -z "$RUN_ID" ]]; then
+            candidates="$(gh run list --repo "$REPO" --workflow build-nightly-image.yml \
+              --branch "$BRANCH" --status success --limit 20 \
+              --json databaseId,event --jq '.[] | select(.event != "schedule" or "'"$BRANCH"'" == "nightly") | .databaseId')"
+            for candidate in $candidates; do
+              if [[ -n "$(bundle_of "$candidate")" ]]; then
+                RUN_ID="$candidate"
+                break
+              fi
+            done
+            if [[ -z "$RUN_ID" ]]; then
+              echo "::error::No successful \"Build image\" run found on branch '$BRANCH'. Pass run_id."
+              exit 1
+            fi
+          fi
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::run_id must be the numeric ID of a \"Build image\" run."
+            exit 1
+          fi
 
-    - name: Get latest debian workflow run ID
-      id: get_run_id
-      run: |
-        latest_run_id=$(curl -s \
-          "https://api.github.com/repos/${{ github.repository }}/actions/workflows/build-nightly-image.yml/runs?status=success&per_page=1" \
-          | jq -r '.workflow_runs[0].id')
-        echo "latest_run_id=${latest_run_id}" >> $GITHUB_ENV
+          run_json="$(gh api "repos/$REPO/actions/runs/$RUN_ID")"
+          path="$(jq -r .path <<<"$run_json")"
+          conclusion="$(jq -r .conclusion <<<"$run_json")"
+          if [[ "$path" != ".github/workflows/build-nightly-image.yml" ]]; then
+            echo "::error::Run $RUN_ID is not a \"Build image\" run (it is $path)."
+            exit 1
+          fi
+          if [[ "$conclusion" != "success" ]]; then
+            echo "::error::Run $RUN_ID did not succeed (conclusion: $conclusion). Only complete builds are uploaded."
+            exit 1
+          fi
 
-    - name: Download sdcard bundle
-      uses: actions/download-artifact@v4
-      with:
-        run-id: ${{ env.latest_run_id }}
-        name: sdcard-bundle
-        github-token: ${{ secrets.GH_TOKEN }}
-        path: .
+          artifact="$(bundle_of "$RUN_ID")"
+          if [[ -z "$artifact" ]]; then
+            echo "::error::Run $RUN_ID has no downloadable bundle (missing or expired). Build it again."
+            exit 1
+          fi
 
-    - name: Download emmc bundle
-      uses: actions/download-artifact@v4
-      with:
-        run-id: ${{ env.latest_run_id }}
-        name: emmc-bundle
-        github-token: ${{ secrets.GH_TOKEN }}
-        path: .
+          echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "url=$(jq -r .html_url <<<"$run_json")" >> "$GITHUB_OUTPUT"
 
-    - name: Read bundle version
-      run: |
-        bundles=( *_emmc_*.raucb )
-        if [[ ${#bundles[@]} -ne 1 || ! -f "${bundles[0]}" ]]; then
-          echo "::error::Expected exactly one EMMC bundle"
-          exit 1
-        fi
-        bundle_version="${bundles[0]#*_emmc_nightly_}"
-        bundle_version="${bundle_version%.raucb}"
-        if [[ ! "$bundle_version" =~ ^[0-9]{4}M[0-9]+-nightly$ ]]; then
-          echo "::error::Unexpected nightly bundle version: $bundle_version"
-          exit 1
-        fi
-        echo "BUNDLE_VERSION=$bundle_version" >> "$GITHUB_ENV"
-    
-    - name: Upload sdcard bundle
-      run: |
-        python misc/hawkbit-upload.py \
-          "${{ secrets.HAWKBIT_SERVER }}" \
-          "${{ secrets.HAWKBIT_PORT }}" \
-          *_sdcard_*.raucb \
-          ${{ secrets.HAWKBIT_USER }} \
-          ${{ secrets.HAWKBIT_PASSWORD }} \
-          "Nightly SDCard" \
-          "Rootfs SDCard" \
-          "$BUNDLE_VERSION" \
-          "nightly" \
-          "sdcard"
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.run.outputs.id }}
+          name: ${{ steps.run.outputs.artifact }}
+          github-token: ${{ github.token }}
+          path: .
 
-    - name: Upload emmc bundle
-      run: |
-        python misc/hawkbit-upload.py \
-          "${{ secrets.HAWKBIT_SERVER }}" \
-          "${{ secrets.HAWKBIT_PORT }}" \
-          *_emmc_*.raucb \
-          ${{ secrets.HAWKBIT_USER }} \
-          ${{ secrets.HAWKBIT_PASSWORD }} \
-          "Nightly EMMC" \
-          "Rootfs EMMC" \
-          "$BUNDLE_VERSION" \
-          "nightly" \
-          "emmc"
+      - name: Read image and version from the bundle
+        id: bundle
+        run: |
+          shopt -s nullglob
+          bundles=( rauc_meticulous_emmc_*.raucb rauc_meticulous_app_*.raucb )
+          if [[ ${#bundles[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one bundle, found ${#bundles[@]}."
+            exit 1
+          fi
+          bundle="${bundles[0]}"
+
+          # rauc_meticulous_emmc_<image>_<year>M<build>-<image>.raucb
+          # rauc_meticulous_app_<year>M<build>-<image>.raucb
+          if [[ "$bundle" =~ ^rauc_meticulous_emmc_(.+)_([0-9]{4}M[0-9]+-(.+))\.raucb$ ]] &&
+             [[ "${BASH_REMATCH[1]}" == "${BASH_REMATCH[3]}" ]]; then
+            kind="platform"
+            version="${BASH_REMATCH[2]}"
+            image="${BASH_REMATCH[3]}"
+          elif [[ "$bundle" =~ ^rauc_meticulous_app_([0-9]{4}M[0-9]+-(.+))\.raucb$ ]]; then
+            kind="app"
+            version="${BASH_REMATCH[1]}"
+            image="${BASH_REMATCH[2]}"
+          else
+            echo "::error::Unexpected bundle name: $bundle"
+            exit 1
+          fi
+          if [[ ! "$image" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Unexpected image name in bundle: $image"
+            exit 1
+          fi
+
+          {
+            echo "file=$bundle"
+            echo "kind=$kind"
+            echo "image=$image"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${{ inputs.dry_run && 'Dry run: would upload' || 'Uploading' }} \`$version\`"
+            echo "- Image / update channel: \`$image\`"
+            echo "- Bundle: \`$bundle\`"
+            echo "- Built by: ${{ steps.run.outputs.url }}"
+            if [[ "${{ inputs.distribution_only }}" == "true" ]]; then
+              echo "- Rollout: none, it is only published for manual assignment"
+            elif [[ "$kind" == "app" ]]; then
+              echo "- Rollout: none, every machine of the channel that runs its full image gets it"
+            else
+              echo "- Rollout: standard rollout and auto-assignment for the channel"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Builds from before app releases have no record.
+      - name: Read the release record
+        id: record
+        env:
+          RUN_ID: ${{ steps.run.outputs.id }}
+          KIND: ${{ steps.bundle.outputs.kind }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          if ! gh run download "$RUN_ID" -R "$REPO" -n release-record -D release; then
+            if [[ "$KIND" == "app" ]]; then
+              echo "::error::Run $RUN_ID has no release-record artifact, so it is not known which full image $VERSION is for."
+              exit 1
+            fi
+            echo "::warning::Run $RUN_ID has no release-record artifact. No app release can be made for $VERSION."
+            exit 0
+          fi
+          if [[ "$(jq -r '"\(.kind) \(.release)"' release/release.json)" != "$KIND $VERSION" ]]; then
+            echo "::error::The release record of run $RUN_ID is not of $VERSION."
+            exit 1
+          fi
+          platform="$(jq -r .platform release/release.json)"
+          [[ "$platform" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::The release record names no usable full image."; exit 1; }
+          echo "platform=$platform" >> "$GITHUB_OUTPUT"
+
+          # A full image nobody is given is not what the channel runs. An app
+          # release is remembered either way: its packages are used again.
+          if [[ "${{ inputs.dry_run }}" != "true" && ( "$KIND" == "app" || "${{ inputs.distribution_only }}" != "true" ) ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests attrs requests-toolbelt
+
+      # Same calls as the "Upload EMMC image to hawkbit" and "Upload app release
+      # to hawkbit" jobs of build-image-channel.yml.
+      - name: Upload bundle
+        env:
+          KIND: ${{ steps.bundle.outputs.kind }}
+          PLATFORM: ${{ steps.record.outputs.platform }}
+          IMAGE: ${{ steps.bundle.outputs.image }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+          BUNDLE: ${{ steps.bundle.outputs.file }}
+        run: |
+          if [[ "$KIND" == "app" ]]; then
+            distribution="$IMAGE App"
+            module="$IMAGE App Bundle"
+            options=(--platform "$PLATFORM")
+          else
+            distribution="$IMAGE EMMC"
+            module="$IMAGE Rootfs EMMC"
+            options=()
+          fi
+          python misc/hawkbit-upload.py \
+            "${{ secrets.HAWKBIT_SERVER }}" \
+            "${{ secrets.HAWKBIT_PORT }}" \
+            "$BUNDLE" \
+            ${{ secrets.HAWKBIT_USER }} \
+            ${{ secrets.HAWKBIT_PASSWORD }} \
+            "$distribution" \
+            "$module" \
+            "$VERSION" \
+            "$IMAGE" \
+            "emmc" \
+            "${options[@]}" \
+            ${{ inputs.distribution_only && '--distribution-only' || '' }} \
+            ${{ inputs.dry_run && '--dry-run' || '' }}
+
+  record-release:
+    name: Record the release
+    needs: upload-bundle
+    if: ${{ needs.upload-bundle.outputs.record == 'true' }}
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/record-release.yml
+    with:
+      run-id: ${{ needs.upload-bundle.outputs.run-id }}

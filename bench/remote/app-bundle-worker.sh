@@ -1366,6 +1366,24 @@ function firmware_is_base() {
     [ -n "$pinned" ] && [ "$(js get "$COMMITTED_LOCK" apps.meticulous-firmware.sha256)" = "$pinned" ]
 }
 
+# backend-of <base|role>: the meticulous-backend version that the image's own
+# lockfile, or the lockfile in the role's bundle, pins. rauc mounts the bundle
+# in the work folder to read it, and the mount is gone again before this ends.
+function cmd_backend_of() {
+    local prefix="$WORK/mount" version status=0
+    if [ "$1" = base ]; then
+        version="$(js get "$BASE_LOCK" apps.meticulous-backend.version)"
+    else
+        mkdir -p "$prefix" || return 1
+        rauc mount --mount="$prefix" "$WORK/bundles/$1.raucb" >"$TMP/mount.log" 2>&1 || { cat "$TMP/mount.log" >&2; return 1; }
+        version="$(js get "$prefix/bundle/app-lock.json" apps.meticulous-backend.version)"
+        umount "$prefix/bundle" || status=1
+    fi
+    [ -n "$version" ] || return 1
+    echo "$version"
+    return "$status"
+}
+
 # record-lock <transaction id>: keeps the staged lockfile for expect-committed-lock.
 function cmd_record_lock() {
     cp "$(slot_tree)/tx/$1/app-lock.json" "$WORK/lock-$1.json"

@@ -1,0 +1,63 @@
+name: Record a release
+
+# Commits the record of a release that was just published in hawkBit to main, as
+# images/releases/<channel>/<release>.json next to the changelogs. The next app
+# release of the channel is planned from these records (plan-release.py).
+
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        description: The "Build image" run that built the release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  record:
+    name: Commit the release record to main
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main-branch
+
+      - name: Download release record
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run-id }}
+          name: release-record
+          github-token: ${{ github.token }}
+          path: release
+
+      - name: Commit and push the record
+        run: |
+          file="$(./plan-release.py publish --record release/release.json --releases main-branch/images/releases)"
+          cd main-branch
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add images/releases
+          if git diff --cached --quiet; then
+            echo "The record is on main already."
+            exit 0
+          fi
+          git commit -m "release: $(basename "$file" .json)"
+          # Another channel may have pushed its changelog or record meanwhile.
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push $attempt was rejected, trying again on top of the new main."
+            git fetch --deepen=50 origin main
+            git rebase origin/main
+          done
+          echo "::error::The record could not be pushed to main. Run this job again: without the record the next app release does not know about this one."
+          exit 1
