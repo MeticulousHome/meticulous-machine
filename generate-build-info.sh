@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eo pipefail
 
-# generate-build-info.sh <image_name> [GH_BUILD_NUMBER]
+# generate-build-info.sh <image_name> [GH_BUILD_NUMBER] [app|platform]
 #
 # Generates:
 #   1. components/repo-info/summary.txt   (consumed by make-rootfs.sh)
@@ -10,9 +10,14 @@ set -eo pipefail
 #      Contains a full version snapshot AND a diff against the previous build.
 
 #      GH_BUILD_NUMBER is optional parameter passed when run in a github action
+#
+#      The third parameter says what is built, a full image (platform, the
+#      default) or an app release (app). An app release changes nothing but the
+#      apps: everything else keeps the commit the previous changelog has, so
+#      that what is waiting there is listed by the full image that brings it.
 
 if [ $# -lt 1 ]; then
-    echo "Usage: $0 <image_name> [GH_BUILD_NUMBER]"
+    echo "Usage: $0 <image_name> [GH_BUILD_NUMBER] [app|platform]"
     exit 1
 fi
 
@@ -21,6 +26,12 @@ BUILD_NUMBER="NOT PROVIDED"
 
 if [ -n "$2" ]; then
     BUILD_NUMBER="$2"
+fi
+
+RELEASE="${3:-platform}"
+if [[ "$RELEASE" != "app" && "$RELEASE" != "platform" ]]; then
+    echo "Error: '$RELEASE' is not app or platform"
+    exit 1
 fi
 
 source config.sh
@@ -85,6 +96,9 @@ COMPONENT_DIRS=(
     "$BACKEND_SRC_DIR" "$DIAL_SRC_DIR" "$WEB_APP_SRC_DIR" "$WATCHER_SRC_DIR" "$FIRMWARE_SRC_DIR"
     "$RAUC_SRC_DIR" "$HAWKBIT_SRC_DIR" "$PSPLASH_SRC_DIR" "$HISTORY_UI_SRC_DIR" "$PLOTTER_UI_SRC_DIR" "$CRASH_REPORTER_SRC_DIR"
 )
+
+# What an app release consists of.
+APP_COMPONENTS=" backend dial web-app watcher firmware plotter-ui crash-reporter "
 
 COMPONENT_OPTIONAL=(
     false false false false false false
@@ -183,6 +197,14 @@ if [[ -n "$PREVIOUS_FILE" && -f "$PREVIOUS_FILE" ]]; then
     echo "Loaded ${#OLD_REVS[@]} previous component versions"
 else
     echo "No previous changelog found for channel ${IMAGE_NAME} (first build)"
+fi
+
+if [[ "$RELEASE" == "app" ]]; then
+    for name in "${COMPONENT_NAMES[@]}"; do
+        if [[ "$APP_COMPONENTS" != *" ${name} "* ]]; then
+            CURRENT_REVS["$name"]="${OLD_REVS[$name]:-}"
+        fi
+    done
 fi
 
 # Helper: escape a string for YAML double-quoted scalar

@@ -5,7 +5,10 @@
 # nightly build uses it to stop early when nothing has changed since the last
 # published image.
 #
-#   scripts/image-fingerprint.sh <image>
+#   scripts/image-fingerprint.sh <image> [<listing>]
+#
+# With <listing>, what the fingerprint is made of is also written to that file:
+# plan-release.py reads the commits from it.
 #
 # The fingerprint covers:
 #
@@ -32,10 +35,13 @@ set -euo pipefail
 NOT_IN_IMAGE=" DASH MOBILE "
 
 image="${1:-}"
+listing="${2:-/dev/null}"
 if [[ -z "${image}" ]]; then
-    echo "Usage: $0 <image>" >&2
+    echo "Usage: $0 <image> [<listing>]" >&2
     exit 1
 fi
+# The script changes into the repository below.
+[[ "${listing}" == /* ]] || listing="${PWD}/${listing}"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=scripts/image-config.sh
@@ -57,4 +63,4 @@ load_image_config "${image}"
         fi
         echo "repo=${name} url=$(repo_var "${name}" GIT) branch=$(repo_var "${name}" BRANCH) rev=${rev}"
     done
-} | tee /dev/stderr | sha256sum | awk '{print $1}'
+} | tee /dev/stderr "${listing}" | sha256sum | awk '{print $1}'

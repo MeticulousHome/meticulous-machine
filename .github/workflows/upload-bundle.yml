@@ -1,10 +1,11 @@
 name: Upload built image to hawkBit
 
-# Publishes the EMMC bundle of an image that "Build image" already built, without
-# rebuilding it. Use it for a build that ran with "Upload EMMC bundle to hawkBit"
-# off, or whose upload failed.
+# Publishes what "Build image" already built, a full image or an app release,
+# without rebuilding it. Use it for a build that ran without publishing, or whose
+# upload failed, and to release an app release of beta or stable: those are held
+# in hawkBit until this is run for their build.
 #
-# The image and its version come from the bundle itself, so the branch this runs
+# The image and the version come from the bundle itself, so the branch this runs
 # on only decides which misc/hawkbit-upload.py is used and, when run_id is left
 # empty, which branch's latest build is taken.
 
@@ -12,11 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Run ID of the "Build image" run to upload. Empty takes the latest successful build of this branch.
+        description: Run ID of the "Build image" run to publish. Empty takes the latest successful build of this branch.
         type: string
         default: ''
       distribution_only:
-        description: Only publish the image, without rollout or auto-assignment. No machine gets it until it is assigned by hand in the console.
+        description: Only publish it, without rollout or auto-assignment. No machine gets it until it is assigned by hand in the console.
         type: boolean
         default: false
       dry_run:
@@ -36,8 +37,11 @@ concurrency:
 
 jobs:
   upload-bundle:
-    name: Upload EMMC bundle to hawkBit
+    name: Upload bundle to hawkBit
     runs-on: ubuntu-24.04
+    outputs:
+      run-id: ${{ steps.run.outputs.id }}
+      record: ${{ steps.record.outputs.publish }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -51,10 +55,23 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
           BRANCH: ${{ github.ref_name }}
         run: |
+          # The bundle artifact of a run that can still be downloaded, if any.
+          # A run that found nothing to release has none.
+          function bundle_of() {
+            gh api "repos/$REPO/actions/runs/$1/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name == "emmc-bundle.raucb" or .name == "app-bundle") | select(.expired == false)][0].name // empty'
+          }
+
           if [[ -z "$RUN_ID" ]]; then
-            RUN_ID="$(gh run list --repo "$REPO" --workflow build-nightly-image.yml \
+            candidates="$(gh run list --repo "$REPO" --workflow build-nightly-image.yml \
               --branch "$BRANCH" --status success --limit 20 \
-              --json databaseId,event --jq '[.[] | select(.event != "schedule" or "'"$BRANCH"'" == "nightly")][0].databaseId // empty')"
+              --json databaseId,event --jq '.[] | select(.event != "schedule" or "'"$BRANCH"'" == "nightly") | .databaseId')"
+            for candidate in $candidates; do
+              if [[ -n "$(bundle_of "$candidate")" ]]; then
+                RUN_ID="$candidate"
+                break
+              fi
+            done
             if [[ -z "$RUN_ID" ]]; then
               echo "::error::No successful \"Build image\" run found on branch '$BRANCH'. Pass run_id."
               exit 1
@@ -77,21 +94,21 @@ jobs:
             exit 1
           fi
 
-          expired="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.name == "emmc-bundle.raucb")][0].expired')"
-          if [[ "$expired" != "false" ]]; then
-            echo "::error::Run $RUN_ID has no downloadable emmc-bundle.raucb artifact (missing or expired). Rebuild the image."
+          artifact="$(bundle_of "$RUN_ID")"
+          if [[ -z "$artifact" ]]; then
+            echo "::error::Run $RUN_ID has no downloadable bundle (missing or expired). Build it again."
             exit 1
           fi
 
           echo "id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
           echo "url=$(jq -r .html_url <<<"$run_json")" >> "$GITHUB_OUTPUT"
 
-      - name: Download emmc bundle
+      - name: Download bundle
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ steps.run.outputs.id }}
-          name: emmc-bundle.raucb
+          name: ${{ steps.run.outputs.artifact }}
           github-token: ${{ github.token }}
           path: .
 
@@ -99,21 +116,28 @@ jobs:
         id: bundle
         run: |
           shopt -s nullglob
-          bundles=( rauc_meticulous_emmc_*.raucb )
+          bundles=( rauc_meticulous_emmc_*.raucb rauc_meticulous_app_*.raucb )
           if [[ ${#bundles[@]} -ne 1 ]]; then
-            echo "::error::Expected exactly one EMMC bundle, found ${#bundles[@]}."
+            echo "::error::Expected exactly one bundle, found ${#bundles[@]}."
             exit 1
           fi
           bundle="${bundles[0]}"
 
           # rauc_meticulous_emmc_<image>_<year>M<build>-<image>.raucb
-          if [[ ! "$bundle" =~ ^rauc_meticulous_emmc_(.+)_([0-9]{4}M[0-9]+-(.+))\.raucb$ ]] ||
-             [[ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[3]}" ]]; then
+          # rauc_meticulous_app_<year>M<build>-<image>.raucb
+          if [[ "$bundle" =~ ^rauc_meticulous_emmc_(.+)_([0-9]{4}M[0-9]+-(.+))\.raucb$ ]] &&
+             [[ "${BASH_REMATCH[1]}" == "${BASH_REMATCH[3]}" ]]; then
+            kind="platform"
+            version="${BASH_REMATCH[2]}"
+            image="${BASH_REMATCH[3]}"
+          elif [[ "$bundle" =~ ^rauc_meticulous_app_([0-9]{4}M[0-9]+-(.+))\.raucb$ ]]; then
+            kind="app"
+            version="${BASH_REMATCH[1]}"
+            image="${BASH_REMATCH[2]}"
+          else
             echo "::error::Unexpected bundle name: $bundle"
             exit 1
           fi
-          image="${BASH_REMATCH[1]}"
-          version="${BASH_REMATCH[2]}"
           if [[ ! "$image" =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "::error::Unexpected image name in bundle: $image"
             exit 1
@@ -121,6 +145,7 @@ jobs:
 
           {
             echo "file=$bundle"
+            echo "kind=$kind"
             echo "image=$image"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
@@ -129,8 +154,44 @@ jobs:
             echo "- Image / update channel: \`$image\`"
             echo "- Bundle: \`$bundle\`"
             echo "- Built by: ${{ steps.run.outputs.url }}"
-            echo "- Rollout: ${{ inputs.distribution_only && 'none, the image is only published for manual assignment' || 'standard rollout and auto-assignment for the channel' }}"
+            if [[ "${{ inputs.distribution_only }}" == "true" ]]; then
+              echo "- Rollout: none, it is only published for manual assignment"
+            elif [[ "$kind" == "app" ]]; then
+              echo "- Rollout: none, every machine of the channel that runs its full image gets it"
+            else
+              echo "- Rollout: standard rollout and auto-assignment for the channel"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Builds from before app releases have no record.
+      - name: Read the release record
+        id: record
+        env:
+          RUN_ID: ${{ steps.run.outputs.id }}
+          KIND: ${{ steps.bundle.outputs.kind }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          if ! gh run download "$RUN_ID" -R "$REPO" -n release-record -D release; then
+            if [[ "$KIND" == "app" ]]; then
+              echo "::error::Run $RUN_ID has no release-record artifact, so it is not known which full image $VERSION is for."
+              exit 1
+            fi
+            echo "::warning::Run $RUN_ID has no release-record artifact. No app release can be made for $VERSION."
+            exit 0
+          fi
+          if [[ "$(jq -r '"\(.kind) \(.release)"' release/release.json)" != "$KIND $VERSION" ]]; then
+            echo "::error::The release record of run $RUN_ID is not of $VERSION."
+            exit 1
+          fi
+          platform="$(jq -r .platform release/release.json)"
+          [[ "$platform" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::The release record names no usable full image."; exit 1; }
+          echo "platform=$platform" >> "$GITHUB_OUTPUT"
+
+          # A full image nobody is given is not what the channel runs. An app
+          # release is remembered either way: its packages are used again.
+          if [[ "${{ inputs.dry_run }}" != "true" && ( "$KIND" == "app" || "${{ inputs.distribution_only }}" != "true" ) ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -142,23 +203,47 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests attrs requests-toolbelt
 
-      # Same call as the "Upload EMMC image to hawkbit" job of build-image-channel.yml.
-      - name: Upload emmc bundle
+      # Same calls as the "Upload EMMC image to hawkbit" and "Upload app release
+      # to hawkbit" jobs of build-image-channel.yml.
+      - name: Upload bundle
         env:
+          KIND: ${{ steps.bundle.outputs.kind }}
+          PLATFORM: ${{ steps.record.outputs.platform }}
           IMAGE: ${{ steps.bundle.outputs.image }}
           VERSION: ${{ steps.bundle.outputs.version }}
           BUNDLE: ${{ steps.bundle.outputs.file }}
         run: |
+          if [[ "$KIND" == "app" ]]; then
+            distribution="$IMAGE App"
+            module="$IMAGE App Bundle"
+            options=(--platform "$PLATFORM")
+          else
+            distribution="$IMAGE EMMC"
+            module="$IMAGE Rootfs EMMC"
+            options=()
+          fi
           python misc/hawkbit-upload.py \
             "${{ secrets.HAWKBIT_SERVER }}" \
             "${{ secrets.HAWKBIT_PORT }}" \
             "$BUNDLE" \
             ${{ secrets.HAWKBIT_USER }} \
             ${{ secrets.HAWKBIT_PASSWORD }} \
-            "$IMAGE EMMC" \
-            "$IMAGE Rootfs EMMC" \
+            "$distribution" \
+            "$module" \
             "$VERSION" \
             "$IMAGE" \
             "emmc" \
+            "${options[@]}" \
             ${{ inputs.distribution_only && '--distribution-only' || '' }} \
             ${{ inputs.dry_run && '--dry-run' || '' }}
+
+  record-release:
+    name: Record the release
+    needs: upload-bundle
+    if: ${{ needs.upload-bundle.outputs.record == 'true' }}
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/record-release.yml
+    with:
+      run-id: ${{ needs.upload-bundle.outputs.run-id }}

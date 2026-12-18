@@ -5,8 +5,17 @@ on:
     - cron: '0 0 * * *'  # Nightly at midnight UTC time
   workflow_dispatch:
     inputs:
+      # Nothing else makes a full image: not a change outside the apps, and not
+      # a build that cannot become an app release.
+      release:
+        description: What to build. An app release has only the apps that changed since the last full image.
+        type: choice
+        options:
+          - app release
+          - full image
+        default: app release
       upload_emmc_to_hawkbit:
-        description: Upload EMMC bundle to hawkBit
+        description: Publish it in hawkBit. An app release of any channel but nightly is held there until it is released by hand.
         type: boolean
         default: false
       no-cache:
@@ -14,7 +23,7 @@ on:
         type: boolean
         default: false
       skip-if-unchanged:
-        description: Stop early when nothing changed since the last published image (nightly only)
+        description: Stop a full image early when nothing changed since the last published one (nightly only)
         type: boolean
         default: false
 
@@ -24,7 +33,7 @@ permissions:
   id-token: write
   pages: write
 
-run-name: "Build ${{ github.ref_name }} image"
+run-name: "Build ${{ github.ref_name }} ${{ inputs.release == 'full image' && 'image' || 'app release' }}"
 
 jobs:
   pick:
@@ -61,10 +70,11 @@ jobs:
     with:
       image: ${{ github.ref_name }}
       machine-ref: ${{ github.ref_name }}
+      release: ${{ inputs.release == 'full image' && 'platform' || 'app' }}
       upload_emmc_to_hawkbit: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_emmc_to_hawkbit }}
       no-cache: ${{ github.event_name == 'workflow_dispatch' && inputs.no-cache || false }}
-      # Only the scheduled nightly build may stop on an unchanged fingerprint.
-      # beta/stable builds are requested by hand and always produce an image.
+      # Only about a full image, and beta/stable ones are always built. An app
+      # release is built when an app changed, on every channel.
       skip-if-unchanged: ${{ github.ref_name == 'nightly' && (github.event_name != 'workflow_dispatch' || inputs.skip-if-unchanged) }}
     secrets: inherit
 
@@ -77,6 +87,8 @@ jobs:
       IMAGE: ${{ github.ref_name }}
       BUILD_VERSION_NUMBER: ${{ needs.build-image.outputs.build_version_number }}
       BUILD_TAG: ${{ github.ref_name }}/${{ needs.build-image.outputs.build_version_number }}
+      # What is not in an app release does not get its tag.
+      APPS_ONLY: ${{ inputs.release == 'full image' && 'false' || 'true' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -89,10 +101,20 @@ jobs:
           git config --global --add url."https://${{ secrets.GH_ORG_WORKFLOW }}:@github.com/".insteadOf "https://github.com/"
 
       - name: Checkout all component sources
-        run: ./update-sources.sh --all --image "$IMAGE" --firmware --plotter
+        run: |
+          if [[ "$APPS_ONLY" == "true" ]]; then
+            ./update-sources.sh --image "$IMAGE" --backend --dial --watcher --web --crash-reporter --firmware --plotter
+          else
+            ./update-sources.sh --all --image "$IMAGE" --firmware --plotter
+          fi
 
       - name: Push build tags
-        run: ./tag-controlled-repos.sh --tag "$BUILD_TAG"
+        run: |
+          if [[ "$APPS_ONLY" == "true" ]]; then
+            ./tag-controlled-repos.sh --apps --tag "$BUILD_TAG"
+          else
+            ./tag-controlled-repos.sh --tag "$BUILD_TAG"
+          fi
 
   commit-changelog:
     name: Commit changelog to main
