@@ -406,7 +406,7 @@ in its release name: `rauc_meticulous_app_bench-<role>[-<anything>].raucb`.
 | `r3` | `bench-r3` | `backend dial watcher` | | `r2` with another watcher |
 | `base` | `bench-base` | none | | no payload: pins exactly what the image pins |
 | `platform` | `bench-platform` | `backend` | `base-lock-run-id` of another image build | a release for another platform |
-| `dbgate` | `bench-dbgate` | `backend` | `db-revision` `000000000000` | a backend that claims a database revision nobody knows |
+| `dbgate` | `bench-dbgate` | `backend` | `db-revision` `000000000000` | a backend that claims a database revision nobody knows. The gate is asked only when the backend changes, so scenario 6 starts from the image's backend, or from `r1`'s where the bundle has the image's |
 | `dbnext` | `bench-dbnext` | `backend` | a `debs-run-id` with the backend below | the image with a backend whose database is one revision ahead |
 | `firmware` | `bench-firmware` | `firmware` | a `debs-run-id` with another firmware | the image with another firmware |
 
@@ -463,7 +463,7 @@ installed from there with `rauc install`, which the handler records as origin `m
 | 3 | Reboot with a bundle staged | `r1` | the boot unit finished before the backend started; `applied` with trigger `boot`; `meticulous-rauc.service` ran; no notification. Asks whether the splash screen showed "Installing update" |
 | 4 | `systemctl start meticulous-app-update@timer.service`, with a release staged and with nothing staged | `r1` | staged: `applied`, backend and Dial started once; nothing staged: backend and Dial restarted once, as every night; no notification either way |
 | 5 | Wrong platform | `platform` on the stick | handler exit 21; a notification carries the handler's sentence; no "Update Complete"; the OS update status ends at `IDLE` (needs a backend that knows the kind `app` of `UpdateFailed`; an older one shows `FAILED`. The handler ran, so the status is `IDLE` already when that signal comes: this shows that the script sends the kind, not the backend's reset of a `FAILED` RAUC left); no transaction; packages, files and lockfile unchanged |
-| 6 | Database gate: a revision that neither the release's backend nor the installed one can convert to | `dbgate` | handler exit 26; no transaction; packages, files and lockfile unchanged; the database at its revision |
+| 6 | Database gate: a revision that neither the release's backend nor the installed one can convert to. From the base release, or from `r1` where the image has the bundle's backend | `dbgate`, `r1` | handler exit 26; no transaction; packages, files and lockfile unchanged; the database at its revision. Not run when the bundle has the backend of both the image and `r1` |
 | 7 | Rollback: the Dial is masked (`systemctl mask`, while it keeps running), then a release that restarts it is applied | `r1`, `r2` | `rolled_back`; dpkg back at the pins of `r1`; `app_update_error=smoke:...`; `app_smoke_*` set; no crash report started |
 | 8 | Back to base: with the `base` bundle, then with `restore --base` | `r1`, `base` | both `applied`; every package the plan installs comes from `base`; the cache is empty |
 | 9 | Skip releases both ways: `r1` to `r3`, then `r3` to `r1` | `r1`, `r3` | both `applied`; on the way down Dial and watcher come from `base` |

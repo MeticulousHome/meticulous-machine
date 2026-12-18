@@ -98,7 +98,7 @@ function roles_of() {
     1 | 3 | 4 | 14 | 15 | evening) echo "r1" ;;
     2 | 7 | 11 | 12 | 13 | 16 | 18) echo "r1 r2" ;;
     5) echo "platform" ;;
-    6) echo "dbgate" ;;
+    6) echo "r1 dbgate" ;;
     8) echo "r1 base" ;;
     9) echo "r1 r3" ;;
     10) echo "firmware" ;;
@@ -722,13 +722,28 @@ function scenario_5() {
 }
 
 function scenario_6() {
-    local before revision
+    local before revision gate base r1
     begin 6 "database gate"
     if ! worker history-revision >/dev/null; then
         verdict NOTRUN "the machine has no history database, so the gate has nothing to refuse; pull a shot first"
         return
     fi
-    to_base || return
+    # The gate is asked only when the release changes the backend: a release
+    # with the installed backend converts nothing and is staged. So the setup
+    # is the base release, or r1 where the image has dbgate's backend.
+    if ! gate="$(worker backend-of dbgate)" || ! base="$(worker backend-of base)" || ! r1="$(worker backend-of r1)"; then
+        verdict FAIL "setup: the backend that the image, the dbgate bundle or the r1 bundle pins cannot be read"
+        return
+    fi
+    if [ "$base" != "$gate" ]; then
+        to_base || return
+    elif [ "$r1" != "$gate" ]; then
+        echo "    setup: the image has the backend of the dbgate bundle ($gate), so the scenario starts from r1"
+        ensure_release r1 || return
+    else
+        verdict NOTRUN "the dbgate bundle has the backend of both the image and r1 ($gate), so nothing is converted and the gate is never asked: build it from another backend"
+        return
+    fi
     open_scenario || return
     before="$(worker journal-summary)"
     revision="$(worker history-revision)"

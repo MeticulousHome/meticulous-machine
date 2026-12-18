@@ -1419,12 +1419,15 @@ if [ -e "$BENCH_APP_ROOT/meticulous-user/bundleVerify.raucb" ]; then download=pr
 echo "rauc $* (hawkBit download: $download; client: $(grep -cx rauc-hawkbit-updater.service "$STUB/active"))" >>"$STUB/calls"
 if [ -x "$STUB/bin/fake-machine" ]; then
     for last in "$@"; do :; done
+    [ "$1" != mount ] || exec "$STUB/bin/fake-machine" mount "$last" "${2#--mount=}"
     exec "$STUB/bin/fake-machine" "$1" "$last"
 fi
 echo "installing"
 exit "$(cat "$STUB/rauc-exit" 2>/dev/null || echo 0)"
 """,
     "flock": 'echo "flock $*" >>"$STUB/calls"\n',
+    # What "rauc mount" put there goes away with the mount.
+    "umount": 'echo "umount $*" >>"$STUB/calls"\nrm -r "$1"\n',
     # Stands in for /usr/local/bin/meticulous-app-update.
     "app-update": r"""
 echo "app-update $*" >>"$STUB/calls"
@@ -1614,7 +1617,7 @@ def apply(trigger):
     return 0
 
 
-def main(command, argument=None):
+def main(command, argument=None, prefix=None):
     if command == "restore":
         return stage(read(BASE), "manual", handler=False)
     if command == "apply":
@@ -1623,6 +1626,10 @@ def main(command, argument=None):
     if command == "info":
         print(json.dumps({"compatible": "rauc-meticulous-update", "version": bundle["release"], "images": bundle.get("images", []), "hooks": [],
                           "description": f"Meticulous app release {bundle['release']} for platform {bundle.get('platform', '2026M1602-bench')}"}))
+        return 0
+    if command == "mount":
+        (Path(prefix) / "bundle").mkdir(parents=True)
+        write(Path(prefix) / "bundle" / "app-lock.json", bundle_lock(bundle))
         return 0
     if command == "install":
         origin = "usb" if (RUN / "usb-origin").exists() else "hawkbit" if argument.endswith("bundleVerify.raucb") else "manual"
@@ -2655,6 +2662,37 @@ class AppBundleRunTests(MachineStandIn):
         self.assertRegex(after, r"/out/6/after @\d+$")
         # Nothing of the run is left on the machine.
         self.assertFalse((self.root / "meticulous-user" / "bench-app-bundle").exists())
+
+    def test_the_database_gate_starts_from_r1_when_the_image_has_the_bundles_backend(self):
+        # A dbgate built from the image's own backend: from the base release
+        # the backend does not change, so nothing would ask the gate.
+        (self.bundles / "rauc_meticulous_app_bench-dbgate.raucb").write_text(
+            json.dumps({"release": "bench-dbgate", "apps": {}, "refuse": [26, "db_revision"]}))
+
+        code, output = self.play("6")
+
+        self.assertEqual(code, 0, output)
+        self.assertIn("setup: the image has the backend of the dbgate bundle (1.0.0), so the scenario starts from r1", output)
+        self.assertIn('PASS   [6] handler outcome: reason is "db_revision"', self.verdicts())
+        self.assertEqual(self.history()[0][:2], ("bench-r1", "applied"))
+        installs = [call.split()[2] for call in self.calls() if call.startswith("rauc install")]
+        self.assertEqual([Path(bundle).name for bundle in installs[:2]], ["r1.raucb", "dbgate.raucb"])
+        # Each bundle that was read was unmounted again.
+        mounts = [call for call in self.calls() if call.startswith("rauc mount")]
+        self.assertEqual(len(mounts), 2)
+        self.assertEqual(len([call for call in self.calls() if call.startswith("umount ")]), 2)
+
+    def test_the_database_gate_is_not_run_when_nothing_would_ask_it(self):
+        for role in ("r1", "dbgate"):
+            (self.bundles / f"rauc_meticulous_app_bench-{role}.raucb").write_text(
+                json.dumps({"release": f"bench-{role}", "apps": {}, "refuse": [26, "db_revision"]}))
+
+        code, output = self.play("6")
+
+        self.assertEqual(code, 2, output)
+        self.assertEqual(self.verdicts(), ["NOTRUN [6] the dbgate bundle has the backend of both the image and r1 (1.0.0), "
+                                           "so nothing is converted and the gate is never asked: build it from another backend"])
+        self.assertFalse(any(call.startswith("rauc install") for call in self.calls()))
 
     def test_a_release_installs_by_itself_and_through_the_rest_call(self):
         code, output = self.play("2")
