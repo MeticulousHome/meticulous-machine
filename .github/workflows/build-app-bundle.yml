@@ -172,7 +172,31 @@ jobs:
             and (.event == "schedule" or .event == "workflow_dispatch")
             and .conclusion == "success"'
 
+          # Bench branch only, never merged: an app-update-bench build that
+          # uploads to hawkBit always fails its last job, because github-pages
+          # refuses that branch. Such a run still counts when the Pages deploy
+          # is the only job that did not succeed or was skipped.
+          pages_refused='
+            (.head_repository.id == .repository.id)
+            and .head_branch == "app-update-bench"
+            and .path == ".github/workflows/build-nightly-image.yml"
+            and .event == "workflow_dispatch"
+            and .conclusion == "failure"'
+
+          function only_pages_failed() {
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" --jq "$pages_refused")" = "true" ] || return 1
+            local others
+            others="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .name')" || return 1
+            [ -n "$others" ] || return 1
+            ! printf '%s\n' "$others" | grep -qv '^Deploy changelog to GitHub Pages / '
+          }
+
           function require_trusted() {
+            if only_pages_failed "$2"; then
+              echo "::warning::$1 $2 failed only its Pages deploy; the bench branch takes it"
+              return 0
+            fi
             if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$2" --jq "$trusted")" != "true" ]; then
               echo "::error::$1 $2 is not a successful image build of nightly, beta, stable or app-update-bench in this repository"
               exit 1
