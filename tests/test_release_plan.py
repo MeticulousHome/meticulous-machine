@@ -439,6 +439,18 @@ class RecordTests(ReleaseTestCase):
         listing.write_text("\n".join(lines).replace(commit("DIAL", 1), "unresolved-1-2"))
         with self.assertRaisesRegex(PLAN.Stop, "meticulous-dial"):
             PLAN.read_listing(listing)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(PLAN.read_listing(listing, unresolved_ok=True)["DIAL"])
+
+    def test_a_full_image_whose_listing_lacks_a_commit_is_recorded(self):
+        record = self.channel.platform(heads())
+        commits = {**heads(), "DIAL": None}
+        with contextlib.redirect_stderr(io.StringIO()):
+            record = PLAN.platform_record("nightly", commits, record["lock"], record["release"], record["run_id"])
+        self.channel.publish(record)
+        self.assertIsNone(record["commits"]["DIAL"])
+        # Unknown counts as changed.
+        self.assertEqual(self.channel.plan(heads())["build"], ["dial"])
 
     def test_a_damaged_record_stops(self):
         self.channel.platform(heads())
