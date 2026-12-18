@@ -18,14 +18,14 @@
 # an item was not run or not observed).
 #
 # usage: check-app-bundle.sh [options] <ip> <scenario>[,<scenario>...]
-#   <scenario>       1 to 18 as in the README, "evening", "morning", or "all"
-#                    (1 to 18 without 13, which needs an image install by hand)
+#   <scenario>       1 to 19 as in the README, "evening", "morning", or "all"
+#                    (1 to 19 without 13, which needs an image install by hand)
 #   --bundles <dir>  the bundles of build-app-bundle.yml, one per role, named
 #                    rauc_meticulous_app_bench-<role>[-<anything>].raucb.
-#                    Roles: r1 r2 r3 base platform dbgate firmware
+#                    Roles: r1 r2 r3 base platform dbgate dbnext firmware
 #   --stick          deliver every bundle by USB stick. Default: only where
 #                    the scenario is about the stick; "rauc install" elsewhere
-#   --allow-reboot   run the scenarios that restart the machine (3, 11, 14, 15)
+#   --allow-reboot   run the scenarios that restart the machine (3, 11, 14, 15, 19)
 #   --no-restore     leave the machine on the release of the last scenario
 #   --yes            do not ask before starting
 #   --out <dir>      where snapshots and verdicts go.
@@ -41,9 +41,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib.sh"
 
 readonly WORK="$BENCH_APP_WORK"
-readonly ROLES="r1 r2 r3 base platform dbgate firmware"
-readonly ALL_SCENARIOS="1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 17 18"
-readonly REBOOT_SCENARIOS="3 11 14 15"
+readonly ROLES="r1 r2 r3 base platform dbgate dbnext firmware"
+readonly ALL_SCENARIOS="1 2 3 4 5 6 7 8 9 10 11 12 14 15 16 17 18 19"
+readonly REBOOT_SCENARIOS="3 11 14 15 19"
 # Seconds. An apply with a firmware wait and a rollback behind it stays below
 # the first; the second covers a boot unit that runs into its own limit.
 readonly APPLY_WAIT=2400
@@ -98,11 +98,12 @@ function roles_of() {
     1 | 3 | 4 | 14 | 15 | evening) echo "r1" ;;
     2 | 7 | 11 | 12 | 13 | 16 | 18) echo "r1 r2" ;;
     5) echo "platform" ;;
-    6) echo "dbgate" ;;
+    6) echo "r1 dbgate" ;;
     8) echo "r1 base" ;;
     9) echo "r1 r3" ;;
     10) echo "firmware" ;;
     17) echo "r1 r2 platform" ;;
+    19) echo "dbnext" ;;
     morning) ;;
     *) return 1 ;;
     esac
@@ -144,7 +145,7 @@ fi
 
 needed_roles=""
 for name in $scenarios; do
-    roles="$(roles_of "$name")" || die "not a scenario: $name (1 to 18, evening, morning, all)"
+    roles="$(roles_of "$name")" || die "not a scenario: $name (1 to 19, evening, morning, all)"
     # Asked for by name, a scenario that restarts the machine needs the flag;
     # as part of "all" it is left out and reported as not run.
     if restarts_machine "$name" && [ -z "$allow_reboot" ]; then
@@ -721,18 +722,36 @@ function scenario_5() {
 }
 
 function scenario_6() {
-    local before
+    local before revision gate base r1
     begin 6 "database gate"
     if ! worker history-revision >/dev/null; then
         verdict NOTRUN "the machine has no history database, so the gate has nothing to refuse; pull a shot first"
         return
     fi
-    to_base || return
+    # The gate is asked only when the release changes the backend: a release
+    # with the installed backend converts nothing and is staged. So the setup
+    # is the base release, or r1 where the image has dbgate's backend.
+    if ! gate="$(worker backend-of dbgate)" || ! base="$(worker backend-of base)" || ! r1="$(worker backend-of r1)"; then
+        verdict FAIL "setup: the backend that the image, the dbgate bundle or the r1 bundle pins cannot be read"
+        return
+    fi
+    if [ "$base" != "$gate" ]; then
+        to_base || return
+    elif [ "$r1" != "$gate" ]; then
+        echo "    setup: the image has the backend of the dbgate bundle ($gate), so the scenario starts from r1"
+        ensure_release r1 || return
+    else
+        verdict NOTRUN "the dbgate bundle has the backend of both the image and r1 ($gate), so nothing is converted and the gate is never asked: build it from another backend"
+        return
+    fi
     open_scenario || return
     before="$(worker journal-summary)"
+    revision="$(worker history-revision)"
     deliver dbgate "$delivery" || return
     check expect-stage "$stage_since" 26 db_revision
     expect "no transaction was created or moved" [ "$(worker journal-summary)" = "$before" ]
+    # Neither backend knows the revision, so there is nothing to convert with.
+    expect "the history database is at the revision it was at" [ "$(worker history-revision)" = "$revision" ]
     close_scenario "$BENCH_APP_REFUSED_ITEMS"
 }
 
@@ -1130,6 +1149,78 @@ function scenario_18() {
     deliver r2 stick || return
     check expect-stage "$stage_since" 0 ok usb
     check expect-tx staged state=staged origin=usb "to.release=$(release_of r2)"
+    close_scenario
+}
+
+# base_staged: stages the image's release over the one with the newer database.
+# Sets staged_tx.
+function base_staged() {
+    worker restore-base | sed 's/^/    /' || { verdict FAIL "restore --base refused"; return 1; }
+    staged_tx="$(worker tx-id staged)" || { verdict FAIL "restore --base staged nothing"; return 1; }
+}
+
+function scenario_19() {
+    local id old new shots
+    begin 19 "a newer history database and back"
+    if ! worker history-revision >/dev/null; then
+        verdict NOTRUN "the machine has no history database, so there is nothing to convert; pull a shot first"
+        return
+    fi
+    if [ "$(worker db-migration)" != "yes" ]; then
+        verdict NOTRUN "this image's installer cannot convert the history database: it needs an image built with the backend downgrade path"
+        return
+    fi
+    to_base || return
+    old="$(worker history-revision)"
+    open_scenario || return
+    shots="$(worker history-shots)" || { verdict FAIL "setup: the shots of the history database cannot be counted"; return; }
+
+    echo "  -- up, taken back: the installer dies during the checks"
+    stage dbnext "$delivery" || return
+    id="$staged_tx"
+    worker set-fault run exit@verifying:smoke
+    run_staged manual "$id" || return
+    check expect-tx "$id" state=rolled_back "db.current=$old" db.migration=up
+    new="$(worker tx-field "$id" db.target)"
+    check expect-history "$old" "$shots"
+    check expect-installed
+
+    echo "  -- up"
+    stage dbnext "$delivery" || return
+    id="$staged_tx"
+    run_staged manual "$id" || return
+    check expect-tx "$id" state=applied db.migration=up
+    check expect-history "$new" "$shots" with-note
+    check expect-kept-copy none
+    check expect-installed
+
+    echo "  -- down, taken back: the installer dies once the database is converted"
+    base_staged || return
+    id="$staged_tx"
+    worker set-fault run exit@applying:install
+    run_staged manual "$id" || return
+    check expect-tx "$id" state=rolled_back "db.current=$new" "db.target=$old" db.migration=down
+    # The note is what the older revision has no place for: only the copy had it.
+    check expect-history "$new" "$shots" with-note
+    check expect-installed
+
+    echo "  -- down, with a power loss once the database is converted"
+    base_staged || return
+    id="$staged_tx"
+    worker set-fault run hang@applying:install || { verdict FAIL "setup: could not set the fault"; return; }
+    worker trigger manual
+    worker wait-hang applying:install "$APPLY_WAIT" || { verdict FAIL "the installer never stopped at applying:install"; return; }
+    expect "the outgoing backend took the history database down before dpkg replaced it" [ "$(worker history-revision)" = "$old" ]
+    reboot_machine power || return
+    wait_after_boot "$id" "the power loss at applying:install" || return
+    check expect-tx "$id" state=applied db.migration=down
+    check expect-history "$old" "$shots"
+    check expect-kept-copy "$new" "$shots"
+    check expect-installed
+    check expect-apps-running "$STEP_WAIT"
+    check expect-marked-good
+    expect "the machine is on its base release again" [ "$(worker release-state)" = "base" ]
+    verdict INFO "the packed copy of the database stays in /meticulous-user/history until the next app release is installed"
     close_scenario
 }
 

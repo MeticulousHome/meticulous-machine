@@ -18,6 +18,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import lzma
 import os
 import re
 import shutil
@@ -38,7 +39,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TOOL = REPO_ROOT / "scripts" / "meticulous-app-update"
 
 PLATFORM = "2026M1601-nightly"
-BASE_REVISION = "c4d2e9f1a7b3"
+# Revisions of the shot database, oldest first: the image's backend is at the middle one.
+OLD_REVISION, BASE_REVISION, NEW_REVISION = "b71d84a4c2ef", "c4d2e9f1a7b3", "d0e1f2a3b4c5"
+REVISIONS = ["ebb6a77afd0e", OLD_REVISION, BASE_REVISION, NEW_REVISION]
 SLOT_ARGS = "console=ttymxc0,115200 root=/dev/mmcblk2p3 rauc.slot={slot} rootwait rw"
 
 
@@ -118,6 +121,26 @@ def deb_name(package, version):
     return f"{package}_{version}_{architecture(package)}.deb"
 
 
+def backend_at(revision):
+    """The control fields of a backend that needs this database revision and
+    can convert between it and every older one."""
+    known = REVISIONS[:REVISIONS.index(revision) + 1]
+    return {"Meticulous-Db-Revision": revision, "Meticulous-Db-Revisions": " ".join(known)}
+
+
+def convert(path, target):
+    """Take a shot database to another revision the way the backend does: a
+    revision brings a table of its own, and going back below it drops that."""
+    with contextlib.closing(sqlite3.connect(path)) as connection, connection:
+        (current,) = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+        here, there = REVISIONS.index(current), REVISIONS.index(target)
+        for revision in REVISIONS[here + 1:there + 1]:
+            connection.execute(f"CREATE TABLE of_{revision} (note)")
+        for revision in REVISIONS[there + 1:here + 1]:
+            connection.execute(f"DROP TABLE of_{revision}")
+        connection.execute("UPDATE alembic_version SET version_num = ?", (target,))
+
+
 def firmware_image(version):
     """An ESP32 application image with nothing but its version in it."""
     descriptor = struct.pack("<I", 0xABCD5432) + b"\0" * 12 + version.encode().ljust(32, b"\0")
@@ -182,6 +205,10 @@ class Machine:
         self.boot_calls, self.boot_seconds = [], 0.0
         self.seen_steps = []
         self.dpkg = {}                      # package -> (status, version)
+        self.fields = {}                    # package -> the control fields of what is installed
+        self.migrate_fails = lambda revision: False
+        self.converts = True                # whether a backend converts the database when it starts
+        self.history_works = None           # whether the running backend could use the database
         self.others = {"libc6": ("2.36-9", ""), "postfix": ("3.7", "mail-transport-agent")}
         self.dpkg_fails = lambda fields: False
         self.dpkg_locked = 0
@@ -214,7 +241,7 @@ class Machine:
         self.notifications = []
         self.smoke_overrides = {}
         self.http_overrides = {}
-        self.launcher_api = [1]
+        self.launcher_api, self.launcher_migrates = [1], True
         self.smoke_report_works = True
         self.free_user = self.free_root = 4 << 30
         self.write_errors = lambda path: None
@@ -413,7 +440,10 @@ class Machine:
 
     def python(self, argv):
         if argv[1] == "-I" and argv[-1] == "api":
-            return tool.Done(0, json.dumps({"installer_api": self.launcher_api, "journal_schema": 1}), "")
+            answer = {"installer_api": self.launcher_api, "journal_schema": 1}
+            if self.launcher_migrates:
+                answer["db_migration"] = True
+            return tool.Done(0, json.dumps(answer), "")
         if argv[1] == str(self.paths.smoke_report):
             self.test.assertEqual(argv[2:6], ["--boot", "--no-publish", "--timeout", "0"])
             if not self.smoke_report_works:
@@ -462,7 +492,7 @@ class Machine:
             if self.dpkg_fails(fields):
                 self.dpkg[package] = ("iF ", fields["Version"])
                 return (1, "", f"dpkg: error processing package {package} (--install):\n post-installation script failed\n")
-            self.dpkg[package] = ("ii ", fields["Version"])
+            self.dpkg[package], self.fields[package] = ("ii ", fields["Version"]), fields
             if package == FIRMWARE and not self.dpkg_breaks_firmware:
                 self.paths.firmware_bin.write_bytes(firmware_image(fields.get("Stamp", fields["Version"])))
             if package == DIAL and not self.masked(DIAL_UNIT):
@@ -492,9 +522,40 @@ class Machine:
             lines = [f"{name}\tii \t{version}\t{provides}" for name, (version, provides) in self.others.items()]
             lines += [f"{name}\t{status}\t{version}\t" for name, (status, version) in self.dpkg.items()]
             return "\n".join(lines) + "\n"
+        if "${Meticulous-Db-Revisions}" in argv[1]:
+            self.test.assertEqual(argv[2:], [BACKEND])
+            return f"{self.dpkg[BACKEND][0]}\t{self.fields.get(BACKEND, {}).get('Meticulous-Db-Revisions', '')}\n"
         lines = [f"{name}\t{self.dpkg[name][0]}\t{self.dpkg[name][1]}" for name in argv[2:] if name in self.dpkg]
         missing = [name for name in argv[2:] if name not in self.dpkg]
         return (1 if missing else 0, "\n".join(lines) + "\n", "".join(f"no packages found matching {n}\n" for n in missing))
+
+    def cmd_meticulous_backend(self, argv, env):
+        """`migrate-db` of the installed backend: whole or not at all."""
+        self.test.assertEqual((argv[0], len(argv)), ("migrate-db", 2))
+        self.test.assertEqual(env, {"HISTORY_PATH": str(self.paths.history_db.parent)})
+        self.test.assertFalse(self.units[BACKEND_UNIT]["active"], "the backend still runs")
+        known = self.fields.get(BACKEND, {}).get("Meticulous-Db-Revisions", "").split()
+        if self.dpkg[BACKEND][0] != "ii " or not known:
+            return (2, "", "error: unrecognized subcommand 'migrate-db'\n")
+        self.effect(f"the backend begins to convert to {argv[1]}")
+        if self.migrate_fails(argv[1]) or argv[1] not in known or tool.db_revision(self.paths) not in known:
+            return (1, "", f"database is locked\n")
+        convert(self.paths.history_db, argv[1])
+        self.effect(f"the backend has converted to {argv[1]}")
+        return ""
+
+    def backend_opens_history(self):
+        """A backend that starts converts the database to its own revision and
+        goes on recording; one that does not know the revision leaves it alone
+        and runs without."""
+        known = self.fields.get(BACKEND, {}).get("Meticulous-Db-Revisions", "").split()
+        if not known or not self.paths.history_db.is_file():
+            return
+        current = tool.db_revision(self.paths)
+        self.history_works = current in known and (self.converts or current == known[-1])
+        if self.history_works:
+            convert(self.paths.history_db, known[-1])
+            self.record("recorded later")
 
     def masked(self, unit):
         link = self.paths.runtime_units / unit
@@ -514,6 +575,7 @@ class Machine:
             return False
         state.update(active=True, pid=state["pid"] + 1000, started=self.mono, entered=self.mono + 0.5)
         if unit == BACKEND_UNIT:
+            self.backend_opens_history()
             self.backend_ready_at = self.mono + self.backend_init_seconds
             stamped = tool.firmware_bin_version(self.paths.firmware_bin)
             if stamped != self.esp_version and not self.flashing_disabled and not self.esp_dead:
@@ -783,13 +845,16 @@ class Machine:
     def tree(self):
         return self.paths.tree / self.slot
 
-    def install_image(self, revision=BASE_REVISION):
-        """An image that can take app releases, freshly installed."""
+    def install_image(self, revision=BASE_REVISION, **backend):
+        """An image that can take app releases, freshly installed. `backend`
+        adds control fields to its backend's package."""
         self.base_debs = {package: make_deb(package, version) for package, version in BASE_VERSIONS.items()}
+        self.base_debs[BACKEND] = make_deb(BACKEND, BASE_VERSIONS[BACKEND], **backend)
         self.paths.base_dir.mkdir(parents=True, exist_ok=True)
         for package, data in self.base_debs.items():
             (self.paths.base_dir / deb_name(package, BASE_VERSIONS[package])).write_bytes(data)
             self.dpkg[package] = ("ii ", BASE_VERSIONS[package])
+            self.fields[package] = json.loads(data.split(b"\n", 1)[0])
         self.base_lock = make_lock(PLATFORM, "platform", self.base_debs, revision)
         text = json.dumps(self.base_lock, indent=2) + "\n"
         self.paths.base_lock.write_text(text)
@@ -835,6 +900,40 @@ class Machine:
             connection.execute("INSERT INTO alembic_version VALUES (?)", (revision,))
         connection.commit()
         connection.close()
+
+    def shot_history(self, revision):
+        """A shot database with something in it that each revision brought."""
+        self.history_db(REVISIONS[0])
+        with contextlib.closing(sqlite3.connect(self.paths.history_db)) as connection:
+            connection.execute("PRAGMA journal_mode=WAL").fetchall()
+            connection.execute("CREATE TABLE shot (name)")
+            connection.commit()
+        convert(self.paths.history_db, revision)
+        self.record("recorded before")
+        with contextlib.closing(sqlite3.connect(self.paths.history_db)) as connection, connection:
+            for known in REVISIONS[1:REVISIONS.index(revision) + 1]:
+                connection.execute(f"INSERT INTO of_{known} VALUES ('only here')")
+
+    def record(self, shot):
+        with contextlib.closing(sqlite3.connect(self.paths.history_db)) as connection, connection:
+            connection.execute("INSERT INTO shot VALUES (?)", (shot,))
+
+    def read_history(self, path=None):
+        """What is in a shot database: its revision, the shots, and the
+        revisions whose own data it still has."""
+        with contextlib.closing(sqlite3.connect(path or self.paths.history_db)) as connection:
+            (revision,) = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+            shots = [name for (name,) in connection.execute("SELECT name FROM shot")]
+            data = [
+                known for known in REVISIONS[1:REVISIONS.index(revision) + 1]
+                if connection.execute(f"SELECT note FROM of_{known}").fetchall() == [("only here",)]
+            ]
+        return revision, shots, data
+
+    def history_files(self):
+        """What is in the history's folder, SQLite's own files aside."""
+        return sorted(path.name for path in self.paths.history_db.parent.iterdir()
+                      if not path.name.endswith(("-wal", "-shm")))
 
     def use_slot(self):
         """Have the installer make this slot's folder its own, as its first
@@ -5074,7 +5173,7 @@ class ReadOnlyTests(InstallerTest):
         }
 
     def test_the_api_a_launcher_speaks(self):
-        self.assertEqual(self.ask("api"), {"installer_api": [1], "journal_schema": 1})
+        self.assertEqual(self.ask("api"), {"installer_api": [1], "journal_schema": 1, "db_migration": True})
         self.assertEqual(self.machine.calls, [])
 
     def test_status_of_a_release_that_was_called_back(self):
@@ -5591,6 +5690,626 @@ class PowerCutTests(RecoveryTest):
             self.assertGreater(point, 20)
 
 
+KEPT, PACKED = "history.before-downgrade.sqlite", "history.before-downgrade.sqlite.xz"
+
+
+class DatabaseTests(RecoveryTest):
+    """Releases whose backend needs the shot database at another revision."""
+
+    def new_machine(self):
+        if self.machine is not None:
+            self.machine.close()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.machine = Machine(self, Path(folder.name) / "root", self.slot)
+        self.machine.install_image(**backend_at(BASE_REVISION))
+        self.machine.shot_history(BASE_REVISION)
+        return self.machine
+
+    def stage_at(self, revision, release="R1", version="1.1.0", **changes):
+        """Stage a release whose backend needs the database at `revision`."""
+        changes = {BACKEND: version, **{f"meticulous-{name}": value for name, value in changes.items()}}
+        return self.stage(release, changes, revision=revision, backend=backend_at(revision))
+
+    def break_backend(self, *versions):
+        """Backends that start, and convert the database, and never get ready."""
+        self.machine.broken.update((BACKEND, version) for version in versions)
+
+    def kept(self):
+        """What is in the copy kept after a downgrade; None without one."""
+        paths = self.machine.paths
+        if paths.kept_copy.is_file():
+            return self.machine.read_history(paths.kept_copy)
+        if not paths.packed_copy.is_file():
+            return None
+        unpacked = self.machine.root / "unpacked.sqlite"
+        unpacked.write_bytes(lzma.decompress(paths.packed_copy.read_bytes()))
+        return self.machine.read_history(unpacked)
+
+    def assertHistory(self, revision, data, files=("history.sqlite",)):
+        """The running backend has its history, at its own revision, with every
+        shot there was, and nothing else is left in the folder."""
+        machine = self.machine
+        self.assertTrue(machine.history_works, "the backend runs without a history")
+        found, shots, kept = machine.read_history()
+        self.assertEqual((found, kept), (revision, data))
+        self.assertEqual(shots[0], "recorded before")
+        self.assertEqual(machine.history_files(), sorted(files))
+
+    # -- the gate ------------------------------------------------------------
+
+    def test_a_release_on_an_older_or_a_newer_revision_is_taken(self):
+        for revision, way in ((OLD_REVISION, "down"), (NEW_REVISION, "up")):
+            with self.subTest(way):
+                machine = self.new_machine()
+                before = machine.read_history()
+                mount = machine.bundle("R1", {BACKEND: "1.1.0"}, revision=revision, backend=backend_at(revision))
+                self.assertEqual(machine.stage(mount, "manual", "--dry-run"), 0, machine.last_output())
+                self.assertIn(f"the shot database goes {way} from {BASE_REVISION} to {revision}", machine.last_output())
+                self.assertEqual(machine.stage(mount), 0, machine.last_output())
+                self.assertEqual((machine.read_history(), machine.history_files()), (before, ["history.sqlite"]))
+
+    def assertNotTaken(self, reason, code, detail=None, **options):
+        machine = self.machine
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"}, **options)
+        self.assertEqual(machine.stage(mount), code, machine.last_output())
+        self.assertIn(f"REFUSED {reason}", machine.last_output())
+        self.assertIsNone(machine.journal()["staged"])
+        self.assertHistoryUntouched()
+        return detail
+
+    def assertHistoryUntouched(self):
+        self.assertEqual(self.machine.read_history(), (BASE_REVISION, ["recorded before"], [OLD_REVISION, BASE_REVISION]))
+        self.assertEqual(self.machine.history_files(), ["history.sqlite"])
+
+    def test_a_revision_neither_backend_knows_is_refused(self):
+        self.assertNotTaken("db_revision", 26, revision="000000000000", backend={
+            "Meticulous-Db-Revision": "000000000000", "Meticulous-Db-Revisions": "ebb6a77afd0e 000000000000",
+        })
+
+    def test_a_downgrade_needs_an_installed_backend_that_can_convert(self):
+        # Its package says so with the list of revisions. The one of the release does not count: it is the older.
+        for spoil in (
+            lambda fields: fields.pop("Meticulous-Db-Revisions"),
+            lambda fields: fields.update({"Meticulous-Db-Revisions": f"{BASE_REVISION}"}),
+            lambda fields: fields.update({"Meticulous-Db-Revisions": f"{OLD_REVISION}, {BASE_REVISION}"}),
+            lambda fields: fields.update({"Meticulous-Db-Revisions": f"{BASE_REVISION} {OLD_REVISION} {BASE_REVISION}"}),
+        ):
+            spoil(self.new_machine().fields[BACKEND])
+            self.assertNotTaken("db_revision", 26, revision=OLD_REVISION, backend=backend_at(OLD_REVISION))
+        # A backend that is only half installed converts nothing.
+        self.new_machine().dpkg[BACKEND] = ("iF ", "1.0.0")
+        self.assertNotTaken("db_revision", 26, revision=OLD_REVISION, backend=backend_at(OLD_REVISION))
+
+    def test_an_upgrade_needs_a_release_that_says_what_it_converts(self):
+        self.assertNotTaken("db_revision", 26, revision=NEW_REVISION, backend={"Meticulous-Db-Revision": NEW_REVISION})
+
+    def test_a_system_that_could_not_undo_it_does_not_take_it(self):
+        # The copy of the tool in the root filesystem ends the transaction when the release's cannot.
+        for revision in (OLD_REVISION, NEW_REVISION):
+            self.new_machine().launcher_migrates = False
+            self.assertNotTaken("db_revision", 26, revision=revision, backend=backend_at(revision))
+            # It takes everything else as ever.
+            self.assertEqual(self.machine.stage(self.machine.bundle("R2", {BACKEND: "1.1.0"})), 0)
+
+    def test_the_copies_need_room(self):
+        machine = self.machine
+        with contextlib.closing(sqlite3.connect(machine.paths.history_db)) as connection, connection:
+            connection.execute("CREATE TABLE filler (data)")
+            connection.execute("INSERT INTO filler VALUES (zeroblob(8 << 20))")
+        machine.free_user = tool.USER_HEADROOM + (16 << 20)
+        mount = machine.bundle("R1", {BACKEND: "1.1.0"}, revision=OLD_REVISION, backend=backend_at(OLD_REVISION))
+        self.assertEqual(machine.stage(mount), 24, machine.last_output())
+        self.assertEqual(machine.stage(machine.bundle("R2", {BACKEND: "1.1.0"})), 0, "nothing is converted for this one")
+        machine.free_user += 16 << 20
+        self.assertEqual(machine.stage(mount), 0, machine.last_output())
+
+    def test_what_a_power_cut_left_in_the_log_is_the_revision(self):
+        # A conversion that is only in the write-ahead log, as a power cut leaves it.
+        machine = self.machine
+        path = machine.paths.history_db
+        log = path.with_name(path.name + "-wal")
+        connection = sqlite3.connect(path, isolation_level=None)
+        connection.execute("PRAGMA wal_autocheckpoint=0").fetchall()
+        connection.execute("UPDATE alembic_version SET version_num = ?", (OLD_REVISION,))
+        files = {file: file.read_bytes() for file in (path, log)}
+        connection.close()
+        for file, data in files.items():
+            file.write_bytes(data)
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)) as stale:
+            self.assertEqual(stale.execute("SELECT version_num FROM alembic_version").fetchone(), (BASE_REVISION,))
+        real, seen = sqlite3.connect, []
+
+        def connect(database, **options):
+            seen.append(database)
+            if database.endswith("?mode=ro"):
+                raise sqlite3.OperationalError("unable to open database file")
+            return real(database, **options)
+
+        for file, data in files.items():
+            file.write_bytes(data)
+        with mock.patch.object(sqlite3, "connect", connect):
+            self.assertEqual(tool.db_revision(machine.paths), OLD_REVISION)
+            # Without anything in it, the file can be read as it is.
+            self.assertFalse(log.exists())
+            self.assertEqual(tool.db_revision(machine.paths), OLD_REVISION)
+        self.assertEqual([uri.partition("?")[2] for uri in seen],
+                         ["mode=ro", "mode=rw", "mode=ro", "mode=ro&immutable=1"])
+
+    # -- down ----------------------------------------------------------------
+
+    def test_the_outgoing_backend_takes_the_database_down(self):
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        backend = str(machine.paths.backend_binary)
+        order = [
+            self.position("systemctl", "mask"), self.position("systemctl", "stop", BACKEND_UNIT),
+            self.position(backend, "migrate-db", OLD_REVISION), self.position("dpkg", "--force-confold"),
+            self.position("systemctl", "start", BACKEND_UNIT),
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(len(machine.commands(backend)), 1)
+        self.assertEqual(machine.last()["db"], {
+            "current": BASE_REVISION, "target": OLD_REVISION, "migration": "down", "moved": True,
+        })
+        self.assertIn("applying:migrate", machine.seen_steps)
+        self.assertHistory(OLD_REVISION, [OLD_REVISION], [PACKED, "history.sqlite"])
+
+    def test_the_copy_of_before_a_downgrade_is_kept_packed(self):
+        machine = self.machine
+        with contextlib.closing(sqlite3.connect(machine.paths.history_db)) as connection, connection:
+            connection.executemany("INSERT INTO shot VALUES (?)", [(f"Espresso number {n}",) for n in range(5000)])
+        size = machine.paths.history_db.stat().st_size
+        self.stage_at(OLD_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        revision, shots, data = self.kept()
+        # It has what the older revision has no place for, and is the database of right before.
+        self.assertEqual((revision, data), (BASE_REVISION, [OLD_REVISION, BASE_REVISION]))
+        self.assertEqual((shots[0], len(shots)), ("recorded before", 5001))
+        self.assertLess(machine.paths.packed_copy.stat().st_size, size / 4)
+        self.assertEqual(stat.S_IMODE(machine.paths.packed_copy.stat().st_mode), 0o600)
+        self.assertEqual(machine.history_files(), [PACKED, "history.sqlite"])
+        self.assertIn("is kept, packed from", machine.last_output())
+
+    def test_the_apps_do_not_wait_for_the_packing(self):
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        ran = []
+
+        def pack(paths):
+            ran.append([machine.units[unit]["active"] and not machine.masked(unit) for unit in APP_UNITS])
+            self.assertIsNone(machine.journal()["active"])
+
+        with mock.patch.object(tool, "pack_copy", pack):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+            self.assertEqual(ran, [[True] * 3])
+            self.assertEqual(machine.run(), 0, machine.last_output())
+            self.assertEqual(len(ran), 2, "the next run packs what is not packed")
+
+    def test_a_copy_that_cannot_be_packed_stays_and_is_packed_later(self):
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        with mock.patch.object(lzma, "open", side_effect=MemoryError()):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertIn("stays unpacked", machine.last_output())
+        self.assertEqual(machine.history_files(), [KEPT, "history.sqlite"])
+        before = self.kept()
+        # A packed file that is not the same is not trusted either.
+        with mock.patch.object(tool, "sha256_file", lambda path: "0" * 64):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertEqual(machine.history_files(), [KEPT, "history.sqlite"])
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertEqual((machine.history_files(), self.kept()), ([PACKED, "history.sqlite"], before))
+
+    def test_the_next_release_lets_go_of_the_kept_copy(self):
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        # One that fails does not.
+        self.stage("R2", {DIAL: "1.2.0", BACKEND: "1.1.0"}, payload=[DIAL], revision=OLD_REVISION,
+                   backend=backend_at(OLD_REVISION))
+        machine.broken.add((DIAL, "1.2.0"))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", "R1")
+        self.assertEqual(self.kept()[0], BASE_REVISION)
+        self.stage("R3", {DIAL: "1.3.0", BACKEND: "1.1.0"}, payload=[DIAL], revision=OLD_REVISION,
+                   backend=backend_at(OLD_REVISION))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R3")
+        self.assertHistory(OLD_REVISION, [OLD_REVISION])
+
+    def test_another_downgrade_replaces_the_kept_copy(self):
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        oldest = REVISIONS[0]
+        self.stage("R2", {BACKEND: "1.0.5"}, revision=oldest, backend=backend_at(oldest))
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R2")
+        self.assertHistory(oldest, [], [PACKED, "history.sqlite"])
+        self.assertEqual(self.kept()[0::2], (OLD_REVISION, [OLD_REVISION]))
+
+    def test_a_downgrade_that_fails_gets_the_copy_back(self):
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        self.break_backend("1.1.0")
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        # What the older revision had no place for is there again, and no conversion was needed.
+        self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION])
+        self.assertEqual(len(machine.commands(str(machine.paths.backend_binary))), 1)
+        self.assertEqual(machine.read_history()[1], ["recorded before", "recorded later"])
+        self.assertFalse(machine.last()["db"]["moved"])
+        self.assertNotIn("database", machine.last()["rollback"])
+
+    def test_a_copy_that_cannot_be_put_back_is_kept(self):
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        self.break_backend("1.1.0")
+        with mock.patch.object(tool, "restore_database", side_effect=tool.DbError("it is in use")):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        # The backend of before converts it up again by itself.
+        self.assertHistory(BASE_REVISION, [OLD_REVISION], [PACKED, "history.sqlite"])
+        self.assertEqual(self.kept()[0::2], (BASE_REVISION, [OLD_REVISION, BASE_REVISION]))
+
+    def test_a_database_that_cannot_be_converted_is_a_refusal(self):
+        def in_use(machine):
+            machine.migrate_fails = lambda revision: True
+
+        def no_copy(machine):
+            patcher = mock.patch.object(tool, "copy_database", side_effect=tool.DbError("the disk is full"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        for spoil in (in_use, no_copy):
+            with self.subTest(spoil.__name__):
+                machine = self.new_machine()
+                tx_id = self.stage_at(OLD_REVISION)
+                spoil(machine)
+                self.assertEqual(machine.run(), 0, machine.last_output())
+                self.assertSettled("refused", PLATFORM)
+                tx = machine.last()
+                self.assertEqual((tx["id"], tx["error"]["reason"], tx["error"]["detail"]),
+                                 (tx_id, "db_revision", "db_conversion"))
+                self.assertEqual(machine.commands("dpkg", "--force-confold"), [])
+                self.assertEqual(machine.journal()["bad"], {})
+                self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION])
+
+    def test_a_database_somebody_has_open_is_neither_copied_over_nor_lost(self):
+        machine = self.machine
+        paths = machine.paths
+        saved = paths.history_db.with_name("saved.sqlite")
+        tool.copy_database(paths, saved)
+        convert(paths.history_db, OLD_REVISION)
+        holder = sqlite3.connect(paths.history_db, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN")
+        holder.execute("SELECT * FROM shot").fetchall()
+        with mock.patch.object(tool, "DB_TIMEOUT", 0.05), self.assertRaises(tool.DbError):
+            tool.restore_database(paths, saved)
+        self.assertEqual(machine.read_history()[0], OLD_REVISION)
+        holder.close()
+        tool.restore_database(paths, saved)
+        self.assertEqual(machine.read_history(), (BASE_REVISION, ["recorded before"], [OLD_REVISION, BASE_REVISION]))
+        with contextlib.closing(sqlite3.connect(paths.history_db)) as connection:
+            self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+
+    def test_a_damaged_database_is_not_taken_for_a_copy(self):
+        machine = self.machine
+        paths = machine.paths
+        with contextlib.closing(sqlite3.connect(paths.history_db)) as connection, connection:
+            connection.executemany("INSERT INTO shot VALUES (?)", [("x" * 200,) for _ in range(2000)])
+        data = bytearray(paths.history_db.read_bytes())
+        data[-40960:-36864] = b"\xff" * 4096
+        paths.history_db.write_bytes(data)
+        with self.assertRaises(tool.DbError):
+            tool.copy_database(paths, paths.kept_copy)
+        self.assertFalse(paths.kept_copy.exists())
+
+    # -- up ------------------------------------------------------------------
+
+    def test_a_newer_backend_takes_the_database_up_when_it_starts(self):
+        machine = self.machine
+        self.stage_at(NEW_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertEqual(machine.commands(str(machine.paths.backend_binary)), [])
+        self.assertHistory(NEW_REVISION, [OLD_REVISION, BASE_REVISION])
+        self.assertEqual(machine.read_history()[1], ["recorded before", "recorded later"])
+
+    def test_an_upgrade_that_fails_keeps_the_shots_made_since(self):
+        machine = self.machine
+        self.stage_at(NEW_REVISION)
+        self.break_backend("1.1.0")
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertEqual(machine.commands(str(machine.paths.backend_binary)),
+                         [[str(machine.paths.backend_binary), "migrate-db", BASE_REVISION]])
+        self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION])
+        self.assertEqual(machine.read_history()[1], ["recorded before", "recorded later", "recorded later"])
+
+    def test_an_upgrade_that_cannot_be_converted_back_gets_the_copy_back(self):
+        machine = self.machine
+        self.stage_at(NEW_REVISION)
+        self.break_backend("1.1.0")
+        machine.migrate_fails = lambda revision: True
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION])
+        self.assertEqual(machine.read_history()[1], ["recorded before", "recorded later"])
+
+    def test_an_upgrade_whose_backend_does_not_convert_is_taken_back(self):
+        # The backend only logs it and runs on without a history.
+        machine = self.machine
+        self.stage_at(NEW_REVISION)
+        machine.converts = False
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        error = machine.last()["error"]
+        self.assertEqual((error["reason"], error["detail"]), ("db_revision", "db_not_converted"))
+        self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION])
+
+    def test_a_database_that_lagged_behind_before_is_no_fault_of_the_release(self):
+        machine = self.machine
+        convert(machine.paths.history_db, OLD_REVISION)
+        machine.converts = False
+        self.stage_at(NEW_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+
+    def test_without_a_database_there_is_nothing_to_convert(self):
+        machine = self.machine
+        shutil.rmtree(machine.paths.history_db.parent)
+        for revision, release, version in ((NEW_REVISION, "R1", "1.1.0"), (OLD_REVISION, "R2", "1.0.5")):
+            self.stage_at(revision, release, version)
+            self.assertEqual(machine.run(), 0, machine.last_output())
+            self.assertSettled("applied", release)
+        self.assertFalse(machine.paths.history_db.parent.exists())
+
+    def test_a_factory_reset_meanwhile_is_not_undone(self):
+        # The database is gone when the release is taken back: the copy does not bring it back.
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        machine.cut_step = "verifying:smoke"
+        self.assertIsInstance(machine.run(), PowerCut)
+        shutil.rmtree(machine.paths.history_db.parent)
+        self.break_backend("1.1.0")
+        self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertFalse(machine.paths.history_db.parent.exists())
+
+    # -- further back ----------------------------------------------------------
+
+    def test_the_images_release_is_a_second_way_back_over_a_revision(self):
+        # R1 runs on a newer revision than the image. R2 fails, and so does putting R1 back.
+        machine = self.machine
+        self.stage_at(NEW_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        with contextlib.closing(sqlite3.connect(machine.paths.history_db)) as connection, connection:
+            connection.execute(f"INSERT INTO of_{NEW_REVISION} VALUES ('only here')")
+        self.stage_at(NEW_REVISION, "R2", "1.2.0", watcher="1.2.0")
+        self.assertEqual(machine.journal()["staged"]["rollback"], None)
+        machine.dpkg_fails = lambda fields: (fields["Package"], fields["Version"]) in ((WATCHER, "1.2.0"), (WATCHER, "1.0.0")) \
+            and machine.place().startswith(("applying", "rolling_back")) and machine.dpkg[BACKEND][1] != "1.0.0"
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        tx = machine.last()
+        self.assertEqual((tx["rollback"]["target"], tx["rollback"]["tried"]), ("base", ["from"]))
+        # A downgrade, so the copy of before is kept after it.
+        self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION], [PACKED, "history.sqlite"])
+        self.assertEqual(self.kept()[0::2], (NEW_REVISION, [OLD_REVISION, BASE_REVISION, NEW_REVISION]))
+
+    def test_back_to_the_images_release_by_hand(self):
+        machine = self.machine
+        self.stage_at(NEW_REVISION)
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertEqual(machine.main("restore", "--base"), 0, machine.last_output())
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("applied", PLATFORM)
+        self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION], [PACKED, "history.sqlite"])
+        self.assertEqual(self.kept()[0], NEW_REVISION)
+
+    def test_a_way_back_without_the_database_is_still_a_way_back(self):
+        machine = self.machine
+        self.stage_at(NEW_REVISION)
+        self.break_backend("1.1.0")
+        machine.migrate_fails = lambda revision: True
+        with mock.patch.object(tool, "restore_database", side_effect=tool.DbError("no")):
+            self.assertEqual(machine.run(), 0, machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertEqual(machine.last()["rollback"]["database"], "failed")
+        self.assertFalse(machine.history_works)
+        self.assertEqual(machine.read_history()[0], NEW_REVISION, "nothing in it is lost")
+
+    # -- interruptions -------------------------------------------------------
+
+    def test_a_backend_that_ran_in_between_costs_nothing(self):
+        # The run dies between the conversion and dpkg, and the units' failsafe starts the old
+        # backend: it takes the database up again, without what the older revision had dropped.
+        machine = self.machine
+        self.stage_at(OLD_REVISION)
+        machine.kill_on(lambda argv: argv[:2] == ["dpkg", "--force-confold"])
+        self.assertIsInstance(machine.run(), Killed)
+        machine.on_command = lambda argv: None
+        self.assertEqual((machine.place(), machine.read_history()[0]), ("applying:install", OLD_REVISION))
+        self.assertEqual(self.restart(), 0, machine.last_output())
+        self.assertSettled("applied", "R1")
+        self.assertHistory(OLD_REVISION, [OLD_REVISION], [PACKED, "history.sqlite"])
+        self.assertEqual(machine.read_history()[1], ["recorded before"] + ["recorded later"] * 2)
+        self.assertEqual(self.kept()[0::2], (BASE_REVISION, [OLD_REVISION, BASE_REVISION]))
+
+    def test_a_lost_journal_does_not_lose_the_copy(self):
+        def lose_the_journal_at(place):
+            machine = self.new_machine()
+            self.stage_at(OLD_REVISION)
+            machine.cut_step = place
+            self.assertIsInstance(machine.run(), PowerCut)
+            self.assertEqual(machine.read_history()[0], OLD_REVISION)
+            for path in machine.tree.glob("journal.json*"):
+                path.write_text("{")
+            return machine
+
+        # The release is in, and is taken back with the copy its transaction had.
+        machine = lose_the_journal_at("verifying:smoke")
+        self.assertEqual(machine.boot(), [0, 0], machine.last_output())
+        self.assertSettled("rolled_back", PLATFORM)
+        self.assertHistory(BASE_REVISION, [OLD_REVISION, BASE_REVISION])
+        # Before dpkg there is nothing to take back, and the old backend converts the database again.
+        machine = lose_the_journal_at("applying:install")
+        self.assertEqual(machine.boot(), [0], machine.last_output())
+        self.assertEqual(machine.run("timer"), 0, machine.last_output())
+        self.assertSettled(None, PLATFORM)
+        self.assertHistory(BASE_REVISION, [OLD_REVISION], [PACKED, "history.sqlite"])
+        self.assertEqual(self.kept()[0::2], (BASE_REVISION, [OLD_REVISION, BASE_REVISION]))
+
+    def test_the_other_slots_copies_are_not_touched(self):
+        machine = self.machine
+        files = [f"history.update-{slot}-1-0123456789ab.sqlite{end}" for slot in "AB" for end in ("", ".tmp")]
+        for name in files:
+            machine.paths.history_db.with_name(name).write_bytes(b"a copy")
+        machine.use_slot()
+        self.assertEqual(machine.run(), 0, machine.last_output())
+        # A whole one of this slot that no transaction names is kept, as it may be all there is.
+        self.assertEqual(machine.history_files(), [PACKED, "history.sqlite", *files[2:]])
+        self.assertEqual(lzma.decompress(machine.paths.packed_copy.read_bytes()), b"a copy")
+
+    CASES = {
+        "a downgrade": (OLD_REVISION, False, "applied"),
+        "an upgrade": (NEW_REVISION, False, "applied"),
+        "a downgrade that fails": (OLD_REVISION, True, "rolled_back"),
+        "an upgrade that fails": (NEW_REVISION, True, "rolled_back"),
+    }
+
+    def prepare_case(self, revision, fails):
+        self.stage_at(revision, dial="1.1.0")
+        if fails:
+            self.break_backend("1.1.0")
+
+    def assertCaseEnded(self, revision, *states):
+        """However it was interrupted: one whole release, its backend on a
+        database it can use, and nothing of before lost."""
+        machine = self.machine
+        if machine.paths.kept_copy.is_file():
+            self.assertEqual(machine.run("timer"), 0, machine.last_output())  # the next one packs it
+        self.assertSettled()
+        state = machine.last()["state"]
+        self.assertIn(state, states, machine.last().get("error"))
+        found, shots, data = machine.read_history()
+        self.assertTrue(machine.history_works)
+        self.assertEqual((found, shots[0]), (revision if state == "applied" else BASE_REVISION, "recorded before"))
+        # Everything is in the database, or in the copy that is kept. After an interruption there
+        # may be one that was not needed.
+        kept, everything = self.kept(), [OLD_REVISION, BASE_REVISION]
+        if data != everything:
+            self.assertIsNotNone(kept, "what the database lost is nowhere")
+        if kept is not None:
+            self.assertEqual((kept[0], kept[1][0], kept[2]), (BASE_REVISION, "recorded before", everything))
+        self.assertEqual(machine.history_files(), ([PACKED] if kept else []) + ["history.sqlite"])
+
+    def sweep_cases(self, interrupt, recover, names=tuple(CASES)):
+        for name in names:
+            revision, fails, state = self.CASES[name]
+            point = 0
+            while True:
+                point += 1
+                machine = self.new_machine()
+                self.prepare_case(revision, fails)
+                machine.effects = 0
+                interrupt(machine, point)
+                result = machine.run("idle")
+                if not isinstance(result, (PowerCut, Killed)):
+                    self.assertEqual(result, 0, machine.last_output())
+                    self.assertCaseEnded(revision, state)
+                    break
+                with self.subTest(name, point=point, at=str(result), place=machine.place()):
+                    machine.on_command = lambda argv: None
+                    codes = recover(machine)
+                    self.assertEqual(set(codes), {0}, machine.last_output())
+                    self.assertCaseEnded(revision, state)
+                    self.assertLessEqual(sum(self.counters(machine.last()).values()), 1)
+            self.assertGreater(point, 60)
+
+    def test_a_power_cut_at_any_point(self):
+        self.sweep_cases(lambda machine, point: setattr(machine, "cut_at", point), lambda machine: machine.boot())
+
+    def test_a_run_killed_at_any_point(self):
+        self.sweep_cases(
+            lambda machine, point: setattr(machine, "die_at", point), lambda machine: [self.restart("idle")],
+            ("a downgrade", "a downgrade that fails"),
+        )
+
+    def test_a_run_killed_at_any_command(self):
+        def interrupt(machine, point):
+            seen = []
+
+            def kill(argv):
+                seen.append(argv)
+                if len(seen) == point:
+                    machine.dying = Killed(" ".join(argv)[:80])
+                    raise machine.dying
+
+            machine.on_command = kill
+
+        self.sweep_cases(interrupt, lambda machine: [self.restart("idle")])
+
+    def test_a_power_cut_at_any_point_of_an_install_the_boot_begins(self):
+        for name in ("a downgrade", "a downgrade that fails"):
+            revision, fails, state = self.CASES[name]
+            point = 0
+            while True:
+                point += 1
+                machine = self.new_machine()
+                self.prepare_case(revision, fails)
+                machine.reboot()
+                machine.effects, machine.cut_at = 0, point
+                codes = [machine.main("boot")]
+                if not isinstance(codes[0], PowerCut):
+                    machine.finish_boot()
+                    machine.tick(2.0)
+                    codes.append(machine.main("run", "--trigger=boot"))
+                    if not isinstance(codes[1], PowerCut):
+                        self.assertEqual(codes, [0, 0], machine.last_output())
+                        self.assertCaseEnded(revision, state)
+                        break
+                with self.subTest(name, point=point, at=str(codes[-1]), place=machine.place()):
+                    self.assertEqual(set(machine.boot()), {0}, machine.last_output())
+                    self.assertCaseEnded(revision, state)
+            self.assertGreater(point, 60)
+
+    def test_a_second_power_cut_during_the_recovery(self):
+        # An install that is interrupted twice is taken back.
+        for first, name in (("applying:migrate", "a downgrade"), ("rolling_back:migrate", "a downgrade that fails"),
+                            ("rolling_back:migrate", "an upgrade that fails")):
+            revision, fails, _state = self.CASES[name]
+            states = ("rolled_back",) if fails else ("applied", "rolled_back")
+            point = 0
+            while True:
+                point += 1
+                machine = self.new_machine()
+                self.prepare_case(revision, fails)
+                machine.cut_step = first
+                self.assertIsInstance(machine.run("idle"), PowerCut)
+                machine.reboot()
+                machine.effects, machine.cut_at = 0, point
+                codes = [machine.main("boot")]
+                if not isinstance(codes[0], PowerCut):
+                    machine.finish_boot()
+                    codes.append(machine.main("run", "--trigger=boot"))
+                    if not isinstance(codes[1], PowerCut):
+                        self.assertEqual(codes, [0, 0], machine.last_output())
+                        self.assertCaseEnded(revision, *states)
+                        break
+                with self.subTest(name, first=first, point=point, at=str(codes[-1])):
+                    self.assertEqual(set(machine.boot()), {0}, machine.last_output())
+                    self.assertCaseEnded(revision, *states)
+            self.assertGreater(point, 20)
+
+
 class ProcessTests(InstallerTest):
     """What only real processes show: the file as python3 -I runs it, and the
     copy of a release started, watched and stopped for real."""
@@ -5717,7 +6436,9 @@ time.sleep(600)
         self.assertEqual(stat.S_IMODE(TOOL.stat().st_mode) & 0o111, 0o111)
         done = self.script("api")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
-        self.assertEqual(json.loads(done.stdout), {"installer_api": [1], "journal_schema": 1})
+        self.assertEqual(
+            json.loads(done.stdout), {"installer_api": [1], "journal_schema": 1, "db_migration": True},
+        )
         done = self.script("fly")
         self.assertEqual(done.returncode, 2)
         self.assertTrue(done.stdout.startswith("app-update: usage: "))
