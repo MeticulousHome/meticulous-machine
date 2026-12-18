@@ -70,7 +70,19 @@ repo_remote_rev() {
         ref="$(repo_var "$1" BRANCH)"
     fi
 
-    refs="$(git ls-remote "${url}" "refs/heads/${ref}" "refs/tags/${ref}" "refs/tags/${ref}^{}")" || return 1
+    # actions/checkout leaves the run's own token in this repository's config,
+    # and git sends it in place of the one the URL carries. That token sees no
+    # other private repository, so it is cleared. A failure is tried again, as
+    # it is often the network.
+    local attempt
+    for attempt in 1 2 3; do
+        if refs="$(git -c "http.https://github.com/.extraheader=" ls-remote "${url}" \
+            "refs/heads/${ref}" "refs/tags/${ref}" "refs/tags/${ref}^{}")"; then
+            break
+        fi
+        [[ "${attempt}" -lt 3 ]] || return 1
+        sleep 5
+    done
     # Prefer the branch, then the commit an annotated tag points to, then the tag.
     for wanted in "refs/heads/${ref}" "refs/tags/${ref}^{}" "refs/tags/${ref}"; do
         rev="$(awk -v r="${wanted}" '$2 == r { print $1 }' <<<"${refs}")"
