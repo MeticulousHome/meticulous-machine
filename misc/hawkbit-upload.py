@@ -103,6 +103,72 @@ INTERNAL_TESTING_TARGETS = [
     "meticulousReverencedCoffeeCanister-99900776",
 ]
 
+# hawkBit answers a list request with 50 entries unless told otherwise, and never with
+# more than 500.
+LIST_PAGE_SIZE = 500
+
+
+def channel_query(channel: str, bootmode: str) -> str:
+    return f'attribute.update_channel == "{channel}" and attribute.boot_mode == "{bootmode}"'
+
+
+def on_platform(platform: str) -> str:
+    """Machines whose running image is this platform release."""
+    return f'attribute.installed_version == "{platform}"'
+
+
+def off_platform(platform: str) -> str:
+    """The others. hawkBit's != does not match a machine that does not report the
+    attribute at all, as a few with old software do not, so those are named as well."""
+    return (
+        f'(attribute.installed_version != "{platform}" or '
+        "attribute.installed_version =is= null)"
+    )
+
+
+def app_distribution_name(channel: str) -> str:
+    """The name every app release of a channel has in hawkBit."""
+    return f"{channel} App"
+
+
+# The two filters that hand out a channel's releases. They are found by name and then
+# updated, so a name must not depend on the release.
+def platform_filter_name(channel: str, bootmode: str) -> str:
+    return (
+        f"Downloads from {channel} channel, boots from {bootmode}, "
+        "needs the latest version assigned"
+    )
+
+
+def app_filter_name(channel: str, bootmode: str) -> str:
+    return (
+        f"Downloads from {channel} channel, boots from {bootmode}, "
+        "app release for its system"
+    )
+
+
+def platform_filter_query(
+    channel: str, bootmode: str, distribution: str, platform: str
+) -> str:
+    """
+    Machines that need the channel's platform release and are not waiting for it.
+
+    A machine the channel gave any release before, be it a full image or an app release,
+    is left out: it gets the next image from the rollout, in its turn. What remains are the
+    machines that are new to the channel.
+    """
+    return (
+        f"{channel_query(channel, bootmode)} and {off_platform(platform)}"
+        f' and assignedDS.name != "{distribution}"'
+        f' and assignedDS.name != "{app_distribution_name(channel)}"'
+        f' and assignedDS.version != "{platform}"'
+        f' and installedDS.version != "{platform}"'
+    )
+
+
+def app_filter_query(channel: str, bootmode: str, platform: str) -> str:
+    return f"{channel_query(channel, bootmode)} and {on_platform(platform)}"
+
 
 def is_retryable_status(status_code: int) -> bool:
     """A 5xx means hawkBit itself (or a proxy in front of it) failed, not the request."""
@@ -287,6 +353,20 @@ class HawkbitMgmtClient:
                 )
 
         return req.json()
+
+    def get_list(self, endpoint: str) -> list:
+        """
+        Returns every entry of a list endpoint, page by page. Without a limit hawkBit only
+        answers with the 50 oldest entries, and app releases are never purged.
+        """
+        entries = []
+        while True:
+            page = self.get(f"{endpoint}?offset={len(entries)}&limit={LIST_PAGE_SIZE}")
+            content = page.get("content") or []
+            entries.extend(content)
+            total = page.get("total")
+            if not content or len(entries) >= (total if total is not None else 0):
+                return entries
 
     def post(
         self,
@@ -582,7 +662,7 @@ class HawkbitMgmtClient:
         """
         Updates an existing target filter with new name and query.
         """
-        return client.put(
+        return self.put(
             f"targetfilters/{filter_id}",
             {"name": name, "query": query},
         ).json()
@@ -592,8 +672,7 @@ class HawkbitMgmtClient:
         Returns all target filters.
 
         """
-        limit = 100
-        return self.get(f"targetfilters?limit={limit}")
+        return {"content": self.get_list("targetfilters")}
 
     def assignDS_to_targetfilter(
         self, filter_id: str, dist_id: str, action_type: str = "forced"
@@ -875,8 +954,7 @@ class HawkbitMgmtClient:
 
     def getRolloutByName(self, name):
         # Search for a rollout by name
-        rollouts = self.get("rollouts")
-        for rollout in rollouts.get("content", []):
+        for rollout in self.get_list("rollouts"):
             if rollout["name"] == name:
                 return rollout
         return None
@@ -889,8 +967,7 @@ class HawkbitMgmtClient:
             print(f"Error deleting rollout {rollout_id}: {e}")
 
     def getAllRollouts(self):
-        rollouts = self.get("rollouts")
-        return rollouts.get("content", [])
+        return self.get_list("rollouts")
 
     def get_rollout_thresholds(self, rollout_id):
         """
@@ -1234,10 +1311,10 @@ class HawkbitMgmtClient:
             return None
 
     def get_distributionsets_by_name(self, name: str):
-        all_distributions_response = self.get("distributionsets")
-        all_distributions: list = all_distributions_response.get("content", [])
         named_distributions = [
-            dist for dist in all_distributions if dist.get("name", "Unknown") == name
+            dist
+            for dist in self.get_list("distributionsets")
+            if dist.get("name", "Unknown") == name
         ]
         if len(named_distributions) == 0:
             return None
@@ -1245,9 +1322,8 @@ class HawkbitMgmtClient:
 
     def get_softwaremodule_by_name(self, name, module_type="os", version: str = None):
         # Search for a software module by name and version
-        modules = self.get("softwaremodules")
         mods = []
-        for module in modules.get("content", []):
+        for module in self.get_list("softwaremodules"):
             if module["name"] == name:
                 mods.append(module)
         if version is not None:
@@ -1331,6 +1407,7 @@ class HawkbitMgmtClient:
         module_ids: list = [],
         dist_type: str = "os",
         os_bundle_name: str = None,
+        required_migration_step: bool = False,
     ):
         # This exact version may already be in hawkBit, e.g. published earlier with
         # --distribution-only. Use it as it is: uploading it again would replace its
@@ -1369,6 +1446,11 @@ class HawkbitMgmtClient:
                 f"Distribution set '{distribution_name}' version {self.version} already "
                 f"exists as id={existing_dist['id']} with its artifact. Using it as it is."
             )
+            if required_migration_step and not existing_dist.get("requiredMigrationStep"):
+                print(
+                    "It was published without the required migration step flag, so a newer "
+                    "assignment cancels it on a machine that has not installed it yet."
+                )
             self.id["newDistributionset"] = existing_dist["id"]
             self.id["newSoftwaremodule"] = module["id"]
             self.id["artifact"] = artifacts[0]["id"]
@@ -1390,6 +1472,7 @@ class HawkbitMgmtClient:
                 "version": str(self.version),
                 "modules": [{"id": module_id} for module_id in modules_list],
                 "type": dist_type,
+                "requiredMigrationStep": required_migration_step,
             }
         ]
 
@@ -1525,6 +1608,10 @@ def ensure_filter(
         print(f"Filter name '{name}' already exists, updating the query")
         filter_to_update = update_filters[0]
         filter_id = filter_to_update["id"]
+        if filter_to_update.get("autoAssignDistributionSet"):
+            # Otherwise the previous release would go to the machines of the new query
+            # until the new one is set below.
+            client.deleteAutoAssignDS(filter_id)
         filter = client.update_targetfilter(filter_id, name, query)
     elif len(requested_filter) > 0:
         print(f"Target filter already exists: {name}")
@@ -1550,6 +1637,155 @@ def ensure_filter(
 
     requested_filter = [f for f in filters if f["query"] == query]
     return requested_filter[0]
+
+
+def find_filter(client, name: str):
+    filters = client.get_all_targetfilters().get("content") or []
+    return next((entry for entry in filters if entry["name"] == name), None)
+
+
+def withdraw_app_release(
+    client, channel: str, bootmode: str, platform: str, dry_run: bool = False
+):
+    """
+    Stops handing out the app release of an earlier platform.
+
+    Goes before the channel's open actions are cancelled for a new image: the reconciler
+    would give a machine the old app release back as soon as its action is gone. An app
+    release for this very platform stays, the image is only being uploaded again.
+    """
+    name = app_filter_name(channel, bootmode)
+    app_filter = find_filter(client, name)
+    if not app_filter or not app_filter.get("autoAssignDistributionSet"):
+        return
+    if app_filter["query"] == app_filter_query(channel, bootmode, platform):
+        print(f"Keeping the app release of '{name}', it is for {platform}")
+        return
+    if dry_run:
+        print(f"[DRY RUN] Would remove auto-assignment from filter '{name}'")
+        return
+    print(f"Removing auto-assignment from filter '{name}', it is for an earlier image")
+    client.deleteAutoAssignDS(app_filter["id"])
+
+
+def publish_app_release(
+    client,
+    bundle: str,
+    distribution_name: str,
+    software_module_name: str,
+    version: str,
+    channel: str,
+    bootmode: str,
+    platform: str,
+    distribution_only: bool = False,
+    dry_run: bool = False,
+) -> bool:
+    """
+    Publishes an app release: one distribution set with one module and one artifact,
+    handed out by a target filter to the machines that run its platform.
+
+    Other than a full image it has no rollout, cancels no open action (it would cancel the
+    full image a machine is still waiting for) and purges no earlier release. With
+    `distribution_only` no machine gets it until this is run again without.
+
+    Returns whether everything that was asked for is in place.
+    """
+    prefix = "[DRY RUN] " if dry_run else ""
+    if distribution_name != app_distribution_name(channel):
+        # The platform filter knows the machines with an app release by this name.
+        print(
+            f"The distribution set of an app release must be named "
+            f"'{app_distribution_name(channel)}', not '{distribution_name}'"
+        )
+        return False
+
+    # What the channel gives out is the image its filter assigns. An app release for any
+    # other would reach nobody, or only machines that are about to leave that image.
+    platform_filter = find_filter(client, platform_filter_name(channel, bootmode))
+    platform_id = (platform_filter or {}).get("autoAssignDistributionSet")
+    if not platform_id:
+        print(
+            f"Channel '{channel}' hands out no full image, so there is no system this app "
+            "release could be for"
+        )
+        return False
+    platform_dist = client.get_distributionset(platform_id)
+    if platform_dist["version"] != platform:
+        print(
+            f"App release {version} is for {platform}, but channel '{channel}' hands out "
+            f"{platform_dist['version']}. Build it again for that one"
+        )
+        return False
+
+    if dry_run:
+        print_dry_run_distribution_plan(
+            distribution_name, software_module_name, version, bundle
+        )
+        dist_id = "<dry-run-distribution-set-id>"
+    else:
+        print(f"Pushing app release {version} for {platform}")
+        dist_id, _, _ = client.push_new_distribution_set_with_os(
+            distribution_name,
+            software_module_name,
+            description=f"App release for {platform}",
+            os_bundle_name=bundle,
+        )
+        if dist_id is None:
+            print(f"failed to push app release '{distribution_name}' {version}")
+            return False
+
+    if distribution_only:
+        print(
+            f"\n{prefix}App release {version} is held: no filter hands it out. Assign "
+            f"'{distribution_name}' version '{version}' to a machine on {platform} by hand "
+            "to test it, then run this again without --distribution-only."
+        )
+        return True
+
+    # A platform filter from before app releases would send the image again to every
+    # machine that takes this one.
+    print("\nSetting up distribution auto-assignment for machines on another system")
+    platform_query = platform_filter_query(
+        channel, bootmode, platform_dist["name"], platform
+    )
+    if platform_filter["query"] == platform_query:
+        print(f"{prefix}Target filter is up to date: {platform_filter['name']}")
+    else:
+        ensure_filter(
+            client,
+            platform_query,
+            platform_filter["name"],
+            dist_id=platform_id,
+            dry_run=dry_run,
+        )
+
+    print(f"\nSetting up distribution auto-assignment for machines on {platform}")
+    app_query = app_filter_query(channel, bootmode, platform)
+    app_filter = ensure_filter(
+        client,
+        app_query,
+        app_filter_name(channel, bootmode),
+        dist_id=dist_id,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        targets = client.get_all_targets_by_filter(app_query)
+        print(f"[DRY RUN] Machines that match it now: {len(targets)}")
+        for target in targets:
+            print(f"[DRY RUN]   - {target_display_name(target)}")
+        return True
+
+    # ensure_filter() only prints when an assignment fails. Here it is all that delivers
+    # the release.
+    platform_filter = client.get_targetfilter(platform_filter["id"])
+    app_filter = client.get_targetfilter(app_filter["id"])
+    in_place = (
+        platform_filter.get("autoAssignDistributionSet") == platform_id
+        and app_filter.get("autoAssignDistributionSet") == dist_id
+    )
+    if not in_place:
+        print("\nfinished with errors: the target filters do not assign these releases")
+    return in_place
 
 
 def get_max_number_of_historic_distributions(distribution_name: str) -> int:
@@ -1632,7 +1868,11 @@ def print_dry_run_rollout_group_summary(client, groups, rollout_filter_query=Non
 
 
 def print_dry_run_distribution_plan(
-    distribution_name, software_module_name, version, bundle
+    distribution_name,
+    software_module_name,
+    version,
+    bundle,
+    required_migration_step=False,
 ):
     print("\n[DRY RUN] Distribution upload plan:")
     print(
@@ -1641,6 +1881,7 @@ def print_dry_run_distribution_plan(
     print(f"[DRY RUN]   Would upload artifact: {os.path.basename(bundle)}")
     print(
         f"[DRY RUN]   Would create distribution set '{distribution_name}' version '{version}'"
+        + (", flagged as a required migration step" if required_migration_step else "")
     )
 
 
@@ -1747,6 +1988,15 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--platform",
+        help=(
+            "The bundle is an app release for this platform release (the version of a full "
+            "image), e.g. 2026M1631-nightly. Only machines that run it are assigned the "
+            "bundle, by a target filter of its own and without a rollout. Without this the "
+            "bundle is a full image."
+        ),
+    )
+    parser.add_argument(
         "--rollout-manager-url",
         help=(
             "Base URL of the Rollout Manager admin API. Defaults to the /rollout-manager "
@@ -1770,8 +2020,30 @@ if __name__ == "__main__":
 
     if args.dry_run:
         print("[DRY RUN] No changes will be sent to Hawkbit.")
+
+    if args.platform:
+        published = publish_app_release(
+            client,
+            bundle=args.bundle,
+            distribution_name=distribution_name,
+            software_module_name=software_module_name,
+            version=args.version,
+            channel=args.channel,
+            bootmode=args.bootmode,
+            platform=args.platform,
+            distribution_only=args.distribution_only,
+            dry_run=args.dry_run,
+        )
+        print("\nfinished!" if published else "\nthe app release was not published")
+        exit(0 if published else 1)
+
+    if args.dry_run:
         print_dry_run_distribution_plan(
-            distribution_name, software_module_name, args.version, args.bundle
+            distribution_name,
+            software_module_name,
+            args.version,
+            args.bundle,
+            required_migration_step=True,
         )
         dist_id = "<dry-run-distribution-set-id>"
         module_id = "<dry-run-software-module-id>"
@@ -1779,7 +2051,14 @@ if __name__ == "__main__":
     else:
         print("Pushing new distribution set")
         (dist_id, module_id, artifact_id) = client.push_new_distribution_set_with_os(
-            distribution_name, software_module_name, os_bundle_name=args.bundle
+            distribution_name,
+            software_module_name,
+            os_bundle_name=args.bundle,
+            # The target filters already keep an app release away from a machine that still
+            # waits for this image. The flag is for the rest, such as an app release that
+            # is assigned by hand: with it hawkBit does not cancel the image. Nor does it
+            # when the machine changes its channel meanwhile.
+            required_migration_step=True,
         )
         if dist_id is None:
             print(
@@ -1838,7 +2117,7 @@ if __name__ == "__main__":
     #     print(json.dumps(rollout, indent=2))
 
     # Build the targetFilterQuery for the current channel
-    current_channel_query = f'attribute.update_channel == "{args.channel}" and attribute.boot_mode == "{args.bootmode}"'
+    current_channel_query = channel_query(args.channel, args.bootmode)
 
     # Debug prints added here
     print(f"Current channel query: {current_channel_query}")
@@ -1862,6 +2141,9 @@ if __name__ == "__main__":
         and rollout.get("name") != rollout_name
     ]
 
+    withdraw_app_release(
+        client, args.channel, args.bootmode, args.version, dry_run=args.dry_run
+    )
     client.deleteAllActionsForChannel(
         current_channel_query, channel=args.channel, dry_run=args.dry_run
     )
@@ -1921,18 +2203,22 @@ if __name__ == "__main__":
         print("No rollout was created. Relying on filter query instead")
 
     print("\nSetting up distribution auto-assignment for new machines")
-    distribution_channel_query = f'{current_channel_query} and assignedDS.name != "{distribution_name}" and assignedDS.version != "{args.version}" and installedDS.version != "{args.version}"'
+    distribution_channel_query = platform_filter_query(
+        args.channel, args.bootmode, distribution_name, args.version
+    )
     channel_filter = ensure_filter(
         client,
         distribution_channel_query,
-        f"Downloads from {args.channel} channel, boots from {args.bootmode}, needs the latest version assigned",
+        platform_filter_name(args.channel, args.bootmode),
         dist_id=dist_id,
         dry_run=args.dry_run,
     )
 
     print("\nSetting up debug query for machines which might have gone wrong")
+    # By what the machine runs, not by what hawkBit installed last: that is an app release
+    # on every machine that took one.
     distribution_channel_query = (
-        f'{current_channel_query} and installedDS.version != "{args.version}"'
+        f"{current_channel_query} and {off_platform(args.version)}"
     )
     channel_filter = ensure_filter(
         client,
