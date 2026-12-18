@@ -193,11 +193,11 @@ jobs:
           }
 
           function require_trusted() {
-            if only_pages_failed "$2"; then
-              echo "::warning::$1 $2 failed only its Pages deploy; the bench branch takes it"
-              return 0
-            fi
             if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$2" --jq "$trusted")" != "true" ]; then
+              if only_pages_failed "$2"; then
+                echo "::warning::$1 $2 failed only its Pages deploy; the bench branch takes it"
+                return 0
+              fi
               echo "::error::$1 $2 is not a successful image build of nightly, beta, stable or app-update-bench in this repository"
               exit 1
             fi

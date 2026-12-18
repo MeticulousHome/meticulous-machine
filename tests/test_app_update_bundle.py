@@ -880,7 +880,8 @@ class RunCheckTests(unittest.TestCase):
             '.conclusion == "success"',
         ):
             self.assertIn(condition, self.script)
-        self.assertEqual(re.findall(r'head_branch == "([^"]+)"', self.script), ["nightly", "beta", "stable", "app-update-bench"])
+        trusted = self.script.split("trusted='", 1)[1].split("'", 1)[0]
+        self.assertEqual(re.findall(r'head_branch == "([^"]+)"', trusted), ["nightly", "beta", "stable", "app-update-bench"])
         self.assertTrue((WORKFLOW.parent / "build-nightly-image.yml").is_file())
 
     def test_predicate_is_the_handler_bundles_plus_the_bench_branch(self):
