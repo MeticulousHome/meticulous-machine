@@ -1,0 +1,116 @@
+{
+  "schema": 1,
+  "release": "2026M1647-app-update-bench",
+  "kind": "app",
+  "channel": "app-update-bench",
+  "platform": "2026M1643-app-update-bench",
+  "run_id": 50424156404,
+  "commits": {
+    "BACKEND": "ed41ac9c505f5bfa91fd420610fbc7d5a53329e0",
+    "DIAL": "f19b9d8d2e32698d0dea943e01785d829de5bdd0",
+    "WATCHER": "a9b292dd6e8207147e5fbce6e7cdab9cddaa68de",
+    "WEB_APP": "363c596d68b336de3695bc30f811449e82a75769",
+    "PLOTTER_UI": "0799f98f7afb0fab370defdbb49ba89a5605e7f0",
+    "CRASH_REPORTER": "50c6738ee24fb2c61d994ffd237642c51328c370",
+    "FIRMWARE": "7220545c2772c697d13fddf6a63eebc4fffe4fd7"
+  },
+  "payload": [
+    "meticulous-backend",
+    "meticulous-watcher"
+  ],
+  "lock": {
+    "schema": 2,
+    "release": {
+      "version": "2026M1647-app-update-bench",
+      "kind": "app"
+    },
+    "image": {
+      "version": "2026M1643-app-update-bench",
+      "channel": "app-update-bench"
+    },
+    "apps": {
+      "meticulous-backend": {
+        "package": "meticulous-backend",
+        "packaged": true,
+        "installed": true,
+        "version": "1.0.0+ged41ac9c",
+        "architecture": "arm64",
+        "sha256": "b23cb6d8e672cddd0e923237c22e7f9525f3fbb6ff9a8a7aa345f3568f8b0007",
+        "size": 12816416,
+        "filename": "meticulous-backend_1.0.0+ged41ac9c_arm64.deb",
+        "db_revision": "be4c40000001"
+      },
+      "meticulous-dial": {
+        "package": "meticulous-dial",
+        "packaged": true,
+        "installed": true,
+        "version": "1.105.1+1854.gf19b9d8d",
+        "architecture": "arm64",
+        "sha256": "f11e1497a847574bedf0b5eacafb1250024aace8e74f6ef4c547e93116cddcbe",
+        "size": 6127468,
+        "filename": "meticulous-dial.deb"
+      },
+      "meticulous-watcher": {
+        "package": "meticulous-watcher",
+        "packaged": true,
+        "installed": true,
+        "version": "1.0.0+ga9b292dd",
+        "architecture": "arm64",
+        "sha256": "386d7b16c95b815fdf37ba58fe9b4cb2dd50b146dcd482aa25f40beabe6c0ce7",
+        "size": 1336268,
+        "filename": "meticulous-watcher_1.0.0+ga9b292dd_arm64.deb"
+      },
+      "meticulous-web-ui": {
+        "package": "meticulous-web-ui",
+        "packaged": true,
+        "installed": true,
+        "version": "1.0.0+g363c596d",
+        "architecture": "all",
+        "sha256": "57a6eec69949f877bbd7cec5f46c73fc239f57f7b1fffaed6b7f639ac4aa3049",
+        "size": 2079440,
+        "filename": "meticulous-web-ui_1.0.0+g363c596d_all.deb"
+      },
+      "meticulous-plotter-ui": {
+        "package": "meticulous-plotter-ui",
+        "packaged": true,
+        "installed": true,
+        "version": "1.0.0+g0799f98f",
+        "architecture": "all",
+        "sha256": "156e1c445d792d131a4f09dca38815f41f11f5c4f2c9d8464feae1cd80ae9755",
+        "size": 1966496,
+        "filename": "meticulous-plotter-ui_1.0.0+g0799f98f_all.deb"
+      },
+      "meticulous-crash-reporter": {
+        "package": "meticulous-crash-reporter",
+        "packaged": true,
+        "installed": true,
+        "version": "1.0.0+g50c6738e",
+        "architecture": "arm64",
+        "sha256": "dfadbdfcf4d0e5164b569d9267fafc1951248b5a9fce7624f391c613b63fcebe",
+        "size": 3117696,
+        "filename": "meticulous-crash-reporter_1.0.0+g50c6738e_arm64.deb"
+      },
+      "meticulous-firmware": {
+        "package": "meticulous-firmware",
+        "packaged": true,
+        "installed": true,
+        "version": "0.2.24-491-g7220545c",
+        "architecture": "all",
+        "sha256": "4f311d35dfdf45680f145480f20255a3365b340f24f5196f8621076c180b834d",
+        "size": 442864,
+        "filename": "meticulous-firmware_0.2.24-491-g7220545c_all.deb"
+      }
+    }
+  },
+  "db_revisions": [
+    "ebb6a77afd0e",
+    "0bdd1c635e7a",
+    "1a598cd3ace3",
+    "470a6d3b0f44",
+    "8f4e7b2c9d10",
+    "b71d84a4c2ef",
+    "c4d2e9f1a7b3",
+    "be4c40000001"
+  ],
+  "published": "2026-12-19T01:19:19.960633Z"
+}
