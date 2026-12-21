@@ -17,7 +17,7 @@ talk to one bench machine as root over ssh. Check 2 talks to a hawkBit server an
 needs no machine. Results go to `bench-results/`, which git ignores.
 
 None of the scripts changes a value of the boot environment or marks a slot. Checks 1
-to 3 never reboot a machine. Check 4 does, in the four scenarios that are about a
+to 3 never reboot a machine. Check 4 does, in the five scenarios that are about a
 reboot or a power loss, and only when it is started with `--allow-reboot`. What the
 checks do cause, indirectly:
 
@@ -367,7 +367,7 @@ The machine side of app updates is one tool, `meticulous-app-update`. It runs as
 handler of an app bundle and stages the release; the apply step
 (`meticulous-app-update@<trigger>.service`) installs, verifies and commits it or rolls it
 back, started by the backend once the machine rests (`idle`), the 03:00 timer, a boot, or
-by hand. The check plays the 18 scenarios below on a bench machine. The assertions run on
+by hand. The check plays the 19 scenarios below on a bench machine. The assertions run on
 the machine, in `remote/app-bundle-worker.sh`; `check-app-bundle.sh` on the Mac delivers
 the bundles, pulls the triggers, takes a snapshot before and after every scenario and
 compares slot status and boot environment as check 1 does.
@@ -406,12 +406,20 @@ in its release name: `rauc_meticulous_app_bench-<role>[-<anything>].raucb`.
 | `r3` | `bench-r3` | `backend dial watcher` | | `r2` with another watcher |
 | `base` | `bench-base` | none | | no payload: pins exactly what the image pins |
 | `platform` | `bench-platform` | `backend` | `base-lock-run-id` of another image build | a release for another platform |
-| `dbgate` | `bench-dbgate` | `backend` | `db-revision` `000000000000` | a backend that claims another database revision |
+| `dbgate` | `bench-dbgate` | `backend` | `db-revision` `000000000000` | a backend that claims a database revision nobody knows. The gate is asked only when the backend changes, so scenario 6 starts from the image's backend, or from `r1`'s where the bundle has the image's |
+| `dbnext` | `bench-dbnext` | `backend` | a `debs-run-id` with the backend below | the image with a backend whose database is one revision ahead |
 | `firmware` | `bench-firmware` | `firmware` | a `debs-run-id` with another firmware | the image with another firmware |
 
 `debs-run-id` is a second build of `app-update-bench`, made after a commit on the
 backend, Dial and watcher branches of its version set, so that these three packages
 differ from the image's. `r1`, `r2` and `r3` take their packages from that one run.
+
+`dbnext` needs a backend nobody ships: `bench/backend-next-revision.patch` gives the
+image's backend one more database revision, `be4c40000001`, with a table of its own. Apply
+it on a throwaway branch of meticulous-backend, made from the commit the image was built
+with, and build `app-update-bench` with that branch for the `debs-run-id`. The image's own
+installer has to be able to convert the database: `meticulous-app-update api` on the machine
+prints `"db_migration": true`. Its backend need not: the backend of `dbnext` converts both ways.
 
 ```sh
 gh workflow run build-app-bundle.yml -R MeticulousHome/meticulous-machine \
@@ -419,7 +427,7 @@ gh workflow run build-app-bundle.yml -R MeticulousHome/meticulous-machine \
 gh run download -R MeticulousHome/meticulous-machine -D bench-results/app-bundles <run id>
 ```
 
-Put the seven `.raucb` files into one folder, without subfolders. The workflow uploads
+Put the eight `.raucb` files into one folder, without subfolders. The workflow uploads
 nothing to hawkBit.
 
 ### 2. Run the check
@@ -429,7 +437,7 @@ bench/check-app-bundle.sh --bundles bench-results/app-bundles <ip> 1,2
 bench/check-app-bundle.sh --bundles bench-results/app-bundles --allow-reboot <ip> all
 ```
 
-`all` is 1 to 18 without 13. A scenario can be run on its own; it first brings the
+`all` is 1 to 19 without 13. A scenario can be run on its own; it first brings the
 machine to the release it starts from. Every scenario starts by answering all pending
 notifications through the API (scenario 17 keeps the ones it is about), masking the
 backend's own trigger (see "Trigger" below), `systemctl reset-failed
@@ -455,7 +463,7 @@ installed from there with `rauc install`, which the handler records as origin `m
 | 3 | Reboot with a bundle staged | `r1` | the boot unit finished before the backend started; `applied` with trigger `boot`; `meticulous-rauc.service` ran; no notification. Asks whether the splash screen showed "Installing update" |
 | 4 | `systemctl start meticulous-app-update@timer.service`, with a release staged and with nothing staged | `r1` | staged: `applied`, backend and Dial started once; nothing staged: backend and Dial restarted once, as every night; no notification either way |
 | 5 | Wrong platform | `platform` on the stick | handler exit 21; a notification carries the handler's sentence; no "Update Complete"; the OS update status ends at `IDLE` (needs a backend that knows the kind `app` of `UpdateFailed`; an older one shows `FAILED`. The handler ran, so the status is `IDLE` already when that signal comes: this shows that the script sends the kind, not the backend's reset of a `FAILED` RAUC left); no transaction; packages, files and lockfile unchanged |
-| 6 | Database gate | `dbgate` | handler exit 26; no transaction; packages, files and lockfile unchanged |
+| 6 | Database gate: a revision that neither the release's backend nor the installed one can convert to. From the base release, or from `r1` where the image has the bundle's backend | `dbgate`, `r1` | handler exit 26; no transaction; packages, files and lockfile unchanged; the database at its revision. Not run when the bundle has the backend of both the image and `r1` |
 | 7 | Rollback: the Dial is masked (`systemctl mask`, while it keeps running), then a release that restarts it is applied | `r1`, `r2` | `rolled_back`; dpkg back at the pins of `r1`; `app_update_error=smoke:...`; `app_smoke_*` set; no crash report started |
 | 8 | Back to base: with the `base` bundle, then with `restore --base` | `r1`, `base` | both `applied`; every package the plan installs comes from `base`; the cache is empty |
 | 9 | Skip releases both ways: `r1` to `r3`, then `r3` to `r1` | `r1`, `r3` | both `applied`; on the way down Dial and watcher come from `base` |
@@ -468,6 +476,7 @@ installed from there with `rauc install`, which the handler records as origin `m
 | 16 | Recall: `r2` is staged, then the bundle of the installed release arrives | `r1`, `r2` | handler exit 0 `already_installed`; `r2` is `superseded` (`recalled`); the next trigger applies nothing |
 | 17 | A notification is pending while a release that restarts only the Dial is applied | `r1`, `r2`; `platform` on the stick if nothing is pending | `applied`; the notification is still pending, and seen on the Dial after its ready animation |
 | 18 | Known bad: a hawkBit delivery rolls back twice and arrives a third time; then the same release by USB | `r1`, `r2`; `r2` on the stick | third hawkBit delivery: handler exit 30; by USB: staged with origin `usb` |
+| 19 | A newer database and back: `dbnext` is taken back during its checks, then installed; `restore --base` is taken back once the database is converted, then installed with a power loss at that place | `dbnext` | `rolled_back`, `applied`, `rolled_back`, `applied`; each time the database is whole, at the revision of the installed backend and has every shot, and the backend lists them; taken back from the downgrade it still has what only the newer revision has a place for; after the downgrade that is in one packed copy |
 
 How the script gets a machine into these situations:
 
@@ -490,7 +499,7 @@ How the script gets a machine into these situations:
   `morning` or a restart of the machine.
 - **Fault.** The installer has a bench hook: a root-owned file with one line,
   `hang@<state>:<step>` or `exit@<state>:<step>`, makes it sleep or exit at that step.
-  Scenarios 11, 14, 15 and 18 use it. In 14 it holds the installer at `verifying:smoke`
+  Scenarios 11, 14, 15, 18 and 19 use it. In 14 it holds the installer at `verifying:smoke`
   so that every power cut lands in the verification.
 - **Power loss** is `reboot -ff`: no unit is stopped and nothing is unmounted. `reboot`
   still syncs the file systems first, so it is milder than a pulled plug: a write of the
@@ -523,7 +532,9 @@ How the script gets a machine into these situations:
   is rolled back. The script unmasks and restarts the Dial afterwards, also when it is
   interrupted.
 
-What it changes besides the releases: `rauc-hawkbit-updater` is stopped during a hawkBit
+What it changes besides the releases: scenario 19 leaves a packed copy of the history
+database in `/meticulous-user/history`, as every downgrade does, until the next app release
+is installed; `rauc-hawkbit-updater` is stopped during a hawkBit
 delivery and started again; `disallow_firmware_flashing` is set in scenario 10 and put
 back once the image's firmware files are installed again; the work folder
 `/meticulous-user/bench-app-bundle` is removed at the end. If a run ends with other
@@ -564,8 +575,8 @@ status`, `central.raucs`, `BOOT_ORDER`, `BOOT_A_LEFT`, `BOOT_B_LEFT`, the whole
 
 - `CHECK 4: INCOMPLETE` (exit 2): nothing failed, but a `NOTRUN` line says what was not
   shown: a scenario that needs `--allow-reboot`, a stick that was not plugged in time,
-  an item nobody looked at, a machine without history database (6) or without an ESP32
-  that answers (10).
+  an item nobody looked at, a machine without history database (6, 19) or without an ESP32
+  that answers (10), an image whose installer cannot convert the database (19).
 - `CHECK 4: FAIL` (exit 1): see below. A scenario that fails in its setup stops there;
   the next one starts from the base release again.
 
@@ -591,6 +602,8 @@ includes the checks after the flash, so it is an upper bound.
 | an app unit is not running or still masked | The exit invariant does not hold on that path; `app-update-units-journal.txt` shows whether the failsafe ran. |
 | the boot unit finished after the backend started (3) | The apps started on packages dpkg was still changing. |
 | scenario 14 never reaches `rolled_back`, or 15 does not within the boot | A power cycle or a stuck installer during an apply does not end by itself. |
+| the history database is not at the installed backend's revision, or has fewer shots (19) | The conversion and dpkg came apart. `history.update-*` or `history.before-downgrade.*` in `/meticulous-user/history` is the database of before; keep it before anything else is installed. |
+| no packed copy after the downgrade (19) | The installer could not pack it, which its journal says, and tries again at the next run: `history.before-downgrade.sqlite` is the copy. |
 | `BOOT_ORDER`, a `BOOT_x_LEFT` or the booted slot changed | An app update reached the boot environment, or a boot was not marked good. After a scenario with power cuts, check the booted slot before anything else. |
 | the boot smoke result was rewritten (2) | An apply changed `boot_smoke_*`, which rollout gating reads as the result of the boot. |
 
