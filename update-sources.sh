@@ -155,6 +155,12 @@ function update_web() {
     echo "Cloning / Updating WebApp Repository"
     get_git_src ${WEB_APP_GIT} ${WEB_APP_BRANCH} \
         ${WEB_APP_SRC_DIR} ${WEB_APP_REV}
+    echo "Cloning / Updating Profile Editor Repository (optional)"
+    if ! get_git_src ${PROFILE_EDITOR_GIT} ${PROFILE_EDITOR_BRANCH} \
+        ${PROFILE_EDITOR_SRC_DIR} ${PROFILE_EDITOR_REV}; then
+        echo "Profile editor repo unavailable; building public web UI without embedded editor."
+        rm -rf "${PROFILE_EDITOR_SRC_DIR}"
+    fi
 }
 
 function update_firmware() {
