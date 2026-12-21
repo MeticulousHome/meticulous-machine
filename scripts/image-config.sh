@@ -52,3 +52,44 @@ repo_var() {
 repo_head() {
     git -C "$(repo_var "$1" SRC_DIR)" rev-parse HEAD
 }
+
+# repo_remote_rev NAME -> commit update-sources.sh would check out for NAME,
+# resolved on the remote without fetching anything. Mirrors get_git_src(): a
+# full commit id in NAME_REV is used as is, otherwise NAME_REV (or NAME_BRANCH
+# when NAME_REV is empty or HEAD) is looked up as a branch, then as a tag.
+# Fails when the ref cannot be resolved.
+repo_remote_rev() {
+    local url ref refs rev wanted
+    url="$(repo_var "$1" GIT)"
+    ref="$(repo_var "$1" REV)"
+    if [[ "${ref}" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "${ref}"
+        return 0
+    fi
+    if [[ -z "${ref}" || "${ref}" == "HEAD" ]]; then
+        ref="$(repo_var "$1" BRANCH)"
+    fi
+
+    # actions/checkout leaves the run's own token in this repository's config,
+    # and git sends it in place of the one the URL carries. That token sees no
+    # other private repository, so it is cleared. A failure is tried again, as
+    # it is often the network.
+    local attempt
+    for attempt in 1 2 3; do
+        if refs="$(git -c "http.https://github.com/.extraheader=" ls-remote "${url}" \
+            "refs/heads/${ref}" "refs/tags/${ref}" "refs/tags/${ref}^{}")"; then
+            break
+        fi
+        [[ "${attempt}" -lt 3 ]] || return 1
+        sleep 5
+    done
+    # Prefer the branch, then the commit an annotated tag points to, then the tag.
+    for wanted in "refs/heads/${ref}" "refs/tags/${ref}^{}" "refs/tags/${ref}"; do
+        rev="$(awk -v r="${wanted}" '$2 == r { print $1 }' <<<"${refs}")"
+        if [[ -n "${rev}" ]]; then
+            echo "${rev}"
+            return 0
+        fi
+    done
+    return 1
+}

@@ -38,6 +38,10 @@ on:
         description: "The pick job's answer for the Ubuntu 22.04 office slot: true, false, or empty to use the OFFICE_RUNNERS switch"
         type: string
         default: ''
+      components:
+        description: "Build options of the components to build, separated by spaces. Empty: all of them"
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -62,6 +66,7 @@ jobs:
       no-cache: ${{ inputs['no-cache'] || false }}
       office-general: ${{ inputs['office-general'] }}
       office-jammy: ${{ inputs['office-jammy'] }}
+      skip: ${{ inputs['components'] != '' && !contains(format(' {0} ', inputs['components']), format(' {0} ', matrix.component.build-option)) }}
     secrets: inherit
     strategy:
       matrix:

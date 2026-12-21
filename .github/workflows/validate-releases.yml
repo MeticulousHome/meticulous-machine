@@ -1,0 +1,58 @@
+name: Validate release planning
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/validate-releases.yml"
+      - "plan-release.py"
+      - "generate-app-lock.py"
+      - "misc/hawkbit-upload.py"
+      - "tests/fake_hawkbit.py"
+      - "tests/test_release_plan.py"
+      - "tests/test_hawkbit_app_release.py"
+      - "tests/test_hawkbit_upload.py"
+  push:
+    branches:
+      - beta
+      - nightly
+    paths:
+      - ".github/workflows/validate-releases.yml"
+      - "plan-release.py"
+      - "generate-app-lock.py"
+      - "misc/hawkbit-upload.py"
+      - "tests/fake_hawkbit.py"
+      - "tests/test_release_plan.py"
+      - "tests/test_hawkbit_app_release.py"
+      - "tests/test_hawkbit_upload.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pick:
+    uses: MeticulousHome/office-runners-pick/.github/workflows/pick-runner.yml@main
+    secrets:
+      OFFICE_RUNNERS_READER_KEY: ${{ secrets.OFFICE_RUNNERS_READER_KEY }}
+
+  validate:
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    steps:
+      - name: Checkout meticulous-machine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests attrs requests-toolbelt
+
+      # hawkBit is a stand-in in memory (tests/fake_hawkbit.py): nothing here
+      # knows the server or its password.
+      - name: Run the release tests
+        run: python -m unittest -v tests/test_release_plan.py tests/test_hawkbit_app_release.py tests/test_hawkbit_upload.py

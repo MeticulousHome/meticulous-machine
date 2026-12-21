@@ -11,8 +11,12 @@ on:
         description: Branch to use for this repository's config, services, scripts, and workflows
         required: true
         type: string
+      release:
+        description: "What to build: app, the packages of the apps that changed since the last full image, or platform, a full image"
+        type: string
+        default: app
       upload_emmc_to_hawkbit:
-        description: Upload EMMC bundle to hawkBit
+        description: Publish the release in hawkBit
         type: boolean
         default: false
       no-cache:
@@ -20,15 +24,15 @@ on:
         type: boolean
         default: false
       skip-if-unchanged:
-        description: Stop early when the image fingerprint matches an already published build
+        description: Stop a full image early when its fingerprint matches an already published one. An app release always stops when no app changed
         type: boolean
         default: false
     outputs:
       build_version_number:
-        description: Generated image build version number
+        description: Generated version of the release
         value: ${{ jobs.generate-version-info.outputs.build_version_number }}
       skipped:
-        description: "'true' when the build stopped early because nothing changed since the last published image"
+        description: "'true' when the build stopped early because there is nothing to release"
         value: ${{ jobs.fingerprint.outputs.skip }}
 
 permissions:
@@ -56,6 +60,7 @@ jobs:
         run: |
           image="${{ inputs.image }}"
           machine_ref="${{ inputs.machine-ref }}"
+          release="${{ inputs.release }}"
 
           if [[ ! "$image" =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "::error::Invalid image '${image}'. Use only letters, numbers, dots, underscores, and hyphens."
@@ -72,15 +77,27 @@ jobs:
             exit 1
           fi
 
-          echo "Building image '${image}' from machine config branch '${machine_ref}'." >> "$GITHUB_STEP_SUMMARY"
+          case "$release" in
+            app) what="an app release" ;;
+            platform) what="a full image" ;;
+            *)
+              echo "::error::Invalid release '${release}'. It is app or platform."
+              exit 1
+              ;;
+          esac
+
+          echo "Building ${what} of '${image}' from machine config branch '${machine_ref}'." >> "$GITHUB_STEP_SUMMARY"
 
   fingerprint:
-    name: Fingerprint image inputs
+    name: Fingerprint inputs and plan the release
     needs: [pick, preflight]
     runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
     outputs:
       key: ${{ steps.fingerprint.outputs.key }}
-      skip: ${{ steps.decide.outputs.skip }}
+      skip: ${{ steps.decide.outputs.skip == 'true' || steps.plan.outputs.action == 'nothing' }}
+      # Of an app release: the apps to build, and the full image it is for.
+      build: ${{ steps.plan.outputs.build }}
+      platform: ${{ steps.plan.outputs.platform }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,25 +108,27 @@ jobs:
         run: |
           git config --global url."https://${{ secrets.GH_ORG_WORKFLOW }}@github.com/".insteadOf "git@github.com:"
 
-      - name: Checkout all component sources
-        run: ./update-sources.sh --all --image "${{ inputs.image }}" --firmware --plotter
-
+      # The fingerprint resolves component commits with `git ls-remote`, so no
+      # component sources are fetched here.
       - name: Compute image fingerprint
         id: fingerprint
         run: |
-          fingerprint="$(./scripts/image-fingerprint.sh "${{ inputs.image }}")"
+          mkdir release
+          fingerprint="$(./scripts/image-fingerprint.sh "${{ inputs.image }}" release/listing.txt)"
           echo "key=image-fingerprint-${{ inputs.image }}-${fingerprint}" >> "$GITHUB_OUTPUT"
 
       - name: Look up fingerprint of the last published image
         id: lookup
+        if: ${{ inputs.release == 'platform' }}
         uses: actions/cache/restore@v4
         with:
           path: .image-fingerprint
           key: ${{ steps.fingerprint.outputs.key }}
           lookup-only: true
 
-      - name: Decide whether to build
+      - name: Decide whether to build the image
         id: decide
+        if: ${{ inputs.release == 'platform' }}
         env:
           CACHE_HIT: ${{ steps.lookup.outputs.cache-hit }}
           SKIP_IF_UNCHANGED: ${{ inputs.skip-if-unchanged }}
@@ -127,6 +146,35 @@ jobs:
             fi
           fi
 
+      # Which apps the release carries, and which of their packages exist
+      # already. Those are downloaded here, so an expired one is known before
+      # anything is built. Nothing is released when no app changed. It fails
+      # when only a full image can help: nothing but the release input makes one.
+      - name: Plan the app release
+        id: plan
+        if: ${{ inputs.release == 'app' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          # The records of what was released are on main, next to the changelogs.
+          git fetch origin main --depth=1
+          if git cat-file -e FETCH_HEAD:images/releases 2>/dev/null; then
+            git checkout FETCH_HEAD -- images/releases
+          fi
+          ./plan-release.py plan --channel "$IMAGE" --listing release/listing.txt \
+            --releases images/releases --reused release/reused --output release/plan.json \
+            --outputs "$GITHUB_OUTPUT" > release/summary.md
+          cat release/summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the release plan
+        if: ${{ steps.decide.outputs.skip != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-plan
+          path: release/
+          if-no-files-found: error
+
   build-components:
     name: Build all image components
     needs:
@@ -140,6 +188,9 @@ jobs:
       image: ${{ inputs.image }}
       machine-ref: ${{ inputs.machine-ref }}
       no-cache: ${{ inputs.no-cache }}
+      # An app release only needs the apps it has no package of yet, and rauc,
+      # which signs its bundle.
+      components: ${{ inputs.release == 'app' && format('rauc {0}', needs.fingerprint.outputs.build) || '' }}
       # build-component is one level too deep to call pick itself.
       office-general: ${{ needs.pick.outputs.general }}
       office-jammy: ${{ needs.pick.outputs.jammy }}
@@ -176,13 +227,19 @@ jobs:
         run: |
           git config --global url."https://${{ secrets.GH_ORG_WORKFLOW }}@github.com/".insteadOf "git@github.com:"
 
-      - name: Checkout all component sources
+      # generate-build-info.sh only reads git history, so fetch commits and
+      # trees without file contents.
+      - name: Fetch component history
         run: |
-          ./update-sources.sh --all --image ${{ inputs.image }} --firmware --plotter
+          if [[ "${{ inputs.release }}" == "app" ]]; then
+            ./update-sources.sh --image ${{ inputs.image }} --backend --dial --watcher --web --crash-reporter --firmware --plotter --metadata-only
+          else
+            ./update-sources.sh --all --image ${{ inputs.image }} --firmware --plotter --metadata-only
+          fi
 
       - name: Generate build info and changelog
         run: |
-          ./generate-build-info.sh ${{ inputs.image }} "$BUILD_VERSION_NUMBER"
+          ./generate-build-info.sh ${{ inputs.image }} "$BUILD_VERSION_NUMBER" ${{ inputs.release }}
 
       - name: Upload version-info artifact
         uses: actions/upload-artifact@v4
@@ -193,8 +250,111 @@ jobs:
             images/changes/
           if-no-files-found: error
 
+  # An app release: the apps' packages in one signed bundle, see
+  # make-app-bundle.sh. Nothing below this job is built for one.
+  build-app-bundle:
+    name: Build app bundle
+    needs:
+      - fingerprint
+      - build-components
+      - generate-version-info
+    # The components that are not needed are skipped, and a skipped job would
+    # skip this one too without a condition that says otherwise.
+    if: ${{ !cancelled() && !failure() && inputs.release == 'app' && needs.fingerprint.outputs.skip != 'true' }}
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.generate-version-info.outputs.build_version_number }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.machine-ref }}
+          persist-credentials: false
+
+      # The plan with the packages that are used again, the packages built now,
+      # and rauc. Without a name each artifact gets a folder of its own.
+      - name: Download everything from this run
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect the packages of the release
+        run: |
+          ./plan-release.py collect --plan artifacts/release-plan/plan.json --built artifacts --reused artifacts/release-plan/reused \
+            --release "$VERSION" --run-id "$GITHUB_RUN_ID" --output release
+
+      # All of them, also the ones from earlier runs: the next release finds
+      # everything it needs here, for another 90 days.
+      - name: Upload the packages of the release
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debs
+          path: release/app-debs/
+          if-no-files-found: error
+
+      - name: Upload app lockfile artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-lock.json
+          path: release/app-lock.json
+          if-no-files-found: error
+
+      - name: Install Ubuntu dependencies
+        run: |
+          # rauc bundle calls mksquashfs, which the rauc package does not depend on.
+          sudo apt update && sudo apt install -y squashfs-tools
+          sudo apt install --reinstall ./artifacts/rauc/rauc_*_amd64.deb
+          # The machines run RAUC 1.12 and the manifest is written for it.
+          rauc --version | grep -q '1\.12' || { echo "::error::this is not RAUC 1.12"; exit 1; }
+
+      # As late as possible: nothing above runs with the signing key on disk.
+      - name: Clone private repository
+        uses: actions/checkout@v4
+        with:
+          repository: MeticulousHome/rauc-secrets
+          token: ${{ secrets.GH_ORG_WORKFLOW }}
+          path: components/rauc-secrets
+          persist-credentials: false
+
+      - name: Build app bundle
+        run: |
+          arguments=(--release "$VERSION" --base-lock release/base-lock.json)
+          for deb in release/app-debs/*.deb; do
+            arguments+=(--deb "$deb")
+          done
+          ./make-app-bundle.sh "${arguments[@]}" --cert components/rauc-secrets/keys/beta.rsa4096.cert.pem --key components/rauc-secrets/keys/beta.rsa4096.key.pem
+
+      - name: Show the bundle
+        run: |
+          bundle="rauc_meticulous_app_${VERSION}.raucb"
+          rauc info --keyring rauc-config/beta.rsa4096.cert.pem "$bundle"
+          {
+            echo "App release: \`$VERSION\`, $(du -h "$bundle" | cut -f 1)"
+            echo
+            echo "| Package | sha256 |"
+            echo "|---|---|"
+            for deb in release/app-debs/*.deb; do
+              echo "| $(basename "$deb") | \`$(sha256sum "$deb" | cut -d ' ' -f 1)\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-bundle
+          path: rauc_meticulous_app_*.raucb
+          if-no-files-found: error
+
+      - name: Upload release record
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-record
+          path: release/release.json
+          if-no-files-found: error
+
   build-root:
     name: Build RootFS
+    if: ${{ inputs.release == 'platform' }}
     runs-on: ${{ fromJSON(needs.pick.outputs.image == 'true' && '["self-hosted","Linux","x64","office-image"]' || '"ubuntu-24.04"') }}
     needs:
       - pick
@@ -325,6 +485,26 @@ jobs:
         with:
           name: app-lock.json
           path: app-lock.json
+          if-no-files-found: error
+
+      - name: Download the component commits
+        uses: actions/download-artifact@v4
+        with:
+          name: release-plan
+          path: release
+
+      # What later app releases of the channel start from. It goes to main when
+      # the image is published.
+      - name: Write release record
+        run: |
+          ./plan-release.py record-platform --channel "${{ inputs.image }}" --listing release/listing.txt \
+            --lock app-lock.json --debs components/meticulous-backend-build --release "$BUILD_VERSION_NUMBER" --run-id "$GITHUB_RUN_ID" --output release/release.json
+
+      - name: Upload release record
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-record
+          path: release/release.json
           if-no-files-found: error
 
       - name: Delete original debian rootfs
@@ -477,6 +657,79 @@ jobs:
             "${{ inputs.image }}" \
             "emmc"
 
+  deploy-app-bundle:
+    name: Upload app release to hawkbit
+    needs:
+      - fingerprint
+      - generate-version-info
+      - build-app-bundle
+    if: ${{ !cancelled() && !failure() && needs.build-app-bundle.result == 'success' && inputs.upload_emmc_to_hawkbit }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.machine-ref }}
+
+      - name: Download app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: app-bundle
+          path: .
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests attrs requests-toolbelt
+
+      # An app release has no rollout that starts on our own machines: once its
+      # filter is set, every machine on its full image gets it. Only nightly
+      # goes there straight away. Everywhere else it is published and held, to
+      # be tested by assigning it by hand, until "Upload built image to
+      # hawkBit" is run for this build.
+      - name: Upload app bundle
+        env:
+          IMAGE: ${{ inputs.image }}
+          VERSION: ${{ needs.generate-version-info.outputs.build_version_number }}
+          PLATFORM: ${{ needs.fingerprint.outputs.platform }}
+        run: |
+          python misc/hawkbit-upload.py \
+            "${{ secrets.HAWKBIT_SERVER }}" \
+            "${{ secrets.HAWKBIT_PORT }}" \
+            "rauc_meticulous_app_${VERSION}.raucb" \
+            ${{ secrets.HAWKBIT_USER }} \
+            ${{ secrets.HAWKBIT_PASSWORD }} \
+            "$IMAGE App" \
+            "$IMAGE App Bundle" \
+            "$VERSION" \
+            "$IMAGE" \
+            "emmc" \
+            --platform "$PLATFORM" \
+            ${{ inputs.image != 'nightly' && '--distribution-only' || '' }}
+          if [[ "$IMAGE" != "nightly" ]]; then
+            echo "App release \`$VERSION\` is in hawkBit but held: no machine gets it on its own. Assign it by hand to test it, then run \"Upload built image to hawkBit\" with run_id $GITHUB_RUN_ID to release it." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # As soon as hawkBit has the release, and not at the end of the build: the
+  # next app release must know about it whatever becomes of the other jobs.
+  record-release:
+    name: Record the release
+    needs:
+      - deploy-emmc-bundle
+      - deploy-app-bundle
+    if: ${{ !cancelled() && (needs.deploy-emmc-bundle.result == 'success' || needs.deploy-app-bundle.result == 'success') }}
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/record-release.yml
+    with:
+      run-id: ${{ github.run_id }}
+
   build-deployment-image:
     name: Build Deployment Image
     needs: [pick, build-root]
@@ -533,7 +786,8 @@ jobs:
       - deploy-emmc-bundle
     # An image counts as published only once it reached hawkBit and every other
     # artifact exists. A build without upload, or with a failed upload, leaves
-    # no fingerprint behind so the next scheduled run builds and uploads it.
+    # no fingerprint behind so the next run builds and uploads it. An app release
+    # leaves none either: its fingerprint covers changes it does not carry.
     if: ${{ !cancelled() && inputs.upload_emmc_to_hawkbit && needs.deploy-emmc-bundle.result == 'success' && needs.build-deployment-image.result == 'success' }}
     runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
     steps:
