@@ -32,10 +32,15 @@ def extract_function() -> str:
     return "\n".join(lines[start:end + 1])
 
 
-def run_sync(tmp_path, *, channel, state, image_channel, build_date=IMAGE_DATE):
+def run_sync(
+    tmp_path, *, channel, state, image_channel, build_date=IMAGE_DATE, left_line=False
+):
     """Run one reconciliation; return the resulting (channel, state file)."""
     channel_file = tmp_path / "channel"
     state_file = tmp_path / "hawkbit-image-id"
+    left_line_file = tmp_path / ".left-production-line"
+    if left_line:
+        left_line_file.touch()
 
     if channel is not None:
         channel_file.write_text(channel + "\n")
@@ -52,6 +57,7 @@ def run_sync(tmp_path, *, channel, state, image_channel, build_date=IMAGE_DATE):
             "PATH": "/usr/bin:/bin",
             "HAWKBIT_CHANNEL_FILE": str(channel_file),
             "HAWKBIT_IMAGE_STATE_FILE": str(state_file),
+            "HAWKBIT_LEFT_LINE_FILE": str(left_line_file),
         },
         capture_output=True,
         text=True,
@@ -124,6 +130,56 @@ def test_same_image_is_a_no_op(tmp_path):
 
     assert channel == "beta"
     assert state == f"stable|{IMAGE_DATE}"
+
+
+def test_factory_image_keeps_its_channel_on_the_line(tmp_path):
+    """On the production line a machine must not look for stable updates."""
+    channel, _ = run_sync(
+        tmp_path, channel="stable", state=None, image_channel="factory"
+    )
+
+    assert channel == "factory"
+
+
+@pytest.mark.parametrize(
+    "image_channel, expected", [("factory", "stable"), ("beta", "beta")]
+)
+def test_factory_reset_takes_a_factory_image_to_stable(
+    tmp_path, image_channel, expected
+):
+    """The factory reset that ends the line wipes the state file.
+
+    Without its mark, the first boot after it put the machine back on the
+    line's channel, over the stable the backend had just written. Any other
+    image keeps following its own channel.
+    """
+    channel, _ = run_sync(
+        tmp_path,
+        channel=expected,
+        state=None,
+        image_channel=image_channel,
+        left_line=True,
+    )
+
+    assert channel == expected
+
+
+def test_losing_the_mark_leaves_the_channel_alone(tmp_path):
+    """A machine already on stable stays there if the reset's mark is gone.
+
+    The image is the one recorded on the first boot after the reset, so there
+    is nothing to reconcile.
+    """
+    _, state = run_sync(
+        tmp_path, channel="stable", state=None, image_channel="factory", left_line=True
+    )
+    (tmp_path / ".left-production-line").unlink()
+
+    channel, _ = run_sync(
+        tmp_path, channel="stable", state=state, image_channel="factory"
+    )
+
+    assert channel == "stable"
 
 
 @pytest.mark.parametrize("image_channel", ["", "UNKNOWN"])

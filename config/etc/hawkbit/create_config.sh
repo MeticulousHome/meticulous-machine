@@ -146,6 +146,9 @@ sync_update_channel_to_image() {
   # Paths are overridable so the reconciliation can be exercised by tests.
   image_state_file="${HAWKBIT_IMAGE_STATE_FILE:-/meticulous-user/hawkbit-image-id}" #kept just to track the image id
   hawkbit_channel_file="${HAWKBIT_CHANNEL_FILE:-/etc/hawkbit/channel}"
+  # Left by the factory reset that ends the production line (meticulous-backend,
+  # UpdateManager::leave_production_line).
+  left_line_file="${HAWKBIT_LEFT_LINE_FILE:-/meticulous-user/.left-production-line}"
 
   if [ -z "$image_channel" ] || [ "$image_channel" = "UNKNOWN" ]; then
     echo "Image build channel is unknown, keeping existing update channel"
@@ -159,6 +162,13 @@ sync_update_channel_to_image() {
   #log image not changed
   
   [ "$previous_image_id" = "$image_id" ] && return;
+
+  # From that reset on a machine on a factory image follows stable. The reset
+  # also wipes the state file, so without this the next boot would take the
+  # image for a new one and undo the channel the backend just set.
+  if [ "$image_channel" = "factory" ] && [ -e "$left_line_file" ]; then
+    image_channel="stable"
+  fi
 
   echo "image id has changed: ${previous_image_id} -> ${image_id}"
 
