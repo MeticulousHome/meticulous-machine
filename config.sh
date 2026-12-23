@@ -99,6 +99,11 @@ readonly WEB_APP_GIT="git@github.com:MeticulousHome/meticulous-web-ui"
 export   WEB_APP_BRANCH="nightly"
 export   WEB_APP_REV="HEAD"
 
+readonly PROFILE_EDITOR_SRC_DIR="${COMPONENTS_DIR}/meticulous-profile-editor"
+readonly PROFILE_EDITOR_GIT="git@github.com:MeticulousHome/meticulous-profile-editor"
+export   PROFILE_EDITOR_BRANCH="main"
+export   PROFILE_EDITOR_REV="HEAD"
+
 readonly WATCHER_SRC_DIR="${COMPONENTS_DIR}/meticulous-watcher"
 readonly WATCHER_BUILD_DIR="${COMPONENTS_DIR}/meticulous-watcher-build"
 export   WATCHER_GIT="git@github.com:MeticulousHome/meticulous-watcher"
