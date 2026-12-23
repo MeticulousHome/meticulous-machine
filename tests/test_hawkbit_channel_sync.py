@@ -164,6 +164,24 @@ def test_factory_reset_takes_a_factory_image_to_stable(
     assert channel == expected
 
 
+def test_losing_the_mark_leaves_the_channel_alone(tmp_path):
+    """A machine already on stable stays there if the reset's mark is gone.
+
+    The image is the one recorded on the first boot after the reset, so there
+    is nothing to reconcile.
+    """
+    _, state = run_sync(
+        tmp_path, channel="stable", state=None, image_channel="factory", left_line=True
+    )
+    (tmp_path / ".left-production-line").unlink()
+
+    channel, _ = run_sync(
+        tmp_path, channel="stable", state=state, image_channel="factory"
+    )
+
+    assert channel == "stable"
+
+
 @pytest.mark.parametrize("image_channel", ["", "UNKNOWN"])
 def test_unknown_image_channel_is_ignored(tmp_path, image_channel):
     """An unresolvable build channel must never rewrite anything."""
