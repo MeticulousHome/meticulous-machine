@@ -95,6 +95,11 @@ def control_with_dpkg(deb: Path) -> dict[str, str]:
 
 def control_without_dpkg(deb: Path) -> dict[str, str]:
     """The same fields read from the archive, for hosts without dpkg (macOS)."""
+    return control_fields(control_text_without_dpkg(deb))
+
+
+def control_text_without_dpkg(deb: Path) -> str:
+    """The whole control file, read from the archive."""
     with deb.open("rb") as archive:
         if archive.read(8) != b"!<arch>\n":
             raise ValueError("not a Debian package")
@@ -117,7 +122,7 @@ def control_without_dpkg(deb: Path) -> dict[str, str]:
             control = control_tar.extractfile(names["control"]).read().decode()
     except tarfile.TarError as error:
         raise ValueError(f"unreadable control archive: {error}") from error
-    return control_fields(control)
+    return control
 
 
 def sha256_of(file: Path) -> str:

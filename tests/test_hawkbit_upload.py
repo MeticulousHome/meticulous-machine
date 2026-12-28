@@ -655,3 +655,56 @@ class RolloutGroupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExistingVersionTests(unittest.TestCase):
+    def setUp(self):
+        self.client = HAWKBIT_UPLOAD.HawkbitMgmtClient(
+            "hawkbit", 443, version="2026M1-test"
+        )
+        self.client.post = mock.Mock()
+        self.client.delete = mock.Mock()
+
+    def push(self):
+        return self.client.push_new_distribution_set_with_os(
+            "test EMMC", "test Rootfs EMMC", os_bundle_name="bundle.raucb"
+        )
+
+    def test_uses_a_version_that_is_already_published(self):
+        module = {"id": 7, "name": "test Rootfs EMMC", "deleted": False}
+        self.client.get_distributionsets_by_name = lambda _name: [
+            {"id": 3, "version": "2026M1-test", "modules": [module]}
+        ]
+        self.client.get = mock.Mock(return_value=[{"id": 11}])
+
+        self.assertEqual(self.push(), (3, 7, "11"))
+        self.client.post.assert_not_called()
+        self.client.delete.assert_not_called()
+
+    def test_stops_when_the_published_version_lost_its_module(self):
+        module = {"id": 7, "name": "test Rootfs EMMC", "deleted": True}
+        self.client.get_distributionsets_by_name = lambda _name: [
+            {"id": 3, "version": "2026M1-test", "modules": [module]}
+        ]
+        self.client.get = mock.Mock()
+
+        self.assertEqual(self.push(), (None, None, None))
+        self.client.post.assert_not_called()
+        self.client.delete.assert_not_called()
+
+    def test_failed_upload_keeps_a_module_that_was_already_there(self):
+        self.client.get_distributionsets_by_name = lambda _name: None
+        self.client.get_softwaremodule_by_name = lambda _name, version=None: {"id": 7}
+        self.client.add_or_update_artifact = mock.Mock(side_effect=RuntimeError("409"))
+
+        self.assertEqual(self.push(), (None, None, None))
+        self.client.delete.assert_not_called()
+
+    def test_failed_upload_deletes_the_module_it_created(self):
+        self.client.get_distributionsets_by_name = lambda _name: None
+        self.client.get_softwaremodule_by_name = lambda _name, version=None: None
+        self.client.post = mock.Mock(return_value=[{"id": 8}])
+        self.client.add_or_update_artifact = mock.Mock(side_effect=RuntimeError("500"))
+
+        self.assertEqual(self.push(), (None, None, None))
+        self.client.delete.assert_called_once_with("softwaremodules/8")

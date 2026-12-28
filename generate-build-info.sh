@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eo pipefail
 
-# generate-build-info.sh <image_name> [GH_BUILD_NUMBER]
+# generate-build-info.sh <image_name> [GH_BUILD_NUMBER] [app|platform]
 #
 # Generates:
 #   1. components/repo-info/summary.txt   (consumed by make-rootfs.sh)
@@ -10,9 +10,14 @@ set -eo pipefail
 #      Contains a full version snapshot AND a diff against the previous build.
 
 #      GH_BUILD_NUMBER is optional parameter passed when run in a github action
+#
+#      The third parameter says what is built, a full image (platform, the
+#      default) or an app release (app). An app release changes nothing but the
+#      apps: everything else keeps the commit the previous changelog has, so
+#      that what is waiting there is listed by the full image that brings it.
 
 if [ $# -lt 1 ]; then
-    echo "Usage: $0 <image_name> [GH_BUILD_NUMBER]"
+    echo "Usage: $0 <image_name> [GH_BUILD_NUMBER] [app|platform]"
     exit 1
 fi
 
@@ -21,6 +26,12 @@ BUILD_NUMBER="NOT PROVIDED"
 
 if [ -n "$2" ]; then
     BUILD_NUMBER="$2"
+fi
+
+RELEASE="${3:-platform}"
+if [[ "$RELEASE" != "app" && "$RELEASE" != "platform" ]]; then
+    echo "Error: '$RELEASE' is not app or platform"
+    exit 1
 fi
 
 source config.sh
@@ -42,16 +53,22 @@ deepen_history_for_range() {
     local old_rev="$1"
     local new_rev="$2"
 
-    while ! git cat-file -e "${old_rev}^{commit}" 2>/dev/null; do
+    # Deepen only the history behind new_rev. A bare `git fetch --deepen`
+    # deepens every branch of the remote, which on linux-fika means hundreds
+    # of megabytes for a changelog that needs a handful of commits.
+    # GIT_NO_LAZY_FETCH keeps a partial clone (update-sources.sh
+    # --metadata-only) from fetching old_rev on its own, outside new_rev's
+    # history, which would hide that the history still has to be deepened.
+    while ! GIT_NO_LAZY_FETCH=1 git cat-file -e "${old_rev}^{commit}" 2>/dev/null; do
         [[ "$(git rev-parse --is-shallow-repository)" == "true" ]] || return 1
         echo "Fetching deeper history to find ${old_rev}..." >&2
-        git fetch --deepen=200 2>/dev/null || return 1
+        git fetch --deepen=200 origin "${new_rev}" 2>/dev/null || return 1
     done
 
     while [[ "$(git rev-parse --is-shallow-repository)" == "true" ]] &&
         range_has_shallow_boundary "$old_rev" "$new_rev"; do
         echo "Fetching deeper history to complete ${old_rev}..${new_rev}..." >&2
-        git fetch --deepen=200 2>/dev/null || return 1
+        git fetch --deepen=200 origin "${new_rev}" 2>/dev/null || return 1
     done
 }
 
@@ -79,6 +96,9 @@ COMPONENT_DIRS=(
     "$BACKEND_SRC_DIR" "$DIAL_SRC_DIR" "$WEB_APP_SRC_DIR" "$WATCHER_SRC_DIR" "$FIRMWARE_SRC_DIR"
     "$RAUC_SRC_DIR" "$HAWKBIT_SRC_DIR" "$PSPLASH_SRC_DIR" "$HISTORY_UI_SRC_DIR" "$PLOTTER_UI_SRC_DIR" "$CRASH_REPORTER_SRC_DIR"
 )
+
+# What an app release consists of.
+APP_COMPONENTS=" backend dial web-app watcher firmware plotter-ui crash-reporter "
 
 COMPONENT_OPTIONAL=(
     false false false false false false
@@ -117,7 +137,7 @@ for i in "${!COMPONENT_NAMES[@]}"; do
             git log -1 --pretty=format:"%h - %s (%cr) <%an>"
             echo
             echo "Modified files:"
-            git diff --name-only HEAD~1 2>/dev/null || echo "(shallow clone, no parent)"
+            git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "(shallow clone, no parent)"
         } > repository-info.txt
 
         # Copy into the report directory
@@ -177,6 +197,14 @@ if [[ -n "$PREVIOUS_FILE" && -f "$PREVIOUS_FILE" ]]; then
     echo "Loaded ${#OLD_REVS[@]} previous component versions"
 else
     echo "No previous changelog found for channel ${IMAGE_NAME} (first build)"
+fi
+
+if [[ "$RELEASE" == "app" ]]; then
+    for name in "${COMPONENT_NAMES[@]}"; do
+        if [[ "$APP_COMPONENTS" != *" ${name} "* ]]; then
+            CURRENT_REVS["$name"]="${OLD_REVS[$name]:-}"
+        fi
+    done
 fi
 
 # Helper: escape a string for YAML double-quoted scalar

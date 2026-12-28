@@ -2,15 +2,17 @@
 set -eo pipefail
 
 DRY_RUN=0
+APPS_ONLY=0
 TAG_NAME=""
 
 show_help() {
     cat <<EOF
 Usage:
-  $0 [--dry-run] --tag <tag_name>
+  $0 [--dry-run] [--apps] --tag <tag_name>
 
 Tags this repository and checked-out MeticulousHome component repositories with
-a lightweight tag, then pushes the tag to each repository remote.
+a lightweight tag, then pushes the tag to each repository remote. With --apps
+only this repository and the ones of the apps, which is all an app release has.
 EOF
 }
 
@@ -18,6 +20,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --apps)
+            APPS_ONLY=1
             shift
             ;;
         --tag)
@@ -126,16 +132,18 @@ tag_component() {
 }
 
 tag_component "meticulous-machine" "." "git@github.com:MeticulousHome/meticulous-machine.git"
-tag_component "linux" "$LINUX_SRC_DIR" "$LINUX_GIT"
-tag_component "uboot" "$UBOOT_SRC_DIR" "$UBOOT_GIT"
-tag_component "debian" "$DEBIAN_SRC_DIR" "$DEBIAN_GIT"
 tag_component "backend" "$BACKEND_SRC_DIR" "$BACKEND_GIT"
 tag_component "dial" "$DIAL_SRC_DIR" "$DIAL_GIT"
 tag_component "web-app" "$WEB_APP_SRC_DIR" "$WEB_APP_GIT"
 tag_component "watcher" "$WATCHER_SRC_DIR" "$WATCHER_GIT"
 tag_component "firmware" "$FIRMWARE_SRC_DIR" "$FIRMWARE_GIT"
-tag_component "rauc" "$RAUC_SRC_DIR" "$RAUC_GIT"
-tag_component "hawkbit" "$HAWKBIT_SRC_DIR" "$HAWKBIT_GIT"
-tag_component "psplash" "$PSPLASH_SRC_DIR" "$PSPLASH_GIT"
 tag_component "plotter-ui" "$PLOTTER_UI_SRC_DIR" "$PLOTTER_UI_GIT"
 tag_component "crash-reporter" "$CRASH_REPORTER_SRC_DIR" "$CRASH_REPORTER_GIT"
+if [[ "$APPS_ONLY" -eq 0 ]]; then
+    tag_component "linux" "$LINUX_SRC_DIR" "$LINUX_GIT"
+    tag_component "uboot" "$UBOOT_SRC_DIR" "$UBOOT_GIT"
+    tag_component "debian" "$DEBIAN_SRC_DIR" "$DEBIAN_GIT"
+    tag_component "rauc" "$RAUC_SRC_DIR" "$RAUC_GIT"
+    tag_component "hawkbit" "$HAWKBIT_SRC_DIR" "$HAWKBIT_GIT"
+    tag_component "psplash" "$PSPLASH_SRC_DIR" "$PSPLASH_GIT"
+fi
