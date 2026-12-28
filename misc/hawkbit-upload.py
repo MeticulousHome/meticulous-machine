@@ -118,12 +118,18 @@ def on_platform(platform: str) -> str:
 
 
 def off_platform(platform: str) -> str:
-    """The others. hawkBit's != does not match a machine that does not report the
-    attribute at all, as a few with old software do not, so those are named as well."""
-    return (
-        f'(attribute.installed_version != "{platform}" or '
-        "attribute.installed_version =is= null)"
-    )
+    """
+    The machines that report another version. hawkBit joins the attribute of a != with an
+    inner join, so a machine that does not report it at all, as a few with old software do
+    not, is left out of the whole query, even where an "or" names it otherwise. Those are
+    found by unreported_version() instead, in a filter of their own.
+    """
+    return f'attribute.installed_version != "{platform}"'
+
+
+def unreported_version() -> str:
+    """The machines that do not report their version at all."""
+    return "attribute.installed_version =is= null"
 
 
 def app_distribution_name(channel: str) -> str:
@@ -131,12 +137,37 @@ def app_distribution_name(channel: str) -> str:
     return f"{channel} App"
 
 
-# The two filters that hand out a channel's releases. They are found by name and then
+CATCH_UP = " Catch-up"
+
+
+def catch_up_distribution_name(distribution: str) -> str:
+    """
+    The name of the sets that give the full image `distribution` to the machines that do
+    not get it from its rollout, while an app release is out. Each app release has its own,
+    with its version and the module of the image. hawkBit's own auto-assignment gives a set
+    once per machine and the reconciler skips a machine that has the set, so only a new set
+    can bring the image back.
+    """
+    return f"{distribution}{CATCH_UP}"
+
+
+def module_ids(dist: dict) -> set:
+    return {module["id"] for module in dist.get("modules", [])}
+
+
+# The four filters that hand out a channel's releases. They are found by name and then
 # updated, so a name must not depend on the release.
 def platform_filter_name(channel: str, bootmode: str) -> str:
     return (
         f"Downloads from {channel} channel, boots from {bootmode}, "
         "needs the latest version assigned"
+    )
+
+
+def unreported_filter_name(channel: str, bootmode: str) -> str:
+    return (
+        f"Downloads from {channel} channel, boots from {bootmode}, "
+        "does not report its version"
     )
 
 
@@ -147,27 +178,150 @@ def app_filter_name(channel: str, bootmode: str) -> str:
     )
 
 
+def went_back_filter_name(channel: str, bootmode: str) -> str:
+    return (
+        f"Downloads from {channel} channel, boots from {bootmode}, "
+        "went back from the latest version"
+    )
+
+
 def platform_filter_query(
-    channel: str, bootmode: str, distribution: str, platform: str
+    channel: str,
+    bootmode: str,
+    distribution: str,
+    platform: str,
+    waiting_release: str = None,
 ) -> str:
     """
     Machines that need the channel's platform release and are not waiting for it.
 
     A machine the channel gave any release before, be it a full image or an app release,
     is left out: it gets the next image from the rollout, in its turn. What remains are the
-    machines that are new to the channel.
+    machines that are new to the channel. An update that ends in an error clears what a
+    machine was given, so one whose update failed matches again. hawkBit does not give it the
+    image again, but the reconciler does: a day later if the image itself failed, at once if
+    something else did.
+
+    While an app release is out the filter hands out its catch-up set, once every group of
+    the image's rollout has started, and the image itself before (see
+    hand_out_full_image()). A machine that installed that set and went back afterwards
+    matches again only if a later update ended in an error, and then it has that set
+    already. While groups wait, app release `waiting_release` is out and the image itself
+    is handed out, so such a machine is left out (see not_given_yet()).
     """
     return (
         f"{channel_query(channel, bootmode)} and {off_platform(platform)}"
+        f"{not_given_yet(channel, distribution, platform, waiting_release)}"
+    )
+
+
+def not_given_yet(
+    channel: str, distribution: str, platform: str, waiting_release: str = None
+) -> str:
+    """
+    The conditions that leave out the machines the channel gave a release before.
+
+    With `waiting_release`, also a machine that installed that app release or its catch-up
+    set, both of which only a machine that had the platform release can have. One that went
+    back afterwards waits for the next app release, as when it was given it last. Without
+    this, a later update that ends in an error would bring it the image itself at once.
+    Sets with the name of an app release or catch-up set do not do: earlier platform
+    releases had them too.
+    """
+    conditions = (
         f' and assignedDS.name != "{distribution}"'
         f' and assignedDS.name != "{app_distribution_name(channel)}"'
+        f' and assignedDS.name != "{catch_up_distribution_name(distribution)}"'
         f' and assignedDS.version != "{platform}"'
         f' and installedDS.version != "{platform}"'
+    )
+    if waiting_release:
+        conditions += f' and installedDS.version != "{waiting_release}"'
+    return conditions
+
+
+def unreported_filter_query(
+    channel: str,
+    bootmode: str,
+    distribution: str,
+    platform: str,
+    waiting_release: str = None,
+) -> str:
+    """
+    The machines of platform_filter_query() that do not report their version, as a few
+    with old software do not. One query cannot find them together with the others (see
+    off_platform()), so a filter of their own hands them the same set. Once they run the
+    platform release they report it, and the app filter takes them.
+    """
+    return (
+        f"{channel_query(channel, bootmode)} and {unreported_version()}"
+        f"{not_given_yet(channel, distribution, platform, waiting_release)}"
     )
 
 
 def app_filter_query(channel: str, bootmode: str, platform: str) -> str:
     return f"{channel_query(channel, bootmode)} and {on_platform(platform)}"
+
+
+def went_back_filter_query(
+    channel: str,
+    bootmode: str,
+    distribution: str,
+    platform: str,
+    release: str,
+    rollout_waits: bool = False,
+) -> str:
+    """
+    Machines that have the platform release in their other slot but run another image,
+    while app release `release` is out.
+
+    Some could not start the image, but mostly somebody went back on purpose, as support
+    advises when an update leaves the machine stuck. So the image does not return by
+    itself, only with the next app release, which may have the fix. The machine gets the
+    catch-up set of that release, and then the set it was given last has the release's
+    version, which leaves it out until the next. If the app release then ends in an error,
+    hawkBit forgets it was given, and a machine that goes back gets the image once more,
+    unless it installed that catch-up set already.
+
+    The platform filter hands out the same set, so a machine that has just installed it from
+    there does not get it twice: until it restarts it still reports the image before, with
+    this one in its other slot. A machine that installs the image itself, from the rollout
+    with the image in its other slot already, looks the same and does get this set as well.
+
+    While groups of the image's rollout have not started (`rollout_waits`) the platform
+    filter hands out the image itself (see hand_out_full_image()). A machine that was given
+    the image last could have it from there, not restarted yet, so it is not taken, unless
+    an update failed after it installed the image. One that went back with it waits for an
+    app release after the groups started.
+
+    The group asks for a set the platform filter leaves out, so no machine is in both, apart
+    from the reconciler's forced form of the platform filter, which keeps only the
+    attributes. It takes a machine whose update ended in an error first, and hands out the
+    same set, or while groups wait the image itself, at once after each failure, and
+    nothing to a machine that has installed it.
+    The group leaves out a machine that was given another full image of the channel in
+    hawkBit, but not one that was put on another image by USB.
+    """
+    given = [
+        f'assignedDS.name == "{app_distribution_name(channel)}"',
+        f'assignedDS.name == "{catch_up_distribution_name(distribution)}"',
+    ]
+    if rollout_waits:
+        given.append(f'(installedDS.version == "{platform}" and updatestatus == "error")')
+    else:
+        given += [
+            f'assignedDS.version == "{platform}"',
+            f'installedDS.version == "{platform}"',
+        ]
+    return (
+        f"{channel_query(channel, bootmode)}"
+        f' and attribute.installed_version != "{platform}"'
+        f' and attribute.backup_version == "{platform}"'
+        f' and assignedDS.version != "{release}"'
+        f" and ({' or '.join(given)})"
+        # It may be about to get the image already.
+        ' and updatestatus != "pending"'
+    )
 
 
 def is_retryable_status(status_code: int) -> bool:
@@ -414,7 +568,9 @@ class HawkbitMgmtClient:
                 )
 
         encoder = (
-            MultipartEncoder(fields={"file": (file_name, open(file_name, "rb"))})
+            MultipartEncoder(
+                fields={"file": (os.path.basename(file_name), open(file_name, "rb"))}
+            )
             if file_name
             else None
         )
@@ -969,6 +1125,36 @@ class HawkbitMgmtClient:
     def getAllRollouts(self):
         return self.get_list("rollouts")
 
+    def has_waiting_rollout_groups(self, dist_id, leaving_out=()) -> "str | None":
+        """
+        The name of a rollout of the set `dist_id` that has groups that have not started,
+        as after the first group, which pauses until somebody resumes it, or None. Once the
+        rollout is ready each of their machines holds a scheduled action for the set.
+        hawkBit skips that machine for this very set in the meantime, but when the group
+        starts it downloads the set again, unless it was given this set last. The reconciler
+        does not wait for the group: it skips only a machine with an action that has
+        started.
+
+        Any rollout of the set counts, also one made by hand for a few machines, and one
+        that has no groups yet, as it is still being made.
+
+        `leaving_out`: ids of rollouts to disregard, as those about to be deleted.
+        """
+        for rollout in self.getAllRollouts():
+            if (
+                rollout.get("distributionSetId") != dist_id
+                or rollout.get("status") in ("finished", "deleting", "deleted")
+                or rollout.get("id") in leaving_out
+            ):
+                continue
+            groups = self.get_list(f"rollouts/{rollout['id']}/deploygroups")
+            if not groups or any(
+                group.get("status") in ("creating", "ready", "scheduled")
+                for group in groups
+            ):
+                return rollout.get("name") or str(rollout["id"])
+        return None
+
     def get_rollout_thresholds(self, rollout_id):
         """
         Returns the thresholds the Rollout Manager currently resolves for `rollout_id`.
@@ -1522,6 +1708,13 @@ class HawkbitMgmtClient:
 
             try:
                 modules = distributionset_response.get("modules", [])
+                # These sets use the same module. While one is left, hawkBit either
+                # refuses to delete the module or deletes the bundle that set still needs.
+                for catch_up in self.get_catch_up_sets(distributionset_response):
+                    self.delete_distributionset(catch_up["id"])
+                    print(
+                        f"Deleted distribution set: {catch_up['name']}:{catch_up['version']}"
+                    )
                 self.delete_distributionset(dist_id)
                 print(
                     f"Deleted distribution set: {distributionset_response['name']}:{distributionset_response['version']}"
@@ -1537,6 +1730,72 @@ class HawkbitMgmtClient:
                 )
                 print(f"Cause: {e}")
         return True
+
+    def get_catch_up_sets(self, platform_dist: dict) -> list:
+        """The catch-up sets of the full image `platform_dist`."""
+        name = catch_up_distribution_name(platform_dist["name"])
+        return [
+            dist
+            for dist in self.get_distributionsets_by_name(name) or []
+            if module_ids(dist) == module_ids(platform_dist)
+        ]
+
+    def get_image_set(self, dist_id) -> dict:
+        """The set of the full image that `dist_id` hands out, itself or a catch-up set."""
+        dist = self.get_distributionset(dist_id)
+        if not dist["name"].endswith(CATCH_UP):
+            return dist
+        images = self.get_distributionsets_by_name(dist["name"][: -len(CATCH_UP)]) or []
+        return next(
+            (image for image in images if module_ids(image) == module_ids(dist)), dist
+        )
+
+    def ensure_catch_up_set(self, platform_id, release: str):
+        """
+        Returns the id of the catch-up set of the full image `platform_id` for the app
+        release `release`. It uses the module of the image, so nothing is uploaded.
+        """
+        platform_dist = self.get_distributionset(platform_id)
+        name = catch_up_distribution_name(platform_dist["name"])
+        for dist in self.get_catch_up_sets(platform_dist):
+            if dist["version"] == release:
+                if dist.get("valid") is False:
+                    raise HawkbitError(f"{name}:{release} is invalidated")
+                return dist["id"]
+        try:
+            response = self.post(
+                "distributionsets",
+                [
+                    {
+                        "name": name,
+                        "description": (
+                            f"Full image {platform_dist['version']}, for machines that do "
+                            f"not get it from its rollout while app release {release} is out"
+                        ),
+                        "version": release,
+                        "modules": [
+                            {"id": module["id"]} for module in platform_dist["modules"]
+                        ],
+                        "type": platform_dist["type"],
+                        "requiredMigrationStep": True,
+                    }
+                ],
+            )
+        except HawkbitError as error:
+            if "HTTP error 409" not in str(error):
+                raise
+            if any(
+                dist["version"] == release
+                for dist in self.get_distributionsets_by_name(name) or []
+            ):
+                why = "exists with the bundle of an earlier upload of the image"
+            else:
+                why = (
+                    "was deleted after it was handed out, and hawkBit keeps the name of "
+                    "such a set"
+                )
+            raise HawkbitError(f"{name}:{release} {why}") from None
+        return response[0]["id"]
 
     def sort_distributions_by_creation_time(self, dist_name: str):
         distributions = self.get_distributionsets_by_name(dist_name)
@@ -1644,28 +1903,187 @@ def find_filter(client, name: str):
     return next((entry for entry in filters if entry["name"] == name), None)
 
 
-def withdraw_app_release(
+def withdraw_releases(
     client, channel: str, bootmode: str, platform: str, dry_run: bool = False
 ):
     """
-    Stops handing out the app release of an earlier platform.
+    Takes the channel's releases off its filters before the rollout of the full image
+    `platform` replaces the one before. Returns the version of the app release that stays,
+    the one for `platform`, if there is one: the image is only being uploaded again.
 
-    Goes before the channel's open actions are cancelled for a new image: the reconciler
-    would give a machine the old app release back as soon as its action is gone. An app
-    release for this very platform stays, the image is only being uploaded again.
+    Goes before the rollout is replaced and the channel's open actions are cancelled:
+    - the went-back filter would take machines on the new image back to the earlier one
+      once they have an app release, and the reconciler would give a machine the old
+      release back as soon as its action is gone;
+    - the platform filters may hand out a catch-up set, and hawkBit gives that to a machine
+      whose rollout action for the image was just cancelled, or that waits in a group of
+      the new rollout, as it is another set.
+    hand_out_full_image() sets the image filters again afterwards.
     """
-    name = app_filter_name(channel, bootmode)
-    app_filter = find_filter(client, name)
-    if not app_filter or not app_filter.get("autoAssignDistributionSet"):
-        return
-    if app_filter["query"] == app_filter_query(channel, bootmode, platform):
-        print(f"Keeping the app release of '{name}', it is for {platform}")
-        return
-    if dry_run:
-        print(f"[DRY RUN] Would remove auto-assignment from filter '{name}'")
-        return
-    print(f"Removing auto-assignment from filter '{name}', it is for an earlier image")
-    client.deleteAutoAssignDS(app_filter["id"])
+    app_filter = find_filter(client, app_filter_name(channel, bootmode))
+    app_id = (app_filter or {}).get("autoAssignDistributionSet")
+    kept = None
+    if app_filter and app_filter["query"] == app_filter_query(channel, bootmode, platform):
+        if app_id:
+            kept = client.get_distributionset(app_id)["version"]
+            print(f"Keeping app release {kept} of '{app_filter['name']}', it is for {platform}")
+        else:
+            print(
+                f"'{app_filter['name']}' hands out no app release for {platform}. Publish "
+                "one again to deliver it"
+            )
+    names = (
+        went_back_filter_name(channel, bootmode),
+        platform_filter_name(channel, bootmode),
+        unreported_filter_name(channel, bootmode),
+    )
+    withdrawn = False
+    for entry in [find_filter(client, name) for name in names] + [None if kept else app_filter]:
+        if not entry or not entry.get("autoAssignDistributionSet"):
+            continue
+        name = entry["name"]
+        if dry_run:
+            print(f"[DRY RUN] Would remove auto-assignment from filter '{name}'")
+            continue
+        why = "it is for an earlier image" if entry is app_filter else "while the rollout is replaced"
+        print(f"Removing auto-assignment from filter '{name}', {why}")
+        client.deleteAutoAssignDS(entry["id"])
+        if client.get_targetfilter(entry["id"]).get("autoAssignDistributionSet"):
+            raise HawkbitError(f"Filter '{name}' still hands out a release")
+        withdrawn = withdrawn or entry is not app_filter
+    if withdrawn:
+        print(
+            "The channel's image filters hand out nothing until they are set again below. "
+            "If this stops before, run it again"
+        )
+    return kept
+
+
+def hand_out_full_image(
+    client,
+    channel: str,
+    bootmode: str,
+    distribution: str,
+    platform: str,
+    platform_id,
+    release: str = None,
+    rollout_waits=None,
+    dry_run: bool = False,
+):
+    """
+    Sets the filters that give the full image `platform` to the machines of the channel
+    that do not get it from its rollout: those new to the channel, in two filters (see
+    unreported_filter_query()), and, while app release `release` is out, those that went
+    back from the image. All of them hand out the release's catch-up set.
+
+    Not the two for new machines while groups of the image's rollout have not started
+    (`rollout_waits`: true or the name of a rollout that waits; asked of hawkBit if None,
+    and taken as so if hawkBit cannot tell). Some of their machines are new to the channel
+    too, and hawkBit would give them the catch-up set, as it is another set, and then start
+    their rollout action anyway. The image itself it holds back from them. So those two
+    hand out the image until an app release after the groups started, and also without a
+    usable catch-up set. The went-back filter then leaves out the machines they may have
+    given it to (see went_back_filter_query()), and keeps doing so for the rest of that app
+    release: it is published again, or the image uploaded again, before those machines
+    restart, maybe.
+
+    Returns (filter, set id) for each filter: what it should hand out, None for nothing.
+    """
+    catch_up_id = None
+    if release:
+        name = catch_up_distribution_name(distribution)
+        if dry_run:
+            print(
+                f"[DRY RUN] Would create distribution set '{name}' version '{release}' "
+                f"with the bundle of {platform}, unless it exists"
+            )
+            catch_up_id = "<dry-run-catch-up-set-id>"
+        else:
+            try:
+                catch_up_id = client.ensure_catch_up_set(platform_id, release)
+            except HawkbitError as error:
+                print(
+                    f"Warning: there is no usable catch-up set for app release {release}: "
+                    f"{error}. Machines that went back from {platform} do not get it again "
+                    "with this app release"
+                )
+
+    if catch_up_id and rollout_waits is None:
+        try:
+            rollout_waits = client.has_waiting_rollout_groups(platform_id)
+        except HawkbitError as error:
+            # Withdrawn before a new rollout, the filters must be set again all the same.
+            print(
+                f"Warning: cannot tell whether groups of the rollout of {platform} have "
+                f"started: {error}. Handing out the image as if they had not"
+            )
+            rollout_waits = True
+    if catch_up_id and rollout_waits:
+        which = f"rollout '{rollout_waits}'" if isinstance(rollout_waits, str) else "the rollout"
+        print(
+            f"\nGroups of {which} of {platform} have not started, so machines new to the "
+            "channel get the image itself until an app release after they started"
+        )
+    forms_wait = bool(catch_up_id and rollout_waits)
+    if catch_up_id and not forms_wait:
+        went_back = find_filter(client, went_back_filter_name(channel, bootmode))
+        forms_wait = bool(went_back) and went_back["query"] == went_back_filter_query(
+            channel, bootmode, distribution, platform, release, rollout_waits=True
+        )
+        if forms_wait:
+            print(
+                f"\nMachines given {platform} itself while groups waited may not have "
+                f"restarted yet, so they stay out of the went-back filter until the next app "
+                "release"
+            )
+    waiting_release = release if forms_wait else None
+    handed_out = platform_id if rollout_waits else catch_up_id or platform_id
+    wanted = []
+    for title, query, name in (
+        (
+            "machines on another system",
+            platform_filter_query(channel, bootmode, distribution, platform, waiting_release),
+            platform_filter_name(channel, bootmode),
+        ),
+        (
+            "machines that do not report their system",
+            unreported_filter_query(
+                channel, bootmode, distribution, platform, waiting_release
+            ),
+            unreported_filter_name(channel, bootmode),
+        ),
+    ):
+        print(f"\nSetting up distribution auto-assignment for {title}")
+        entry = ensure_filter(client, query, name, dist_id=handed_out, dry_run=dry_run)
+        wanted.append((entry, handed_out))
+    if release:
+        print(
+            "\nSetting up distribution auto-assignment for machines that went back from "
+            f"{platform}"
+        )
+        went_back_filter = ensure_filter(
+            client,
+            went_back_filter_query(
+                channel, bootmode, distribution, platform, release, forms_wait
+            ),
+            went_back_filter_name(channel, bootmode),
+            dist_id=catch_up_id or "",
+            dry_run=dry_run,
+        )
+        wanted.append((went_back_filter, catch_up_id))
+    return wanted
+
+
+def assignments_in_place(client, wanted) -> bool:
+    """Whether each (filter, set id) of `wanted` holds. ensure_filter() only prints when an
+    assignment fails."""
+    return all(
+        client.get_targetfilter(entry["id"]).get("autoAssignDistributionSet") == set_id
+        for entry, set_id in wanted
+    )
+
+
+FILTERS_NOT_IN_PLACE = "finished with errors: the target filters do not assign these releases"
 
 
 def publish_app_release(
@@ -1682,7 +2100,8 @@ def publish_app_release(
 ) -> bool:
     """
     Publishes an app release: one distribution set with one module and one artifact,
-    handed out by a target filter to the machines that run its platform.
+    handed out by a target filter to the machines that run its platform. Machines that went
+    back from that platform get the image again with it, as a catch-up set.
 
     Other than a full image it has no rollout, cancels no open action (it would cancel the
     full image a machine is still waiting for) and purges no earlier release. With
@@ -1699,17 +2118,18 @@ def publish_app_release(
         )
         return False
 
-    # What the channel gives out is the image its filter assigns. An app release for any
-    # other would reach nobody, or only machines that are about to leave that image.
+    # What the channel gives out is the image its filter assigns, as its own set or as the
+    # catch-up set of an earlier app release. An app release for any other image would
+    # reach nobody, or only machines that are about to leave that image.
     platform_filter = find_filter(client, platform_filter_name(channel, bootmode))
-    platform_id = (platform_filter or {}).get("autoAssignDistributionSet")
-    if not platform_id:
+    given_id = (platform_filter or {}).get("autoAssignDistributionSet")
+    if not given_id:
         print(
             f"Channel '{channel}' hands out no full image, so there is no system this app "
             "release could be for"
         )
         return False
-    platform_dist = client.get_distributionset(platform_id)
+    platform_dist = client.get_image_set(given_id)
     if platform_dist["version"] != platform:
         print(
             f"App release {version} is for {platform}, but channel '{channel}' hands out "
@@ -1742,22 +2162,18 @@ def publish_app_release(
         )
         return True
 
-    # A platform filter from before app releases would send the image again to every
-    # machine that takes this one.
-    print("\nSetting up distribution auto-assignment for machines on another system")
-    platform_query = platform_filter_query(
-        channel, bootmode, platform_dist["name"], platform
+    # Before the app filter: a went-back filter left over from an earlier platform would
+    # take machines back to that one as soon as they have this app release.
+    wanted = hand_out_full_image(
+        client,
+        channel,
+        bootmode,
+        platform_dist["name"],
+        platform,
+        platform_dist["id"],
+        release=version,
+        dry_run=dry_run,
     )
-    if platform_filter["query"] == platform_query:
-        print(f"{prefix}Target filter is up to date: {platform_filter['name']}")
-    else:
-        ensure_filter(
-            client,
-            platform_query,
-            platform_filter["name"],
-            dist_id=platform_id,
-            dry_run=dry_run,
-        )
 
     print(f"\nSetting up distribution auto-assignment for machines on {platform}")
     app_query = app_filter_query(channel, bootmode, platform)
@@ -1769,22 +2185,26 @@ def publish_app_release(
         dry_run=dry_run,
     )
     if dry_run:
-        targets = client.get_all_targets_by_filter(app_query)
-        print(f"[DRY RUN] Machines that match it now: {len(targets)}")
-        for target in targets:
-            print(f"[DRY RUN]   - {target_display_name(target)}")
+        # The went-back filter is last, and hands out nothing without a catch-up set.
+        went_back_filter, catch_up_id = wanted[-1]
+        went_back = (
+            f"Machines that went back and would get {platform} again",
+            went_back_filter["query"],
+        )
+        for title, query in [("Machines that match it now", app_query)] + (
+            [went_back] if catch_up_id else []
+        ):
+            targets = client.get_all_targets_by_filter(query)
+            print(f"[DRY RUN] {title}: {len(targets)}")
+            for target in targets:
+                print(f"[DRY RUN]   - {target_display_name(target)}")
         return True
 
-    # ensure_filter() only prints when an assignment fails. Here it is all that delivers
-    # the release.
-    platform_filter = client.get_targetfilter(platform_filter["id"])
-    app_filter = client.get_targetfilter(app_filter["id"])
-    in_place = (
-        platform_filter.get("autoAssignDistributionSet") == platform_id
-        and app_filter.get("autoAssignDistributionSet") == dist_id
-    )
+    # The filters are all that delivers the release. Without a catch-up set it still goes
+    # out, and has to be recorded: only machines that went back miss it.
+    in_place = assignments_in_place(client, wanted + [(app_filter, dist_id)])
     if not in_place:
-        print("\nfinished with errors: the target filters do not assign these releases")
+        print(f"\n{FILTERS_NOT_IN_PLACE}")
     return in_place
 
 
@@ -2034,7 +2454,7 @@ if __name__ == "__main__":
             distribution_only=args.distribution_only,
             dry_run=args.dry_run,
         )
-        print("\nfinished!" if published else "\nthe app release was not published")
+        print("\nfinished!" if published else "\nfinished with errors")
         exit(0 if published else 1)
 
     if args.dry_run:
@@ -2141,9 +2561,16 @@ if __name__ == "__main__":
         and rollout.get("name") != rollout_name
     ]
 
-    withdraw_app_release(
-        client, args.channel, args.bootmode, args.version, dry_run=args.dry_run
-    )
+    try:
+        kept_release = withdraw_releases(
+            client, args.channel, args.bootmode, args.version, dry_run=args.dry_run
+        )
+    except HawkbitError as error:
+        print(
+            f"\n{error}. The rollout and the open actions are left as they were: run "
+            "this again."
+        )
+        exit(1)
     client.deleteAllActionsForChannel(
         current_channel_query, channel=args.channel, dry_run=args.dry_run
     )
@@ -2203,16 +2630,55 @@ if __name__ == "__main__":
         print("No rollout was created. Relying on filter query instead")
 
     print("\nSetting up distribution auto-assignment for new machines")
-    distribution_channel_query = platform_filter_query(
-        args.channel, args.bootmode, distribution_name, args.version
-    )
-    channel_filter = ensure_filter(
+    # With the same image uploaded again its app release stays, and so does its catch-up
+    # set, though not for new machines while groups of a rollout of the image wait.
+    rollout_waits = None
+    if args.dry_run and rollout and kept_release:
+        # A dry run makes no rollout to ask about, and has no id for the set. With the same
+        # image uploaded again the set is there, and so was a rollout of this name, which
+        # hawkBit 1.0.3 does not let it make again: the rollout brings no new groups. That
+        # holds while hawkBit keeps the deleted rollout, as it does once it had actions
+        # that started. The rollouts it would delete do not count.
+        image_set = next(
+            (
+                entry
+                for entry in client.get_distributionsets_by_name(distribution_name) or []
+                if str(entry.get("version")) == str(args.version)
+            ),
+            None,
+        )
+        replaced = {
+            entry["id"]
+            for entry in existing_rollouts
+            if entry.get("name") == rollout_name
+            and rollout["action"] == "delete-and-create"
+            or entry.get("name") != rollout_name
+            and entry.get("targetFilterQuery") == current_channel_query
+        }
+        if rollout["action"] == "create":
+            # It does not list a rollout it deleted, nor one it refused to make.
+            print(
+                "[DRY RUN] hawkBit lists no rollout of this name. If it never had one, as "
+                "when the image's first upload found no machines, it makes one now, and "
+                "while its groups wait the filters hand out the image itself"
+            )
+        rollout_waits = (
+            bool(image_set)
+            and client.has_waiting_rollout_groups(image_set["id"], leaving_out=replaced)
+            or False
+        )
+    wanted = hand_out_full_image(
         client,
-        distribution_channel_query,
-        platform_filter_name(args.channel, args.bootmode),
-        dist_id=dist_id,
+        args.channel,
+        args.bootmode,
+        distribution_name,
+        args.version,
+        dist_id,
+        release=kept_release,
+        rollout_waits=rollout_waits,
         dry_run=args.dry_run,
     )
+    filters_in_place = args.dry_run or assignments_in_place(client, wanted)
 
     print("\nSetting up debug query for machines which might have gone wrong")
     # By what the machine runs, not by what hawkBit installed last: that is an app release
@@ -2257,6 +2723,10 @@ if __name__ == "__main__":
         f"In Progress Machines in {args.channel}",
         dry_run=args.dry_run,
     )
+
+    if not filters_in_place:
+        print(f"\n{FILTERS_NOT_IN_PLACE}")
+        exit(1)
 
     if not thresholds_pinned:
         # The bundle, rollout and filters are all in place, so the remaining setup above

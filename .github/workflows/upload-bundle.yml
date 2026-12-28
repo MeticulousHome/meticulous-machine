@@ -157,7 +157,7 @@ jobs:
             if [[ "${{ inputs.distribution_only }}" == "true" ]]; then
               echo "- Rollout: none, it is only published for manual assignment"
             elif [[ "$kind" == "app" ]]; then
-              echo "- Rollout: none, every machine of the channel that runs its full image gets it"
+              echo "- Rollout: none, every machine of the channel that runs its full image gets it. Machines that went back from that image get the image again first"
             else
               echo "- Rollout: standard rollout and auto-assignment for the channel"
             fi
