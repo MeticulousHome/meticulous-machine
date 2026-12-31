@@ -116,7 +116,10 @@ def retry_delay() -> float:
 
 
 class HawkbitError(Exception):
-    pass
+    def __init__(self, message, status_code: int = None):
+        super().__init__(message)
+        # HTTP status hawkBit answered with, None when the error did not come from a response.
+        self.status_code = status_code
 
 
 def pin_attribute(threshold: dict, attribute_name: str, value: str):
@@ -280,10 +283,13 @@ class HawkbitMgmtClient:
         )
         if req.status_code != 200:
             try:
-                raise HawkbitError(f"HTTP error {req.status_code}: {req.json()}")
+                raise HawkbitError(
+                    f"HTTP error {req.status_code}: {req.json()}", req.status_code
+                )
             except:
                 raise HawkbitError(
-                    f"HTTP error {req.status_code}: {req.content.decode()}"
+                    f"HTTP error {req.status_code}: {req.content.decode()}",
+                    req.status_code,
                 )
 
         return req.json()
@@ -1104,13 +1110,25 @@ class HawkbitMgmtClient:
             if target_id:
                 print(f"Processing target: {target_name} (ID: {target_id})")
 
-                # Retrieve the target's attributes to verify their channel
-                target_attributes = self.get_attributes(target_id)
-                target_channel = target_attributes.get("update_channel")
+                # Retrieve the target's attributes to verify their channel. The target list is
+                # fetched once and walking it takes minutes, so a target deleted from hawkBit in
+                # the meantime answers 404: it has no actions left to cancel.
+                try:
+                    target_attributes = self.get_attributes(target_id)
+                    target_channel = target_attributes.get("update_channel")
+                    active_actions = (
+                        self.get_active_actions(target_id)
+                        if target_channel == channel
+                        else []
+                    )
+                except HawkbitError as e:
+                    if e.status_code != 404:
+                        raise
+                    print(f"Skipping target {target_name}: it no longer exists in hawkBit")
+                    continue
 
                 # Only cancel actions if the target belongs to the correct channel
                 if target_channel == channel:
-                    active_actions = self.get_active_actions(target_id)
                     for action in active_actions:
                         try:
                             if dry_run:
