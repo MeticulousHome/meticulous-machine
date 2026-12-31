@@ -140,7 +140,8 @@ informative for now: nothing waits for them, and they never fail the build.
    what they need), the backend, the web app and the watcher answer through
    nginx, every component and the ESP32 firmware are the ones
    `images/<channel>.versions.sh` pins (`config.sh` for nightly, which builds
-   from its defaults), a new machine follows its image's update channel, the
+   from its defaults), every app is the package `/opt/app-lock.json` lists (a
+   difference is only reported), a new machine follows its image's update channel, the
    image's RAUC accepts the build's own bundle, every module a Python unit
    imports (inside functions too) imports with the interpreter that unit runs,
    and the smoke report sends a Dial that never reaches its home screen to

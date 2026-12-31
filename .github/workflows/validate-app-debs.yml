@@ -1,0 +1,42 @@
+name: Validate app packaging and lockfile
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/validate-app-debs.yml"
+      - "package-app-deb.sh"
+      - "generate-app-lock.py"
+      - "e2e/image/check_image.py"
+      - "tests/test_app_debs.py"
+  push:
+    branches:
+      - beta
+      - nightly
+    paths:
+      - ".github/workflows/validate-app-debs.yml"
+      - "package-app-deb.sh"
+      - "generate-app-lock.py"
+      - "e2e/image/check_image.py"
+      - "tests/test_app_debs.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pick:
+    uses: MeticulousHome/office-runners-pick/.github/workflows/pick-runner.yml@main
+    secrets:
+      OFFICE_RUNNERS_READER_KEY: ${{ secrets.OFFICE_RUNNERS_READER_KEY }}
+
+  validate:
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.general == 'true' && '["self-hosted","Linux","x64","office"]' || '"ubuntu-24.04"') }}
+    steps:
+      - name: Checkout meticulous-machine
+        uses: actions/checkout@v4
+
+      - name: Run packaging and lockfile tests
+        run: |
+          bash -n package-app-deb.sh
+          python3 -m unittest -v tests/test_app_debs.py
