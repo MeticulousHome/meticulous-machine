@@ -31,7 +31,11 @@ function build_web() {
     echo "Building WebApp"
     pushd $WEB_APP_SRC_DIR >/dev/null
     npm install
-    npm run build
+    if [ -d "${PROFILE_EDITOR_SRC_DIR}" ]; then
+        PROFILE_EDITOR_DIR="${PROFILE_EDITOR_SRC_DIR}" npm run build
+    else
+        npm run build
+    fi
     popd >/dev/null
 }
 

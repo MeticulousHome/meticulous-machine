@@ -59,6 +59,13 @@ for name in "${repos[@]}"; do
 done
 
 case "${component}" in
+    web)
+        if [[ -d "${PROFILE_EDITOR_SRC_DIR}/.git" ]]; then
+            parts+=("$(git -C "${PROFILE_EDITOR_SRC_DIR}" rev-parse HEAD)")
+        else
+            parts+=("noeditor")
+        fi
+        ;;
     bootloader)
         # The boot image also embeds files kept in this repository.
         parts+=("$(git rev-parse "HEAD:${IMX_BOOT_TOOLS_SRC_DIR}")" "$(git rev-parse HEAD:rauc-config/u-boot.cmd)")
