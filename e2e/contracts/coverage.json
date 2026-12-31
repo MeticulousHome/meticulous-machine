@@ -349,6 +349,31 @@
       "^/(socket\\.io|api)",
       "^/health"
     ],
+    "nginx_location_contracts": {
+      "location = /_device_auth {": [
+        "internal;",
+        "proxy_pass http://127.0.0.1:8080/api/v1/auth/validate;",
+        "proxy_set_header Authorization $http_authorization;",
+        "proxy_set_header X-Real-IP $remote_addr;"
+      ],
+      "location @device_unauthorized {": [
+        "add_header Access-Control-Allow-Origin \"*\" always;",
+        "add_header WWW-Authenticate Bearer always;",
+        "add_header Cache-Control \"no-store\" always;",
+        "return 401"
+      ],
+      "location ~* ^/health {": [
+        "if ($request_method = OPTIONS)",
+        "return 204;",
+        "satisfy any;",
+        "allow 127.0.0.0/8;",
+        "allow ::1;",
+        "deny all;",
+        "auth_request /_device_auth;",
+        "error_page 401 = @device_unauthorized;",
+        "proxy_pass http://127.0.0.1:3000;"
+      ]
+    },
     "channels": [
       "nightly",
       "beta",
