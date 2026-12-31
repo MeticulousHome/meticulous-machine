@@ -17,14 +17,14 @@ cross-repository contract and complete-machine journeys.
 ## Captured baseline
 
 The first baseline was captured from the `nightly` branches on 2026-08-10 and
-last refreshed from the `beta` branches on 2026-11-26:
+last refreshed from the `beta` branches on 2026-12-31:
 
 | Repository | Captured commit | Authority inspected |
 | --- | --- | --- |
-| meticulous-machine | `ab7748f47a34cffefe213c85e24a2d96c3c05845` | `config.sh`, image channel manifests, Nginx and systemd units |
-| meticulous-dial | `3a08ec8804ca65ea5f854b033301547787996f51` | The Qt Dial's route order (`qt/qml/Dial/Core/Routes.qml`), API calls and Socket.IO usage |
-| meticulous-backend | `6a578e455fc60d7866def1e8deaae102d9580985` | The published contract (`tests/contracts`), allowed actions and emulator recordings |
-| EspressoFirmware | `81d1a3b489429e3d188ce3e5630c4e89737124a1` | `FikaUart` incoming keys/actions and backend-consumed messages |
+| meticulous-machine | `71b9b9c985f870d836c685fb540b8732cb932af8` | `config.sh`, image channel manifests, Nginx and systemd units |
+| meticulous-dial | `e2a1b2d6e2d8a70bec7b97d443deaa93d54c33e3` | The Qt Dial's route order (`qt/qml/Dial/Core/Routes.qml`), API calls and Socket.IO usage |
+| meticulous-backend | `c361a172f7940c507afc23198b062f101d82930f` | The published contract (`tests/contracts`), allowed actions and emulator recordings |
+| EspressoFirmware | `4eaa7d5cd6ce3ddeb6a2b7bc9cf941313cc2b771` | `FikaUart` incoming keys/actions and backend-consumed messages |
 
 The validator intentionally compares discovered source surfaces with the
 manifest. Adding or removing an API, route, screen, event, action or image
@@ -35,15 +35,16 @@ component requires an explicit inventory update.
 The captured contract was extended for the beta integration on 2026-09-10 and
 refreshed on 2026-09-30 (manual mode setup, experimental settings, machine
 unlock, report preflight and the `finish` action). On 2026-11-26 it was moved
-to the Qt Dial and the Rust backend: the Qt Dial has no disturbance
-resilience screen yet, and it renames or no longer makes several of the
-React Dial's API calls. It now contains:
+to the Qt Dial and the Rust backend, and on 2026-12-31 it was refreshed for
+the current `beta` surfaces (removing machine unlock and adding Manual Mode V2,
+Pour Over setup/session controls, Community status, screen brightness, default
+profiles, and bounded Dial API helpers). It now contains:
 
-- 68 registered Dial screens, grouped by brew lifecycle, profile authoring,
+- 73 registered Dial screens, grouped by brew lifecycle, profile authoring,
   settings, Wi-Fi, advanced settings and diagnostics.
-- 31 API-client methods called by Dial.
-- 11 Socket.IO events consumed by Dial and 3 emitted by Dial.
-- 75 backend API route patterns, 4 inbound Socket.IO events and 11 outbound
+- 38 API-client methods called by Dial.
+- 13 Socket.IO events consumed by Dial and 3 emitted by Dial.
+- 74 backend API route patterns, 4 inbound Socket.IO events and 13 outbound
   Socket.IO events.
 - 4 existing backend emulation scenarios: idle, home, purge and espresso.
 - 6 firmware UART command families, 14 actions and 11 outbound message
