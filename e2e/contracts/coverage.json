@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "captured_at": "2026-11-26",
+  "captured_at": "2026-12-31",
   "source_snapshot": {
-    "meticulous-machine": "ab7748f47a34cffefe213c85e24a2d96c3c05845",
-    "meticulous-dial": "3a08ec8804ca65ea5f854b033301547787996f51",
-    "meticulous-backend": "6a578e455fc60d7866def1e8deaae102d9580985",
-    "EspressoFirmware": "81d1a3b489429e3d188ce3e5630c4e89737124a1"
+    "meticulous-machine": "71b9b9c985f870d836c685fb540b8732cb932af8",
+    "meticulous-dial": "e2a1b2d6e2d8a70bec7b97d443deaa93d54c33e3",
+    "meticulous-backend": "c361a172f7940c507afc23198b062f101d82930f",
+    "EspressoFirmware": "4eaa7d5cd6ce3ddeb6a2b7bc9cf941313cc2b771"
   },
   "dial": {
     "screen_groups": {
@@ -22,10 +22,15 @@
         "freePour",
         "freePourHistory",
         "guidedPourOver",
+        "pourOverSetup",
+        "pourOverSetupEditor",
         "shotDataSharingPrompt",
-        "manualSetup"
+        "manualSetup",
+        "manualSetupMenu",
+        "manualSetupEditor"
       ],
       "profile_authoring": [
+        "defaultProfiles",
         "pressetSettings",
         "name",
         "pressure",
@@ -47,7 +52,8 @@
         "community",
         "tare_behavior",
         "experimentalSettings",
-        "helpUsImprove"
+        "helpUsImprove",
+        "screenBrightness"
       ],
       "wifi": [
         "wifiSettings",
@@ -86,11 +92,11 @@
         "bug-report",
         "OSStatus",
         "snake",
-        "unlock",
         "reportContactEmail"
       ]
     },
     "api_methods": [
+      "abortPourOverSession",
       "acknowledgeNotification",
       "connectToWiFi",
       "deleteProfile",
@@ -98,12 +104,16 @@
       "executeAction",
       "factoryReset",
       "fetchAllProfiles",
+      "finishPourOverSession",
       "getDefaultProfiles",
       "getDeviceInfo",
+      "getIdleWiFiStatus",
       "getLastProfile",
       "getManufacturingMenuItems",
       "getNotifications",
       "getOSStatus",
+      "getPourOverEquipment",
+      "getPourOverSession",
       "getProfile",
       "getProfileDefaultImages",
       "getRootPassword",
@@ -118,16 +128,20 @@
       "setBrightness",
       "setTime",
       "setWiFiConfig",
-      "unlockMachine",
+      "startPourOverSession",
+      "startProfile",
       "updateManufacturingSettings",
+      "updatePourOverSession",
       "updateSetting",
       "wifiQrUrl"
     ],
     "socket_receives": [
       "OSUpdate",
       "button",
+      "community_status",
       "heater_status",
       "notification",
+      "pour_over",
       "profile",
       "profileHover",
       "sensors",
@@ -168,7 +182,6 @@
       "/machine/factory_reset",
       "/machine/root-password",
       "/machine/time",
-      "/machine/unlock",
       "/manufacturing[/]*",
       "/notifications",
       "/notifications/acknowledge",
@@ -229,8 +242,10 @@
     "socket_emits": [
       "OSUpdate",
       "button",
+      "community_status",
       "heater_status",
       "notification",
+      "pour_over",
       "profile",
       "profileHover",
       "report_progress",
